@@ -46,3 +46,13 @@ Bukti sukses yang dicari di log COM1 guest, sesudah marker init pertama: `__moun
 
 - [Uji dual PCI di Linux](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50769383597) lulus: guest membaca disk sistem baca-saja, menulis dan melakukan flush ke disk metadata terpisah, membaca kembali datanya, dan menolak backing yang ternyata file yang sama. Hash disk sistem tetap sama.
 - [Uji AOSP stok awal](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50769383603) mencatat kedua perangkat dan disk metadata terbaca, SELinux dimuat, serta baris COM1 asli `init second stage started!`. Guest juga memuat modul dari `/system/lib/modules` dan `/vendor/lib/modules`. Uji ketat mount tidak lulus: log mount per partisi tidak teramati dan guest meminta I/O lebih besar dari batas awal. Jangan memakai checkpoint kedua ini untuk mengklaim mount per partisi, Android siap, atau Home/ADB berhasil.
+
+## Mount AOSP stok terverifikasi
+
+[Run hanya pada VMM Rust/KVM 50770181865](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50770181865) lulus 36 tes Rust dan menerima tiga hasil mount langsung dari COM1 guest:
+
+- `/metadata` dari partisi pada PCI `0000:00:06.0`: ext4, hasil `0`.
+- `/system` dari `/dev/block/dm-5`: ext4, hasil `0`.
+- `/vendor` dari `/dev/block/dm-4`: ext4, hasil `0`.
+
+Digest SHA-256 file sistem stok tetap cocok sebelum dan sesudah uji. Bootconfig hanya membawa properti discovery dan parameter vbmeta asli yang diekstrak dari ZIP resmi terpin; tidak ada argumen untuk menonaktifkan AVB/verity atau SELinux, dan tidak ada klaim sertifikasi rantai kepercayaan firmware. Pengujian berhenti pada checkpoint mount. Userdata, completion framework, Home, tampilan/input, instalasi APK, dan operasi MCP native tetap belum diverifikasi.
