@@ -22,7 +22,7 @@ Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Lin
 
 Launcher opsional **di dalam emulator**. Mengganti tampilan layar utama, dock, dan daftar aplikasi yang bisa dicari. Aplikasi bawaan yang didukung mendapat ikon baru; aplikasi lain memakai ikon aslinya dalam bingkai yang seragam. Tampilan di dalam Settings dan aplikasi lain tidak diubah.
 
-1. Unduh `android-agent-home.apk` dari [GitHub Releases](https://github.com/Maftuuh1922/keryx-android-dev/releases).
+1. Bangun `android-agent-home.apk` dari [kode sumber launcher opsional](guest-home/README.md). Paket rilis Linux tidak menyertakan APK.
 2. Buka aplikasi desktop, pilih AVD, lalu klik **Mulai Android**. Setelah Android menyala, buka **Tampilan Android opsional → Pilih dan pasang APK…**.
 3. Di jendela Android, pilih **Android Agent Home** sebagai aplikasi layar utama. Untuk kembali, buka **Setelan → Aplikasi → Aplikasi default → Aplikasi layar utama** dan pilih launcher bawaan.
 

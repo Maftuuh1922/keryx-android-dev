@@ -1,9 +1,16 @@
-name: Publish verified Android Agent version
+name: Build and release the Linux Rust desktop
 
 on:
-  workflow_run:
-    workflows: ["Android Agent Home Android 17 evidence"]
-    types: [completed]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish-version.yml"
+      - "desktop-app/**"
+      - "rust-cli/**"
+      - "mcp-rust/**"
+      - "release/**"
+      - "assets/android-agent-linux.svg"
 
 permissions: {}
 
@@ -13,52 +20,17 @@ concurrency:
 
 jobs:
   package:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.id == github.event.repository.id
     permissions:
       actions: read
       contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 16
-    env:
-      VERIFIED_SHA: ${{ github.event.workflow_run.head_sha }}
-      VERIFIED_RUN: ${{ github.event.workflow_run.id }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check release version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          version=$(<release/version.txt)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$(git rev-parse HEAD)" == "$VERIFIED_SHA" ]]
-          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo 'needed=false' >> "$GITHUB_OUTPUT"
-          else
-            echo 'needed=true' >> "$GITHUB_OUTPUT"
-          fi
-      - name: Collect verified APK and emulator screenshots
-        if: steps.version.outputs.needed == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist tested/screens
-          gh run download "$VERIFIED_RUN" --repo "$GITHUB_REPOSITORY" --name android-agent-home-verified-apk --dir tested/apk
-          gh run download "$VERIFIED_RUN" --repo "$GITHUB_REPOSITORY" --name android-agent-home-evidence --dir tested/screens
-          install -m644 tested/apk/android-agent-home.apk dist/android-agent-home.apk
-          install -m644 tested/screens/android-agent-home.png dist/android-agent-home.png
-          install -m644 tested/screens/android-agent-app-drawer.png dist/android-agent-drawer.png
-          test -s dist/android-agent-home.apk
       - name: Build and verify Linux desktop package
-        if: steps.version.outputs.needed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -88,34 +60,32 @@ jobs:
           if [[ "$result" != 124 ]]; then cat "$RUNNER_TEMP/desktop.log"; exit 1; fi
           "$root/desktop-app/target/release/android-agent-install" uninstall
           test ! -e "$XDG_DATA_HOME/android-agent-linux"
+          mkdir -p dist
           tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum -- *.apk *.png *.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
       - name: Stage verified release files
-        if: steps.version.outputs.needed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: verified-android-agent-release
           path: dist/
           if-no-files-found: error
           retention-days: 7
-    outputs:
-      needed: ${{ steps.version.outputs.needed }}
 
   publish:
     needs: package
-    if: needs.package.outputs.needed == 'true'
+    if: github.ref == 'refs/heads/main'
     permissions:
       actions: read
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      VERIFIED_SHA: ${{ github.event.workflow_run.head_sha }}
+      RELEASE_SHA: ${{ github.sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Publish assets and tag the exact verified commit
         shell: bash
@@ -123,15 +93,15 @@ jobs:
           set -euo pipefail
           version=$(<release/version.txt)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$(git rev-parse HEAD)" == "$VERIFIED_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name verified-android-agent-release --dir dist
           (cd dist && sha256sum -c SHA256SUMS)
           test -s dist/Android-Agent-for-Linux-Desktop-x86_64.tar.gz
-          test -s dist/android-agent-home.apk
-          test -s dist/android-agent-home.png
-          test -s dist/android-agent-drawer.png
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$version is already published; artifacts remain available in this CI run."
+            exit 0
+          fi
           gh release create "v$version" \
-            dist/Android-Agent-for-Linux-Desktop-x86_64.tar.gz dist/android-agent-home.apk \
-            dist/android-agent-home.png dist/android-agent-drawer.png dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --target "$VERIFIED_SHA" \
+            dist/Android-Agent-for-Linux-Desktop-x86_64.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" \
             --title "Android Agent for Linux v$version" --notes-file release/notes.md --latest

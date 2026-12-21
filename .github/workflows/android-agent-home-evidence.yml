@@ -6,12 +6,8 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/android-agent-home-evidence.yml"
-      - ".github/workflows/publish-version.yml"
-      - "release/**"
-      - "desktop-app/**"
       - "guest-home/**"
       - "rust-cli/**"
-      - "mcp-rust/**"
       - "tests/check_guest_home.py"
 
 permissions:
