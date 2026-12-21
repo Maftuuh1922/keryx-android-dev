@@ -1,0 +1,464 @@
+//! Minimal bounded VirtIO 1.2 modern MMIO block device, one split queue, read-only.
+ //! Standard: https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read},
+    ops::Range,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::atomic::{fence, Ordering},
+};
+
+pub const BASE: u64 = 0xd000_0000;
+pub const REGION: u64 = 4096;
+pub const IRQ: u32 = 5;
+const SECTOR: usize = 512;
+const MAX_DISK: usize = 16 * 1024 * 1024;
+const MAX_REQUEST: usize = 512 * 1024;
+const MAX_QUEUE: usize = 128;
+const FEATURES: u64 = (1 << 32) | (1 << 5); // VERSION_1, VIRTIO_BLK_F_RO
+const FEATURES_OK: u32 = 8;
+const DRIVER_OK: u32 = 4;
+const NEEDS_RESET: u32 = 64;
+const FAILED: u32 = 128;
+const S_OK: u8 = 0;
+const S_IOERR: u8 = 1;
+const S_UNSUPP: u8 = 2;
+
+fn invalid(message: &'static str)->io::Error {io::Error::new(io::ErrorKind::InvalidData,message)}
+
+pub trait Memory {
+    fn size(&self) -> usize;
+    fn read<const N:usize>(&self, address:usize)->io::Result<[u8;N]>;
+    fn write(&mut self, address:usize, data:&[u8])->io::Result<()>;
+}
+
+pub fn read_fixture(path:&Path)->io::Result<Vec<u8>> {
+    const O_NONBLOCK:i32=0x800;
+    const O_NOFOLLOW:i32=0x2_0000;
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(invalid("disk fixture must be a regular file, not a link, FIFO or host device"));
+    }
+    let file=OpenOptions::new().read(true).custom_flags(O_NONBLOCK|O_NOFOLLOW).open(path)?;
+    let meta=file.metadata()?;
+    let size=meta.len();
+    if !meta.is_file() || size<SECTOR as u64 || size>MAX_DISK as u64 || size%SECTOR as u64!=0 {
+        return Err(invalid("disk must be a regular 512-byte-aligned file of 512 bytes to 16 MiB"));
+    }
+    let mut data=Vec::new();
+    file.take(MAX_DISK as u64+1).read_to_end(&mut data)?;
+    if data.len() as u64!=size {
+        return Err(invalid("disk fixture changed length while being read"));
+    }
+    Ok(data)
+}
+
+fn bounded(mem:&impl Memory, address:u64, size:usize)->io::Result<Range<usize>> {
+    let start=usize::try_from(address).map_err(|_|invalid("guest DMA address does not fit"))?;
+    let end=start.checked_add(size).filter(|end|*end<=mem.size()).ok_or_else(||invalid("guest DMA range outside RAM"))?;
+    Ok(start..end)
+}
+fn intersects(a:&Range<usize>,b:&Range<usize>)->bool { a.start<a.end && b.start<b.end && a.start<b.end && b.start<a.end }
+
+#[derive(Default)]
+struct Queue {
+    n:usize,
+    ready:bool,
+    desc:u64,
+    avail:u64,
+    used:u64,
+    seen:u16,
+    tail:u16,
+}
+struct Rings {
+    desc:Range<usize>,
+    avail:Range<usize>,
+    used:Range<usize>,
+}
+impl Rings {
+    fn regions(&self)->[&Range<usize>;3]{[&self.desc,&self.avail,&self.used]}
+}
+impl Queue {
+    fn rings(&self, mem:&impl Memory)->io::Result<Rings> {
+        if !self.n.is_power_of_two() || self.n>MAX_QUEUE || self.desc%16!=0 ||
+            self.avail%2!=0 || self.used%4!=0 {
+            return Err(invalid("invalid VirtIO split-queue size or alignment"));
+        }
+        let desc=bounded(mem,self.desc,16*self.n)?;
+        let avail=bounded(mem,self.avail,4+2*self.n)?;
+        let used=bounded(mem,self.used,4+8*self.n)?;
+        if intersects(&desc,&avail)||intersects(&desc,&used)||intersects(&avail,&used){
+            return Err(invalid("VirtIO ring metadata overlaps"));
+        }
+        Ok(Rings{desc,avail,used})
+    }
+}
+struct Buffer {
+    range:Range<usize>,
+    writable:bool,
+}
+fn read_chain(mem:&impl Memory,q:&Queue,rings:&Rings,head:u16)->io::Result<Vec<Buffer>> {
+    let mut seen=[false;MAX_QUEUE];
+    let mut next=head as usize;
+    let mut any_writable=false;
+    let mut total=0usize;
+    let mut buffers=Vec::new();
+    loop {
+        if next>=q.n || seen[next] {return Err(invalid("invalid or cyclic VirtIO descriptor chain"));}
+        seen[next]=true;
+        let raw=mem.read::<16>(rings.desc.start+next*16)?;
+        let gpa=u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let len=u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let flags=u16::from_le_bytes(raw[12..14].try_into().unwrap());
+        if flags&!3!=0{return Err(invalid("unsupported VirtIO descriptor flags (no indirect descriptors)"));}
+        let writable=flags&2!=0;
+        if any_writable && !writable{return Err(invalid("VirtIO writable descriptor precedes a readable descriptor"));}
+        any_writable|=writable;
+        total=total.checked_add(len).filter(|total|*total<=MAX_REQUEST+16+1)
+            .ok_or_else(||invalid("VirtIO request exceeds the transfer bound"))?;
+        let range=bounded(mem,gpa,len)?;
+        if rings.regions().into_iter().any(|r|intersects(&range,r)){
+            return Err(invalid("VirtIO request overlaps its ring metadata"));
+        }
+        buffers.push(Buffer{range,writable});
+        if flags&1==0{break;}
+        next=u16::from_le_bytes(raw[14..16].try_into().unwrap()) as usize;
+    }
+    Ok(buffers)
+}
+
+fn copy_out(mem:&mut impl Memory,buffers:&[Buffer],bytes:&[u8])->io::Result<()>{
+    let mut pos=0;
+    for b in buffers.iter().filter(|b|b.writable){
+        if pos==bytes.len(){break;}
+        let n=(bytes.len()-pos).min(b.range.len());
+        if n!=0 {mem.write(b.range.start,&bytes[pos..pos+n])?;}
+        pos+=n;
+    }
+    if pos!=bytes.len(){return Err(invalid("insufficient VirtIO writable request bytes"));}
+    Ok(())
+}
+
+fn serve(mem:&mut impl Memory,disk:&[u8],buffers:&[Buffer])->io::Result<(u32,bool)> {
+    let readonly_total:usize=buffers.iter().filter(|b|!b.writable).map(|b|b.range.len()).sum();
+    let writable_total:usize=buffers.iter().filter(|b|b.writable).map(|b|b.range.len()).sum();
+    let Some(status_addr)=buffers.iter().rev().find(|b|b.writable&&!b.range.is_empty()).map(|b|b.range.end-1) else {
+        return Err(invalid("VirtIO block request has no writable status byte"));
+    };
+    if readonly_total<16{
+        mem.write(status_addr,&[S_IOERR])?;
+        return Ok((1,false));
+    }
+    let mut hdr=[0u8;16];
+    let mut pos=0;
+    for b in buffers.iter().filter(|b|!b.writable) {
+        for addr in b.range.clone().take(16-pos) {
+            hdr[pos]=mem.read::<1>(addr)?[0];pos+=1;
+        }
+        if pos==16{break;}
+    }
+    let kind=u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let sector=u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let payload=writable_total-1;
+    let mut read=false;
+    let mut wrote=0usize;
+    let status=match kind {
+        0 if readonly_total==16 && payload!=0 && payload%SECTOR==0=>{
+            let data=sector.checked_mul(SECTOR as u64).and_then(|a|usize::try_from(a).ok())
+                .and_then(|a|a.checked_add(payload).and_then(|end|disk.get(a..end)));
+            if let Some(data)=data {
+                copy_out(mem,buffers,data)?;wrote=data.len();read=true;S_OK
+            } else {S_IOERR}
+        },
+        0|1=>S_IOERR, // invalid read or any attempted write
+        8 if readonly_total==16 && payload==20=>{
+            let serial=b"ANDROID-AGENT-RO-001";
+            copy_out(mem,buffers,serial)?;wrote=serial.len();S_OK
+        },
+        _=>S_UNSUPP,
+    };
+    mem.write(status_addr,&[status])?;
+    Ok(((wrote+1) as u32,read))
+}
+
+pub struct Device {
+    disk:Vec<u8>,
+    device_sel:u32,
+    driver_sel:u32,
+    accepted:u64,
+    status:u32,
+    selected:u32,
+    interrupt:u32,
+    queue:Queue,
+    reads:u64,
+}
+impl Device {
+    pub fn new(disk:Vec<u8>)->Self{
+        Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0}
+    }
+    pub fn reads(&self)->u64 {self.reads}
+    pub fn asserted(&self)->bool {self.interrupt!=0}
+    fn failed(&mut self) {
+        self.status|=NEEDS_RESET;
+        if self.status&DRIVER_OK!=0{self.interrupt|=2;}
+    }
+    pub fn read(&self,offset:usize,out:&mut [u8]) ->io::Result<()> {
+        if offset>=0x100{
+            let mut config=[0u8;8];
+            config.copy_from_slice(&((self.disk.len()/SECTOR) as u64).to_le_bytes());
+            for (n,b) in out.iter_mut().enumerate(){*b=config.get(offset-0x100+n).copied().unwrap_or(0);}
+            return Ok(());
+        }
+        if offset%4!=0 || out.len()!=4{return Err(invalid("invalid VirtIO MMIO control read width/alignment"));}
+        let value:u32=match offset {
+            0x00=>0x7472_6976,
+            0x04=>2,
+            0x08=>2, // VIRTIO_ID_BLOCK
+            0x0c=>u32::from_le_bytes(*b"AGNT"),
+            0x10 if self.device_sel<2=>(FEATURES>>(self.device_sel*32)) as u32,
+            0x34 if self.selected==0=>MAX_QUEUE as u32,
+            0x44 if self.selected==0=>u32::from(self.queue.ready),
+            0x60=>self.interrupt,
+            0x70=>self.status,
+            0xfc=>0, // immutable capacity; config generation stays constant
+            _=>0,
+        };
+        out.copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+    pub fn write(&mut self,mem:&mut impl Memory,offset:usize,data:&[u8])->io::Result<()> {
+        if offset>=0x100{return Ok(());} // immutable device config
+        let value=u32::from_le_bytes(data.try_into().map_err(|_|invalid("invalid VirtIO MMIO control write width"))?);
+        if offset%4!=0{return Err(invalid("unaligned VirtIO MMIO control write"));}
+        match offset {
+            0x14=>self.device_sel=value,
+            0x24=>self.driver_sel=value,
+            0x20 if self.driver_sel<2 && self.status&FEATURES_OK==0=>{
+                let shift=self.driver_sel*32;
+                self.accepted=(self.accepted&!(0xffff_ffff_u64<<shift)) | ((value as u64)<<shift);
+            },
+            0x30=>self.selected=value,
+            0x38 if self.selected==0&&!self.queue.ready=>self.queue.n=value as usize,
+            0x44 if self.selected==0=>{
+                if value==0{self.queue.ready=false;}
+                else if value==1 && !self.queue.ready {
+                    if self.queue.rings(mem).is_ok(){self.queue.ready=true;}
+                    else{self.failed();}
+                }
+            },
+            0x50 if value==0=>self.notify(mem)?,
+            0x64=>self.interrupt&=!value,
+            0x70=>self.set_status(value),
+            0x80|0x84|0x90|0x94|0xa0|0xa4 if self.selected==0&&!self.queue.ready=>{
+                let dst=match offset {
+                    0x80|0x84=>&mut self.queue.desc,
+                    0x90|0x94=>&mut self.queue.avail,
+                    _=>&mut self.queue.used,
+                };
+                let shift=if offset&4==0{0}else{32};
+                *dst=(*dst&!(0xffff_ffff_u64<<shift)) | ((value as u64)<<shift);
+            },
+            _=>{},
+        }
+        Ok(())
+    }
+    fn set_status(&mut self,value:u32) {
+        if value==0 {
+            self.status=0;self.device_sel=0;self.driver_sel=0;self.accepted=0;
+            self.selected=0;self.interrupt=0;self.queue=Queue::default();
+            return;
+        }
+        let mut wanted=(self.status&NEEDS_RESET)|(value&0x8f);
+        if wanted&FEATURES_OK!=0 &&
+            (wanted&3!=3 || self.accepted&!FEATURES!=0 || self.accepted&(1<<32)==0) {
+            wanted&=!FEATURES_OK;
+        }
+        if wanted&DRIVER_OK!=0 && (wanted&FEATURES_OK==0||!self.queue.ready){wanted&=!DRIVER_OK;}
+        self.status=wanted;
+    }
+    fn notify(&mut self,mem:&mut impl Memory)->io::Result<()>{
+        if self.status&DRIVER_OK==0 || self.status&(FAILED|NEEDS_RESET)!=0 || !self.queue.ready{return Ok(());}
+        if let Err(err)=self.service(mem){self.failed();return Err(err);}
+        Ok(())
+    }
+    fn service(&mut self,mem:&mut impl Memory)->io::Result<()>{
+        let rings=self.queue.rings(mem)?;
+        let next=u16::from_le_bytes(mem.read(rings.avail.start+2)?);
+        let pending=next.wrapping_sub(self.queue.seen) as usize;
+        if pending>self.queue.n{return Err(invalid("VirtIO available index exceeds queue capacity"));}
+        fence(Ordering::Acquire);
+        for _ in 0..pending{
+            let avail_slot=self.queue.seen as usize&(self.queue.n-1);
+            let head=u16::from_le_bytes(mem.read(rings.avail.start+4+2*avail_slot)?);
+            let chain=read_chain(mem,&self.queue,&rings,head)?;
+            let (len,read)=serve(mem,&self.disk,&chain)?;
+            let used_slot=self.queue.tail as usize&(self.queue.n-1);
+            let entry=rings.used.start+4+8*used_slot;
+            mem.write(entry,&u32::from(head).to_le_bytes())?;
+            mem.write(entry+4,&len.to_le_bytes())?;
+            self.queue.seen=self.queue.seen.wrapping_add(1);
+            self.queue.tail=self.queue.tail.wrapping_add(1);
+            if read{self.reads=self.reads.saturating_add(1);}
+        }
+        if pending!=0{
+            fence(Ordering::Release);
+            mem.write(rings.used.start+2,&self.queue.tail.to_le_bytes())?;
+            fence(Ordering::SeqCst);
+            let flags=u16::from_le_bytes(mem.read(rings.avail.start)?);
+            if flags&1==0{self.interrupt|=1;}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Ram(Vec<u8>);
+    impl Memory for Ram {
+        fn size(&self)->usize{self.0.len()}
+        fn read<const N:usize>(&self, address:usize)->io::Result<[u8;N]>{
+            self.0.get(bounded(self,address as u64,N)?).ok_or_else(||invalid("bad test memory read"))?.try_into().map_err(|_|invalid("bad test width"))
+        }
+        fn write(&mut self,address:usize,data:&[u8])->io::Result<()>{
+            let range=bounded(self,address as u64,data.len())?;
+            self.0[range].copy_from_slice(data);
+            Ok(())
+        }
+    }
+    fn reg(dev:&mut Device,mem:&mut Ram,offset:usize,value:u32) {
+        dev.write(mem,offset,&value.to_le_bytes()).unwrap();
+    }
+    fn get(dev:&Device,offset:usize)->u32{
+        let mut bytes=[0;4];dev.read(offset,&mut bytes).unwrap();u32::from_le_bytes(bytes)
+    }
+    fn ready()->(Device,Ram){
+        let mut disk=vec![0;SECTOR*2];
+        disk[SECTOR..SECTOR+5].copy_from_slice(b"KERYX");
+        let mut d=Device::new(disk);
+        let mut m=Ram(vec![0;0x10000]);
+        reg(&mut d,&mut m,0x70,3);
+        reg(&mut d,&mut m,0x24,1);
+        reg(&mut d,&mut m,0x20,1);
+        reg(&mut d,&mut m,0x24,0);
+        reg(&mut d,&mut m,0x20,1<<5);
+        reg(&mut d,&mut m,0x70,11);
+        reg(&mut d,&mut m,0x38,8);
+        reg(&mut d,&mut m,0x80,0x1000);
+        reg(&mut d,&mut m,0x90,0x2000);
+        reg(&mut d,&mut m,0xa0,0x3000);
+        reg(&mut d,&mut m,0x44,1);
+        reg(&mut d,&mut m,0x70,15);
+        assert_eq!(get(&d,0x70),15);
+        (d,m)
+    }
+    fn desc(m:&mut Ram,i:usize,addr:u64,len:u32,flags:u16,next:u16) {
+        let loc=0x1000+i*16;
+        m.write(loc,&addr.to_le_bytes()).unwrap();
+        m.write(loc+8,&len.to_le_bytes()).unwrap();
+        m.write(loc+12,&flags.to_le_bytes()).unwrap();
+        m.write(loc+14,&next.to_le_bytes()).unwrap();
+    }
+    fn request(m:&mut Ram,req:u32,sector:u64) {
+        m.write(0x4000,&req.to_le_bytes()).unwrap();
+        m.write(0x4008,&sector.to_le_bytes()).unwrap();
+        desc(m,0,0x4000,16,1,1);
+        let flags=if req==1{1}else{3};
+        desc(m,1,0x5000,SECTOR as u32,flags,2);
+        desc(m,2,0x6000,1,2,0);
+        m.write(0x6000,&[0xf0]).unwrap();
+        m.write(0x2002,&1u16.to_le_bytes()).unwrap();
+    }
+    #[test]
+    fn discovers_modern_read_only_device() {
+        let (mut dev,mut ram)=ready();
+        assert_eq!(get(&dev,0),0x74726976);
+        assert_eq!(get(&dev,4),2);
+        assert_eq!(get(&dev,8),2);
+        assert_eq!(get(&dev,0x100),2);
+        reg(&mut dev,&mut ram,0x14,0);
+        assert_eq!(get(&dev,0x10),1<<5);
+        reg(&mut dev,&mut ram,0x14,1);
+        assert_eq!(get(&dev,0x10),1);
+        reg(&mut dev,&mut ram,0x14,2);
+        assert_eq!(get(&dev,0x10),0);
+    }
+    #[test]
+    fn reads_real_fixture_bytes_and_completes_queue_with_irq() {
+        let (mut d,mut m)=ready();
+        request(&mut m,0,1);
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<5>(0x5000).unwrap(),*b"KERYX");
+        assert_eq!(m.read::<1>(0x6000).unwrap(),[S_OK]);
+        assert_eq!(u16::from_le_bytes(m.read(0x3002).unwrap()),1);
+        assert_eq!(u32::from_le_bytes(m.read(0x3008).unwrap()),513);
+        assert_eq!(d.reads(),1);
+        assert_eq!(get(&d,0x60),1);
+        reg(&mut d,&mut m,0x64,1);
+        assert!(!d.asserted());
+    }
+    #[test]
+    fn rejects_write_and_out_of_disk_without_mutating_disk() {
+        let (mut d,mut m)=ready();
+        let prior=d.disk.clone();
+        request(&mut m,1,1);
+        m.write(0x5000,b"tried to alter fixture").unwrap();
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<1>(0x6000).unwrap(),[S_IOERR]);
+        assert_eq!(d.disk,prior);
+        assert_eq!(u32::from_le_bytes(m.read(0x3008).unwrap()),1);
+        assert_eq!(d.reads(),0);
+
+        let (mut d,mut m)=ready();
+        request(&mut m,0,u64::MAX);
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<1>(0x6000).unwrap(),[S_IOERR]);
+        assert_eq!(d.reads(),0);
+    }
+    #[test]
+    fn rejects_bad_queue_ranges_and_descriptor_cycles() {
+        let (mut d,mut m)=ready();
+        request(&mut m,0,1);
+        desc(&mut m,1,0xffff,SECTOR as u32,3,2);
+        assert!(d.write(&mut m,0x50,&0u32.to_le_bytes()).is_err());
+        assert_eq!(d.reads(),0);
+        assert_ne!(get(&d,0x70)&NEEDS_RESET,0);
+
+        let (mut d,mut m)=ready();
+        request(&mut m,0,1);
+        desc(&mut m,1,0x5000,SECTOR as u32,3,1);
+        assert!(d.write(&mut m,0x50,&0u32.to_le_bytes()).is_err());
+        assert_eq!(d.reads(),0);
+
+        let (mut d,mut m)=ready();
+        request(&mut m,0,1);
+        desc(&mut m,1,0x2000,SECTOR as u32,3,2);
+        assert!(d.write(&mut m,0x50,&0u32.to_le_bytes()).is_err());
+    }
+    #[test]
+    fn layout_allows_scattered_headers_and_combined_input_plus_status() {
+        let (mut d,mut m)=ready();
+        m.write(0x4100,&1u64.to_le_bytes()).unwrap();
+        desc(&mut m,0,0x4000,8,1,1);
+        desc(&mut m,1,0x4100,8,1,2);
+        desc(&mut m,2,0x5000,513,2,0);
+        m.write(0x2002,&1u16.to_le_bytes()).unwrap();
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<5>(0x5000).unwrap(),*b"KERYX");
+        assert_eq!(m.read::<1>(0x5200).unwrap(),[S_OK]);
+    }
+    #[test]
+    fn refused_feature_and_bad_available_budget() {
+        let (mut d,mut m)=ready();
+        reg(&mut d,&mut m,0x70,0);
+        reg(&mut d,&mut m,0x70,3);
+        reg(&mut d,&mut m,0x24,1);
+        reg(&mut d,&mut m,0x20,1|2);
+        reg(&mut d,&mut m,0x70,11);
+        assert_eq!(get(&d,0x70)&FEATURES_OK,0);
+        let (mut d,mut m)=ready();
+        m.write(0x2002,&9u16.to_le_bytes()).unwrap();
+        assert!(d.write(&mut m,0x50,&0u32.to_le_bytes()).is_err());
+        assert_eq!(d.reads(),0);
+    }
+}

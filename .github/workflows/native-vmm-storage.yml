@@ -1,0 +1,126 @@
+name: Native Rust VMM read-only storage evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-storage.yml"
+      - "native-vmm/**"
+      - "tests/fetch-debian-guest-kernel.sh"
+      - "tests/debian-storage-modules.py"
+      - "tests/build-storage-fixture.py"
+      - "tests/guest-storage-pid1.c"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-read-only-storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the own Rust VMM
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence-storage
+          test -c /dev/kvm
+          cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+      - name: Verify Debian kernel and companion modules; build the disk-only challenge
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d "$RUNNER_TEMP/native-storage.XXXXXXXX")
+          printf 'STORAGE_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          exec 3>&2
+          trap 'tail -n 75 evidence-storage/storage-fixture-build.log >&3' ERR
+          {
+            bash tests/fetch-debian-guest-kernel.sh "$fixture"
+            timeout --kill-after=5s 160s python3 tests/debian-storage-modules.py "$fixture"
+            python3 tests/build-storage-fixture.py "$fixture"
+            if "$fixture/storage-init" >evidence-storage/init-host-negative.log 2>&1; then
+              echo 'PID 1 fixture wrongly passed on the host.' >&2
+              exit 1
+            else
+              [[ "$?" == 25 && ! -s evidence-storage/init-host-negative.log ]]
+            fi
+          } >evidence-storage/storage-fixture-build.log 2>&1
+          trap - ERR
+          exec 3>&-
+          cp "$fixture"/{kernel-receipt,storage-driver-receipt,storage-fixture}.txt evidence-storage/
+          cat evidence-storage/storage-driver-receipt.txt evidence-storage/storage-fixture.txt
+      - name: Run real guest read-only I/O and prove the wrong disk is rejected
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$STORAGE_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-storage"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          isolated=$(mktemp -d "$RUNNER_TEMP/storage-run.XXXXXXXX")
+          cd "$isolated"
+          test -f "$fixture/storage.img" && test ! -b "$fixture/storage.img"
+          test -f "$fixture/storage-holdout.img" && test ! -b "$fixture/storage-holdout.img"
+          sha256sum "$fixture/storage.img" "$fixture/storage-holdout.img" > "$evidence/disk-before.txt"
+          if cmp -s "$fixture/storage.img" "$fixture/storage-holdout.img"; then
+            echo 'The holdout disk must change the challenge bytes.' >&2
+            exit 1
+          fi
+          run_guest() {
+            local disk="$1" log="$2"
+            # Target only this runner user, immediately before each hardware boot.
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm || return
+            [[ -r /dev/kvm && -w /dev/kvm ]] || return 1
+            env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 75s \
+              "$binary" storage-smoke --kernel "$fixture/bzImage" \
+              --initramfs "$fixture/storage-initramfs.cpio" --disk "$disk" > "$log" 2>&1
+          }
+          positive_rc=0
+          run_guest "$fixture/storage.img" "$evidence/storage-positive.log" || positive_rc=$?
+          sha256sum --check --strict "$evidence/disk-before.txt" | tee "$evidence/disks-unchanged.txt"
+          if [[ $positive_rc != 0 ]]; then
+            tail -n 100 "$evidence/storage-positive.log" >&2
+            exit "$positive_rc"
+          fi
+          grep -Fxq 'GUEST_VIRTIO_BLOCK_READ=PASS' "$evidence/storage-positive.log"
+          grep -Fxq 'STORAGE_SMOKE=PASS' "$evidence/storage-positive.log"
+          negative_rc=0
+          run_guest "$fixture/storage-holdout.img" "$evidence/storage-holdout.log" || negative_rc=$?
+          sha256sum --check --strict "$evidence/disk-before.txt" | tee "$evidence/disks-unchanged.txt"
+          if [[ $negative_rc == 0 || $negative_rc == 124 ]] ||
+             ! grep -Fq 'STORAGE_FIXTURE_FAIL=payload-checksum' "$evidence/storage-holdout.log" ||
+             grep -Fq 'STORAGE_SMOKE=PASS' "$evidence/storage-holdout.log"; then
+            tail -n 100 "$evidence/storage-holdout.log" >&2
+            echo 'Wrong-disk guest did not reach the expected checksum rejection.' >&2
+            exit 1
+          fi
+          tail -n 16 "$evidence/storage-positive.log"
+          printf 'holdout_exit_status=%s\nholdout_guest_checksum_rejection=verified\n' "$negative_rc" > "$evidence/storage-holdout.txt"
+          {
+            echo '### Native VirtIO-MMIO block checkpoint passed'
+            echo 'Debian Linux PID 1 observed a read-only virtual block device, read the challenge sector and proved receipt via dedicated PIO.'
+            echo 'The same guest rejected a one-byte-changed holdout and both host files retained their original SHA256.'
+            echo 'This is a raw read-only block test, not an Android mount or full Android boot.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save real KVM storage proof as text
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-read-only-block-evidence
+          path: evidence-storage/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save storage diagnostics as text
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-storage-failure-logs
+          path: evidence-storage/
+          if-no-files-found: ignore
+          retention-days: 7

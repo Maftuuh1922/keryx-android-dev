@@ -1,6 +1,8 @@
 //! Narrow Linux/x86 direct boot of trusted bzImage + newc fixtures.
 //! References: Linux x86 boot protocol, Linux zero page, and Linux KVM API.
 use super::*;
+#[path = "virtio_block.rs"]
+mod virtio_block;
 use std::{collections::VecDeque, io::Read, path::Path};
 
 const RAM: usize = 384 * 1024 * 1024;
@@ -16,24 +18,29 @@ const LOW_BOUNDARY: usize = 0x100000;
 const BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
 // The first-phase smoke uses the real init image supplied by the trusted fixture.
 const AOSP_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 androidboot.hardware=android_agent_native androidboot.force_normal_boot=1\0";
+const STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5 virtio_mmio.device=4K@0xd0000000:5\0";
+const STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_BLOCK_READ=1\n";
 const AOSP_FIRST_STAGE_LOG: &str = "init: init first stage started!";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Goal {
     LinuxPid1,
     AospFirstStage,
+    VirtioStorage,
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
         match self {
             Self::LinuxPid1 => BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
+            Self::VirtioStorage => STORAGE_BOOT_ARGS,
         }
     }
     fn description(self) -> &'static str {
         match self {
             Self::LinuxPid1 => "Linux PID 1 proof",
             Self::AospFirstStage => "AOSP first-stage init log",
+            Self::VirtioStorage => "guest VirtIO block proof",
         }
     }
 }
@@ -195,6 +202,14 @@ impl Mapping {
         Ok((0..len).map(|n|unsafe {ptr::read_volatile(self.pointer.as_ptr().add(offset+n))}).collect())
     }
 }
+impl virtio_block::Memory for Mapping {
+    fn size(&self) -> usize { self.length }
+    fn read<const N: usize>(&self, address: usize) -> Result<[u8;N]> {
+        Mapping::read(self, address)
+    }
+    fn write(&mut self, address: usize, data: &[u8]) -> Result<()> { self.put(address, data) }
+}
+
 fn flat(selector:u16,seg_type:u8)->Segment {
     Segment{base:0,limit:u32::MAX,selector,seg_type,present:1,dpl:0,db:1,s:1,l:0,g:1,avl:0,unusable:0,padding:0}
 }
@@ -364,6 +379,8 @@ struct Devices {
     proof:bool,
     trace:VecDeque<u8>,
     aosp: Option<AospLog>,
+    storage_goal: bool,
+    storage_failure: Option<String>,
 }
 impl Devices {
     fn remember(&mut self,byte:u8) {
@@ -371,6 +388,22 @@ impl Devices {
         if self.trace.len()==MAX_TRACE{self.trace.pop_front();}
         self.trace.push_back(byte);
         if let Some(log) = &mut self.aosp { log.receive(byte); }
+        if self.storage_goal && byte == b'\n' && self.storage_failure.is_none() {
+            // Preserve a bounded guest failure even if the guest panics and
+            // KVM_RUN would otherwise remain in the kernel until the watchdog.
+            let mut tail: Vec<_> = self.trace.iter().rev().skip(1).take(128)
+                .take_while(|b| **b != b'\n').copied().collect();
+            tail.reverse();
+            if let Ok(line) = std::str::from_utf8(&tail) {
+                let line = line.trim_end_matches('\r');
+                if let Some(label) = line.strip_prefix("STORAGE_FIXTURE_FAIL=") {
+                    if !label.is_empty() && label.len() <= 64 &&
+                        label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+                        self.storage_failure = Some(line.to_owned());
+                    }
+                }
+            }
+        }
     }
     fn read(&mut self,port:u16)->u8{
         match port {
@@ -392,10 +425,11 @@ impl Devices {
         match port {
             DEBUG_PORT if self.aosp.is_none()=>{
                 // Dedicated proof port. Do not accept a matching byte sequence from printk/COM1.
-                if PROOF.get(self.marker_len).copied()==Some(value){
+                let expected = if self.storage_goal { STORAGE_PROOF } else { PROOF };
+                if expected.get(self.marker_len).copied()==Some(value){
                     self.marker_len+=1;
-                    if self.marker_len==PROOF.len(){self.proof=true;}
-                }else{self.marker_len=usize::from(value==PROOF[0]);}
+                    if self.marker_len==expected.len(){self.proof=true;}
+                }else{self.marker_len=usize::from(value==expected[0]);}
             },
             COM1..=0x3ff=>if let Some(out)=self.uart.write((port-COM1) as u8,value){self.remember(out);},
             0x70=>self.cmos=value&0x7f,
@@ -437,12 +471,41 @@ impl Devices {
     }
 }
 
-fn exit_mmio(run:&mut Mapping)->Result<()> {
-    let addr=u64::from_le_bytes(run.read(MMIO_ADDR)?);
-    let len=u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
-    let write=run.read::<1>(MMIO_IS_WRITE)?[0];
-    if !(1..=8).contains(&len) || write>1 || addr.checked_add(len as u64).is_none() {
-        return Err(invalid("bad Linux MMIO transfer header"));
+fn exit_mmio(
+    run: &mut Mapping,
+    ram: &mut Mapping,
+    vm: &File,
+    disk: Option<&mut virtio_block::Device>,
+    block_irq: &mut bool,
+) -> Result<()> {
+    let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
+    let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
+    let write = run.read::<1>(MMIO_IS_WRITE)?[0];
+    let end = addr.checked_add(len as u64).ok_or_else(|| invalid("MMIO address overflow"))?;
+    if !(1..=8).contains(&len) || write>1 {
+        return Err(invalid("bad MMIO transfer header"));
+    }
+    if let Some(device) = disk {
+        if (virtio_block::BASE..virtio_block::BASE+virtio_block::REGION).contains(&addr) {
+            if end > virtio_block::BASE+virtio_block::REGION {
+                return Err(invalid("VirtIO MMIO access crosses device window"));
+            }
+            let off = (addr-virtio_block::BASE) as usize;
+            let mut data = run.read::<8>(MMIO_DATA)?;
+            if write == 0 {
+                device.read(off, &mut data[..len])?;
+                run.put(MMIO_DATA, &data[..len])?;
+            } else {
+                device.write(ram, off, &data[..len])?;
+            }
+            let asserted = device.asserted();
+            if asserted != *block_irq {
+                with_input(vm, KVM_IRQ_LINE, &IrqLine{irq:virtio_block::IRQ,level:u32::from(asserted)})
+                    .map_err(|e|at("KVM_IRQ_LINE (VirtIO block)",e))?;
+                *block_irq = asserted;
+            }
+            return Ok(());
+        }
     }
     if addr<(RAM as u64) {
         return Err(invalid(format!("unexpected MMIO inside guest RAM at {addr:#x}")));
@@ -452,14 +515,21 @@ fn exit_mmio(run:&mut Mapping)->Result<()> {
 }
 
 pub fn boot_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
-    run_linux_fixture(image_path, initrd_path, Goal::LinuxPid1)
+    run_linux_fixture(image_path, initrd_path, Goal::LinuxPid1, None)
 }
 
 pub fn boot_aosp_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
-    run_linux_fixture(image_path, initrd_path, Goal::AospFirstStage)
+    run_linux_fixture(image_path, initrd_path, Goal::AospFirstStage, None)
 }
 
-fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal)->Result<()> {
+pub fn boot_storage_fixture(image_path: &Path, initrd_path: &Path, disk_path: &Path) -> Result<()> {
+    let disk = virtio_block::read_fixture(disk_path).map_err(|e| at("open read-only storage fixture",e))?;
+    run_linux_fixture(image_path,initrd_path,Goal::VirtioStorage,Some(virtio_block::Device::new(disk)))
+}
+
+fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
+    mut disk: Option<virtio_block::Device>,
+)->Result<()> {
     let (kvm,_)=open_kvm()?;
     let image=load_file(image_path,MAX_KERNEL)?;
     let initrd=load_file(initrd_path,MAX_INITRD)?;
@@ -487,8 +557,10 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal)->Result<()
 
     let mut devices=Devices {
         aosp: (goal == Goal::AospFirstStage).then(AospLog::default),
+        storage_goal: goal == Goal::VirtioStorage,
         ..Devices::default()
     };
+    let mut block_irq = false;
     let result=(||{
         for _ in 0..1_000_000 {
             match scalar(&vcpu,KVM_RUN,0) {
@@ -498,11 +570,23 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal)->Result<()
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
                 KVM_EXIT_IO=>devices.exit_io(&vm,&mut run)?,
-                KVM_EXIT_MMIO=>exit_mmio(&mut run)?,
+                KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, &vm, disk.as_mut(), &mut block_irq)?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
-            if devices.proof {return Ok(());}
+            if let Some(reason) = &devices.storage_failure {
+                return Err(invalid(format!("guest storage fixture reported {reason}")));
+            }
+            if devices.proof {
+                if goal == Goal::VirtioStorage {
+                    let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
+                    if reads == 0 {
+                        return Err(invalid("guest storage marker preceded any successful real VirtIO read"));
+                    }
+                    eprintln!("VirtIO storage guest marker received after {reads} successful block reads");
+                }
+                return Ok(());
+            }
             if let Some(line) = devices.aosp.as_ref().and_then(|log| log.proof.as_ref()) {
                 eprintln!("AOSP guest COM1 first-stage evidence: {line}");
                 return Ok(());
@@ -648,5 +732,17 @@ mod tests {
         assert!(a.contains("rdinit=/init") && a.contains("loglevel=7") && a.contains("printk.time=1"));
         assert!(a.contains("androidboot.hardware=android_agent_native") && !l.contains("androidboot"));
         assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospFirstStage).is_ok());
+    }
+    #[test]
+    fn storage_failure_line_is_reported_early_and_stays_scoped() {
+        let mut d = Devices {storage_goal:true, ..Devices::default()};
+        for &c in b"prefix STORAGE_FIXTURE_FAIL=irrelevant\nSTORAGE_FIXTURE_FAIL=payload-checksum\r\n" {
+            d.write(COM1,c);
+        }
+        assert_eq!(d.storage_failure.as_deref(),Some("STORAGE_FIXTURE_FAIL=payload-checksum"));
+        assert!(!d.proof);
+        let mut l = Devices::default();
+        for &c in b"STORAGE_FIXTURE_FAIL=irrelevant\n" {l.write(COM1,c);}
+        assert!(l.storage_failure.is_none());
     }
 }

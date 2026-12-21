@@ -18,8 +18,10 @@ Android Agent native VMM (Linux x86-64)
           Direct-boot the trusted Linux fixture and verify PID 1.
   aosp-init-smoke --kernel BZIMAGE --initramfs NEWC
           Observe the trusted AOSP /init first-stage startup line on guest COM1.
+  storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW
+          Prove guest reads from a bounded read-only VirtIO block fixture.
 
-No complete Android boot, disk, network, or third-party emulator runtime.";
+No complete Android boot, writable disk, network, or third-party emulator runtime.";
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn doctor() -> Result<(), String> {
@@ -56,6 +58,17 @@ fn aosp_worker(kernel: &OsStr, initramfs: &OsStr) -> Result<(), String> {
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn aosp_worker(_kernel: &OsStr, _initramfs: &OsStr) -> Result<(), String> { doctor() }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn storage_worker(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr) -> Result<(), String> {
+    linux_kvm::arm_deadline(64);
+    linux_kvm::boot_storage_fixture(Path::new(kernel), Path::new(initramfs), Path::new(disk))
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn storage_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr) -> Result<(), String> {
+    doctor()
+}
 
 fn bounded(worker:&str,args:&[&OsStr],seconds:u64)->Result<(),String>{
     // No external emulator executable: this binary's own worker invokes KVM_RUN.
@@ -99,6 +112,23 @@ fn aosp_bounded(kernel: &OsStr, initramfs: &OsStr) -> Result<(), String> {
     println!("AOSP_INIT_SMOKE=PASS");
     Ok(())
 }
+fn storage_bounded(kernel:&OsStr,initramfs:&OsStr,disk:&OsStr)->Result<(),String> {
+    bounded("--internal-storage-smoke-worker", &[kernel, initramfs, disk], 66)?;
+    println!("GUEST_VIRTIO_BLOCK_READ=PASS");
+    println!("STORAGE_SMOKE=PASS");
+    Ok(())
+}
+
+fn storage_args(values: &[OsString])->Result<(&OsStr,&OsStr,&OsStr),String>{
+    let [kf,kernel,rf,initramfs,df,disk]=values else {
+        return Err("expected storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
+    };
+    if kf!="--kernel" || rf!="--initramfs" || df!="--disk" {
+        return Err("expected storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
+    }
+    Ok((kernel,initramfs,disk))
+}
+
 fn fixture_args(values:&[OsString])->Result<(&OsStr,&OsStr),String>{
     match values {
         [k, kernel, i, initramfs] if k=="--kernel" && i=="--initramfs" => Ok((kernel,initramfs)),
@@ -119,7 +149,9 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-init-smoke"=>fixture_args(tail).and_then(|(k,i)|aosp_bounded(k,i)),
         [p,k,i] if p=="--internal-aosp-init-smoke-worker"=>aosp_worker(k,i),
         [p,k,i] if p=="--internal-linux-smoke-worker"=>linux_worker(k,i),
-        _=>Err("expected doctor, smoke, linux-smoke, or aosp-init-smoke; run --help".into()),
+        [p,tail @ ..] if p=="storage-smoke"=>storage_args(tail).and_then(|(k,i,d)|storage_bounded(k,i,d)),
+        [p,k,i,d] if p=="--internal-storage-smoke-worker"=>storage_worker(k,i,d),
+        _=>Err("expected doctor, smoke, linux-smoke, aosp-init-smoke, or storage-smoke; run --help".into()),
     };
     match answer{
         Ok(())=>process::ExitCode::SUCCESS,

@@ -15,4 +15,4 @@
 3. Hubungkan jalur tampilan 2D dan masukan guest. Bukti boot penuh: identitas build AOSP, `sys.boot_completed=1`, Home asli tampil, tap atau geser berhasil.
 4. Uji APK yang ditandatangani dan ukur waktu cold boot, RAM host, serta latensi input pada profil tetap. Boot Debian bukan pengganti bukti AOSP atau pengukuran Android.
 
-Belum ada build atau boot AOSP pada VMM ini yang diklaim berhasil.
+Fixture Android 17 resmi sudah mencapai [`init` tahap pertama](aosp-init-evidence.md). Belum ada bukti bahwa partisi dinamis berhasil dimuat, proses boot selesai, atau Home berfungsi. [Kontrak penyimpanan guest](aosp-storage-contract.md) menjelaskan pekerjaan yang memisahkan verifikasi disk Linux dari mount partisi AOSP.

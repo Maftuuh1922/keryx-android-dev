@@ -37,6 +37,17 @@ cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- aosp-init-
 
 Lihat [protokol bukti AOSP](../docs/aosp-init-evidence.md) dan [workflow terpisah](../.github/workflows/native-vmm-aosp.yml). Jangan menjalankan kernel atau ramdisk tak tepercaya. Uji ini tidak menguji Home, input, APK, performa Android, atau instalasi aplikasi.
 
+## Uji disk virtual baca-saja
+
+`storage-smoke` menambahkan sebuah disk perangkat uji lewat VirtIO MMIO. Kernel Linux guest harus membuka disk dan membaca penanda yang hanya dimuat dari file disk. Tidak ada mount atau penulisan disk fisik di host. Fixture adalah file raw biasa yang ukurannya dibatasi; ini bukan jalur membuka image Android produksi.
+
+```bash
+cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- storage-smoke \
+  --kernel /path/ke/linux --initramfs /path/ke/storage-fixture.cpio --disk /path/ke/fixture.raw
+```
+
+Lihat [workflow uji disk](../.github/workflows/native-vmm-storage.yml) dan [kontrak penyimpanan AOSP](../docs/aosp-storage-contract.md). Bukti baca disk Linux berbeda dari boot AOSP tahap kedua. Image Android resmi membutuhkan layout dan transport penyimpanan yang cocok serta tetap menggunakan mekanisme verifikasi Android.
+
 ## Cara membaca hasil
 
 - Uji `smoke` memverifikasi operasi CPU dan I/O saja.
