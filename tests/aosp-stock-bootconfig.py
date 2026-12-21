@@ -96,9 +96,13 @@ def verified_sdk_params(path):
             return params, images[0].file_size
 
 
-def render_bootconfig(params):
+def render_bootconfig(params, vold_hvc=False):
     values = {"androidboot.hardware": "ranchu", "androidboot.boot_devices": BOOT_DEVICES}
     values.update((key, params[key]) for key in VBMETA_KEYS)
+    if vold_hvc:
+        # The stock ranchu init service passes this existing property to logcat.
+        # One explicit filter; no arbitrary guest arguments or policy override.
+        values["androidboot.logcat"] = "*:S,vold:I"
     return "".join(f'{key} = "{value}"\n' for key, value in values.items()).encode("ascii")
 
 
@@ -116,6 +120,8 @@ def main():
     parser.add_argument("--initramfs", "--ramdisk", required=True,
                         help="exact r8 ramdisk decompressed to raw CPIO")
     parser.add_argument("--output", required=True, help="new augmented initramfs (does not overwrite)")
+    parser.add_argument("--vold-hvc", action="store_true",
+                        help="enable only stock vold log output on the ranchu diagnostic console")
     args = parser.parse_args()
     try:
         with regular_input(args.initramfs) as (f, size):
@@ -124,7 +130,7 @@ def main():
             require(hashlib.sha256(original).hexdigest() == CPIO_SHA256,
                     "stock CPIO hash mismatch")
         params, system_size = verified_sdk_params(args.archive)
-        text = render_bootconfig(params)
+        text = render_bootconfig(params, args.vold_hvc)
         suffix = trailer(len(original), text)
         with open(args.output, "xb") as f:
             f.write(original)

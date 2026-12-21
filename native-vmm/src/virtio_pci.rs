@@ -132,17 +132,23 @@ impl Pci {
     pub fn ports_many(&mut self, port: u16, width: usize, out: bool, data: &mut [u8],
         block: &Block, others: &mut [(&mut Self,&Block)]) -> io::Result<bool>
     {
-        self.ports_bus(port,width,out,data,block.asserted(),others)
+        self.ports_bus(port,width,out,data,block.asserted(),others,None)
+    }
+
+    pub fn data_and_console_ports(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
+        block:&Block, others:&mut [(&mut Self,&Block)], diag:(&mut Self,&console::Console)) -> io::Result<bool>
+    {
+        self.ports_bus(port,width,out,data,block.asserted(),others,Some(diag))
     }
 
     pub fn console_ports(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
         console:&console::Console) -> io::Result<bool>
     {
-        self.ports_bus(port,width,out,data,console.asserted(),&mut [])
+        self.ports_bus(port,width,out,data,console.asserted(),&mut [],None)
     }
 
     fn ports_bus(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
-        irq:bool, others:&mut [(&mut Self,&Block)]) -> io::Result<bool>
+        irq:bool, others:&mut [(&mut Self,&Block)], mut diag:Option<(&mut Self,&console::Console)>) -> io::Result<bool>
     {
         if !((ADDRESS..ADDRESS+4).contains(&port) || (DATA..DATA+4).contains(&port)) {return Ok(false);}
         if !matches!(width,1|2|4) || data.len()%width!=0 {
@@ -163,7 +169,12 @@ impl Pci {
                 if !out {word.fill(0xff);}
                 continue;
             };
-            if let Some((scratch, storage)) = others.iter_mut().find(|(endpoint,_)| endpoint.slot == slot) {
+            if let Some((transport,device)) = diag.as_mut().filter(|(endpoint,_)|endpoint.slot==slot) {
+                if !out {
+                    let cfg=transport.config(slot,device.asserted());
+                    word.copy_from_slice(&cfg[offset..offset+width]);
+                } else {transport.config_write(offset,word);}
+            } else if let Some((scratch, storage)) = others.iter_mut().find(|(endpoint,_)| endpoint.slot == slot) {
                 if !out {
                     let cfg=scratch.config(slot,storage.asserted());
                     word.copy_from_slice(&cfg[offset..offset+width]);
