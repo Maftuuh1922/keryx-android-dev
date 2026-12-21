@@ -58,12 +58,26 @@ pub struct MountLog {
     over: bool,
     evidence: Option<String>,
     bytes: u64,
+    receipt_candidates: u8,
 }
 impl MountLog {
     pub fn receive(&mut self, bytes:&[u8]) {
         self.bytes=self.bytes.saturating_add(bytes.len() as u64);
         for &b in bytes {
             if b==b'\n' {
+                // Only the mounted target receipt may be surfaced for troubleshooting;
+                // other logcat bytes remain internal and never get printed.
+                if !self.over && self.receipt_candidates < 12 &&
+                    self.line.windows(b"__mount(source=".len()).any(|w|w==b"__mount(source=") &&
+                    self.line.windows(b"target=/data,type=ext4".len()).any(|w|w==b"target=/data,type=ext4") {
+                    if let Ok(line) = std::str::from_utf8(&self.line) {
+                        let line = line.trim_end_matches('\r');
+                        if line.bytes().all(|b|(b' '..=b'~').contains(&b)) {
+                            eprintln!("AOSP HVC1 candidate (diagnostic, not proof): {line}");
+                            self.receipt_candidates += 1;
+                        }
+                    }
+                }
                 if !self.over && self.evidence.is_none() {
                     self.evidence=mount_evidence(&self.line).map(str::to_owned);
                 }

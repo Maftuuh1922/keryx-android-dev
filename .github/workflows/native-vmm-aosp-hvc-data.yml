@@ -8,6 +8,7 @@ on:
       - ".github/workflows/native-vmm-aosp-hvc-data.yml"
       - "tests/verify-aosp-data-evidence.py"
       - "native-vmm/src/virtio_console.rs"
+      - "native-vmm/src/aosp_hvc_log.rs"
 
 permissions:
   contents: read
