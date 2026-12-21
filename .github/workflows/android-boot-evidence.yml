@@ -24,12 +24,19 @@ jobs:
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-agent-home"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           # Use the runner's existing SDK license state, not a blanket acceptance.
           "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" </dev/null
           image_dir="$ANDROID_HOME/system-images/android-30/default/x86_64"
           test -f "$image_dir/system.img"
-          "$tools/avdmanager" create avd --name AndroidAgentEvidence --package "$IMAGE" <<< no
+          "$tools/avdmanager" create avd --name AndroidAgentEvidence --path "$ANDROID_AVD_HOME/AndroidAgentEvidence.avd" --package "$IMAGE" <<< no
+          "$tools/avdmanager" list avd
+          "$ANDROID_HOME/emulator/emulator" -list-avds | tee "$RUNNER_TEMP/agent-avd-names"
+          grep -Fxq AndroidAgentEvidence "$RUNNER_TEMP/agent-avd-names"
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Boot through the launcher and capture Home and app drawer
         shell: bash
