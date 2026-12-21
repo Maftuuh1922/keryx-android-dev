@@ -21,7 +21,7 @@ HVC_MOUNT = re.compile(
     r"^AOSP guest HVC1 /data mount evidence: "
     r"[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\s+"
     r"[0-9]+\s+[0-9]+\s+I\s+vold\s*:\s*\[libfs_mgr\]\s*"
-    r"__mount\(source=/dev(?:/block)?/dm-[0-9]+,target=/data,type=ext4\)=0(?:: Success)?$")
+    r"__mount\(source=(?:/dev(?:/block)?/dm-[0-9]+|/dev/block/mapper/userdata),target=/data,type=ext4\)=0(?:: Success)?$")
 USERDATA_IO = "AOSP PCI userdata evidence: 0000:00:05.0 completed a userdata disk read"
 PARTIAL = re.compile(r"(?:\[vdc\]|\b(?:vold|KeyMint|keystore2|dm-default-key|fs_mgr|apexd)\b|"
                      r"target=/data|metadata encryption|SELinux policy|init second stage)", re.I)

@@ -42,11 +42,14 @@ fn mount_evidence(line:&[u8])->Option<&str> {
     let payload=payload.trim_start().strip_prefix("__mount(source=")?;
     let (fields,status)=payload.split_once(")=")?;
     if status!="0" && status!="0: Success" {return None;}
-    let dm=fields.strip_suffix(",target=/data,type=ext4")?
-        .strip_prefix("/dev/block/dm-").or_else(||fields.strip_suffix(",target=/data,type=ext4")?.strip_prefix("/dev/dm-"))?;
-    if dm.is_empty() || !dm.bytes().all(|b|b.is_ascii_digit()) ||
-        !dm.parse::<u32>().is_ok_and(|n|n<(1<<20))
-    {return None;}
+    let source=fields.strip_suffix(",target=/data,type=ext4")?;
+    // This exact stock r8 path is the named Device Mapper endpoint for userdata.
+    // No arbitrary /dev/block/mapper aliases or raw disks are accepted.
+    let mapped=source=="/dev/block/mapper/userdata" || source
+        .strip_prefix("/dev/block/dm-").or_else(||source.strip_prefix("/dev/dm-"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit())
+            && n.parse::<u32>().is_ok_and(|n|n<(1<<20)));
+    if !mapped {return None;}
     // Forbid extra tokens between the validated separator and the expected message.
     if words.next()?!="[libfs_mgr]" {return None;}
     Some(line)
@@ -104,6 +107,8 @@ mod tests {
         assert_eq!(mount_evidence(VALID.as_bytes()),Some(VALID));
         assert!(mount_evidence(VALID.replace("0: Success","0").as_bytes()).is_some());
         assert!(mount_evidence(VALID.replace("/dev/block/dm-","/dev/dm-").as_bytes()).is_some());
+        assert!(mount_evidence(VALID.replace("/dev/block/dm-14","/dev/block/mapper/userdata").as_bytes()).is_some());
+        assert!(mount_evidence(VALID.replace("/dev/block/dm-14","/dev/block/mapper/other").as_bytes()).is_none());
         for bad in [
             VALID.replace("vold","other"),
             VALID.replace(" I "," E "),
