@@ -3,7 +3,7 @@
 use std::{
     fs::{File, OpenOptions},
     io,
-    os::{fd::AsRawFd, unix::fs::{FileExt, OpenOptionsExt}},
+    os::{fd::AsRawFd, unix::fs::{FileExt, MetadataExt, OpenOptionsExt}},
     path::Path,
 };
 
@@ -15,6 +15,7 @@ const O_PATH: i32 = 0x20_0000;
 pub struct FileDisk {
     file: File,
     size: u64,
+    identity: (u64, u64),
 }
 
 impl FileDisk {
@@ -32,10 +33,12 @@ impl FileDisk {
         // This kernel-owned descriptor reference pins the already checked file
         // even if the supplied pathname is renamed or replaced during open.
         let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
-        Ok(Self { file, size })
+        Ok(Self { file, size, identity: (meta.dev(), meta.ino()) })
     }
 
     pub fn size(&self) -> u64 { self.size }
+
+    pub fn identity(&self) -> (u64, u64) { self.identity }
 
     pub fn read_exact_at(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
         let size = u64::try_from(output.len())

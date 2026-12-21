@@ -11,16 +11,20 @@ use std::{
 
 #[path = "file_disk.rs"]
 mod file_disk;
+#[path = "scratch_disk.rs"]
+mod scratch_disk;
 
 enum Backing {
     Memory(Vec<u8>),
     File(file_disk::FileDisk),
+    Scratch(scratch_disk::ScratchDisk),
 }
 impl Backing {
     fn size(&self) -> u64 {
         match self {
             Self::Memory(data) => data.len() as u64,
             Self::File(file) => file.size(),
+            Self::Scratch(file) => file.size(),
         }
     }
     fn read_at(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
@@ -35,11 +39,12 @@ impl Backing {
                 Ok(())
             }
             Self::File(file) => file.read_exact_at(offset, data),
+            Self::Scratch(file) => file.read_exact_at(offset, data),
         }
     }
     #[cfg(test)]
     fn memory(&self) -> &[u8] {
-        match self { Self::Memory(data) => data, Self::File(_) => panic!("expected test memory backing") }
+        match self { Self::Memory(data) => data, _ => panic!("expected test memory backing") }
     }
 }
 
@@ -51,7 +56,9 @@ const PRIMARY_GPT_OFFSET: u64 = SECTOR as u64;
 const MAX_DISK: usize = 16 * 1024 * 1024;
 const MAX_REQUEST: usize = 512 * 1024;
 const MAX_QUEUE: usize = 128;
-const FEATURES: u64 = (1 << 32) | (1 << 5); // VERSION_1, VIRTIO_BLK_F_RO
+const VERSION_1: u64 = 1 << 32;
+const FEATURE_RO: u64 = 1 << 5;
+const FEATURE_FLUSH: u64 = 1 << 9;
 const FEATURES_OK: u32 = 8;
 const DRIVER_OK: u32 = 4;
 const NEEDS_RESET: u32 = 64;
@@ -209,10 +216,38 @@ impl GptProbe {
 #[derive(Default)]
 struct Transfers {
     read: bool,
+    write: bool,
+    flush: bool,
     gpt: Option<GptRead>,
 }
 
-fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer],gpt:Option<&GptProbe>)
+fn copy_in(mem: &impl Memory, buffers: &[Buffer], mut skip: usize, data: &mut [u8]) -> io::Result<()> {
+    // A validated maximum request and the descriptor bounds constrain each copy.
+    let mut done = 0;
+    for buffer in buffers.iter().filter(|b| !b.writable) {
+        let skip_here = skip.min(buffer.range.len());
+        skip -= skip_here;
+        let mut pos = buffer.range.start + skip_here;
+        while pos < buffer.range.end {
+            let count = (buffer.range.end - pos).min(data.len() - done);
+            if count == 0 { return Err(invalid("excess VirtIO outgoing request bytes")); }
+            if count >= 512 {
+                data[done..done+512].copy_from_slice(&mem.read::<512>(pos)?);
+                pos += 512;
+                done += 512;
+            } else {
+                data[done] = mem.read::<1>(pos)?[0];
+                pos += 1;
+                done += 1;
+            }
+        }
+    }
+    if skip != 0 || done != data.len() { return Err(invalid("truncated VirtIO outgoing request")); }
+    Ok(())
+}
+
+fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer],gpt:Option<&GptProbe>,
+    flush_negotiated: bool)
     ->io::Result<(u32,Transfers)> {
 
     let readonly_total:usize=buffers.iter().filter(|b|!b.writable).map(|b|b.range.len()).sum();
@@ -252,9 +287,35 @@ fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer],gpt:Option<&GptPro
                 } else {S_IOERR}
             } else {S_IOERR}
         },
-        0|1=>S_IOERR, // invalid read or any attempted write
+        1 if writable_total == 1 && readonly_total > 16 && (readonly_total-16) % SECTOR == 0 => {
+            match (disk, sector.checked_mul(SECTOR as u64)) {
+                (Backing::Scratch(file), Some(offset))
+                    if offset.checked_add((readonly_total-16) as u64).is_some_and(|end| end <= file.size()) =>
+                {
+                    let mut data = vec![0u8; readonly_total-16];
+                    copy_in(mem, buffers, 16, &mut data)?;
+                    if file.write_all_at(offset, &data).is_ok() {
+                        transfers.write = true;
+                        S_OK
+                    } else { S_IOERR }
+                }
+                _ => S_IOERR, // stock is never written or reopened writable
+            }
+        },
+        0|1=>S_IOERR,
+        4 if flush_negotiated && readonly_total == 16 && writable_total == 1 && sector == 0 => {
+            match disk {
+                Backing::Scratch(file) if file.sync_data().is_ok() => {
+                    transfers.flush = true;
+                    S_OK
+                }
+                Backing::Scratch(_) => S_IOERR,
+                _ => S_UNSUPP,
+            }
+        },
         8 if readonly_total==16 && payload==20=>{
-            let serial=b"ANDROID-AGENT-RO-001";
+            let serial = if matches!(disk, Backing::Scratch(_)) { b"ANDROID-AGENT-RW-001" }
+                         else { b"ANDROID-AGENT-RO-001" };
             copy_out(mem,buffers,serial)?;wrote=serial.len();S_OK
         },
         _=>S_UNSUPP,
@@ -273,6 +334,8 @@ pub struct Device {
     interrupt:u32,
     queue:Queue,
     reads:u64,
+    writes:u64,
+    flushes:u64,
     gpt: Option<GptProbe>,
 }
 impl Device {
@@ -290,10 +353,21 @@ impl Device {
     pub fn completed_gpt_read(&self) -> Option<GptRead> {
         self.gpt.as_ref().and_then(|probe| probe.completed)
     }
+    pub fn open_scratch(path: &Path, stock: &Self) -> io::Result<Self> {
+        let Backing::File(file) = &stock.disk else {
+            return Err(invalid("scratch requires a pinned read-only stock file"));
+        };
+        Ok(Self::from_backing(Backing::Scratch(scratch_disk::ScratchDisk::open(path, file.identity())?)))
+    }
+    fn features(&self) -> u64 {
+        VERSION_1 | if matches!(&self.disk, Backing::Scratch(_)) { FEATURE_FLUSH } else { FEATURE_RO }
+    }
     fn from_backing(disk: Backing) -> Self {
-        Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0,gpt:None}
+        Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0,writes:0,flushes:0,gpt:None}
     }
     pub fn reads(&self)->u64 {self.reads}
+    pub fn writes(&self)->u64 {self.writes}
+    pub fn flushes(&self)->u64 {self.flushes}
     pub fn asserted(&self)->bool {self.interrupt!=0}
     pub fn pci_isr(&self) -> u32 { self.interrupt }
 
@@ -335,7 +409,7 @@ impl Device {
             0x04=>2,
             0x08=>2, // VIRTIO_ID_BLOCK
             0x0c=>u32::from_le_bytes(*b"AGNT"),
-            0x10 if self.device_sel<2=>(FEATURES>>(self.device_sel*32)) as u32,
+            0x10 if self.device_sel<2=>(self.features()>>(self.device_sel*32)) as u32,
             0x34 if self.selected==0=>MAX_QUEUE as u32,
             0x44 if self.selected==0=>u32::from(self.queue.ready),
             0x60=>self.interrupt,
@@ -390,7 +464,7 @@ impl Device {
         }
         let mut wanted=(self.status&NEEDS_RESET)|(value&0x8f);
         if wanted&FEATURES_OK!=0 &&
-            (wanted&3!=3 || self.accepted&!FEATURES!=0 || self.accepted&(1<<32)==0) {
+            (wanted&3!=3 || self.accepted&!self.features()!=0 || self.accepted&VERSION_1==0) {
             wanted&=!FEATURES_OK;
         }
         if wanted&DRIVER_OK!=0 && (wanted&FEATURES_OK==0||!self.queue.ready){wanted&=!DRIVER_OK;}
@@ -408,24 +482,30 @@ impl Device {
         if pending>self.queue.n{return Err(invalid("VirtIO available index exceeds queue capacity"));}
         fence(Ordering::Acquire);
         let mut completed_gpt = None;
+        let (mut reads, mut writes, mut flushes) = (0u64, 0u64, 0u64);
         for _ in 0..pending{
             let avail_slot=self.queue.seen as usize&(self.queue.n-1);
             let head=u16::from_le_bytes(mem.read(rings.avail.start+4+2*avail_slot)?);
             let chain=read_chain(mem,&self.queue,&rings,head)?;
-            let (len,transfer)=serve(mem,&self.disk,&chain,self.gpt.as_ref())?;
+            let (len,transfer)=serve(mem,&self.disk,&chain,self.gpt.as_ref(),self.accepted&FEATURE_FLUSH!=0)?;
             let used_slot=self.queue.tail as usize&(self.queue.n-1);
             let entry=rings.used.start+4+8*used_slot;
             mem.write(entry,&u32::from(head).to_le_bytes())?;
             mem.write(entry+4,&len.to_le_bytes())?;
             self.queue.seen=self.queue.seen.wrapping_add(1);
             self.queue.tail=self.queue.tail.wrapping_add(1);
-            if transfer.read{self.reads=self.reads.saturating_add(1);}
+            if transfer.read { reads += 1; }
+            if transfer.write { writes += 1; }
+            if transfer.flush { flushes += 1; }
             completed_gpt = completed_gpt.or(transfer.gpt);
         }
         if pending!=0{
             fence(Ordering::Release);
             mem.write(rings.used.start+2,&self.queue.tail.to_le_bytes())?;
             fence(Ordering::SeqCst);
+            self.reads = self.reads.saturating_add(reads);
+            self.writes = self.writes.saturating_add(writes);
+            self.flushes = self.flushes.saturating_add(flushes);
             // Observe only transfers published as completed in the guest's used ring.
             if let Some(probe) = &mut self.gpt {
                 probe.completed = probe.completed.or(completed_gpt);
@@ -568,6 +648,71 @@ mod tests {
         header[12..16].copy_from_slice(&92u32.to_le_bytes());
         header[24..32].copy_from_slice(&1u64.to_le_bytes());
         header
+    }
+
+    #[test]
+    fn scratch_queue_writes_and_flushes_only_its_distinct_file() {
+        use std::{os::unix::fs::FileExt, time::{SystemTime,UNIX_EPOCH}};
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("vmm-scratch-queue-{}-{unique}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let stock_path = dir.join("stock");
+        fs::write(&stock_path,[0x53;512]).unwrap();
+        let stock = Device::open_file(&stock_path).unwrap();
+        let scratch_path = dir.join("metadata");
+        let on_disk = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+            .open(&scratch_path).unwrap();
+        on_disk.set_len(16*1024*1024).unwrap();
+        let mut d = Device::open_scratch(&scratch_path,&stock).unwrap();
+        let mut m = Ram(vec![0;0x10000]);
+        reg(&mut d,&mut m,0x70,3);
+        reg(&mut d,&mut m,0x24,1);
+        reg(&mut d,&mut m,0x20,1);
+        reg(&mut d,&mut m,0x24,0);
+        reg(&mut d,&mut m,0x20,FEATURE_FLUSH as u32);
+        reg(&mut d,&mut m,0x70,11);
+        reg(&mut d,&mut m,0x38,8);
+        reg(&mut d,&mut m,0x80,0x1000);
+        reg(&mut d,&mut m,0x90,0x2000);
+        reg(&mut d,&mut m,0xa0,0x3000);
+        reg(&mut d,&mut m,0x44,1);
+        reg(&mut d,&mut m,0x70,15);
+        assert_eq!(get(&d,0x70),15);
+        assert_eq!(get(&d,0x10), FEATURE_FLUSH as u32);
+        assert_eq!(get(&stock,0x10), FEATURE_RO as u32);
+
+        request(&mut m,1,8);
+        let bytes = [0x6d;512];
+        m.write(0x5000,&bytes).unwrap();
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<1>(0x6000).unwrap(),[S_OK]);
+        assert_eq!(d.writes(),1);
+        assert_eq!(d.flushes(),0);
+        let mut raw = [0;512];
+        on_disk.read_exact_at(&mut raw,512*8).unwrap();
+        assert_eq!(raw,bytes);
+        assert_eq!(fs::read(&stock_path).unwrap(),vec![0x53;512]);
+
+        request(&mut m,4,0);
+        desc(&mut m,0,0x4000,16,1,2);
+        m.write(0x2004,&0u16.to_le_bytes()).unwrap();
+        m.write(0x2002,&2u16.to_le_bytes()).unwrap();
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<1>(0x6000).unwrap(),[S_OK]);
+        assert_eq!(d.writes(),1);
+        assert_eq!(d.flushes(),1);
+
+        request(&mut m,1,u64::MAX);
+        m.write(0x2006,&0u16.to_le_bytes()).unwrap();
+        m.write(0x2002,&3u16.to_le_bytes()).unwrap();
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<1>(0x6000).unwrap(),[S_IOERR]);
+        assert_eq!(d.writes(),1);
+        assert_eq!(d.flushes(),1);
+        assert_eq!(on_disk.metadata().unwrap().len(),16*1024*1024);
     }
 
     #[test]

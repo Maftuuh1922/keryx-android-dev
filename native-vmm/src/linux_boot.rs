@@ -23,6 +23,8 @@ const AOSP_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f
 const STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5 virtio_mmio.device=4K@0xd0000000:5\0";
 const PCI_STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
 const AOSP_PCI_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 8250.nr_uarts=1 clocksource=pit androidboot.hardware=ranchu androidboot.force_normal_boot=1\0";
+const AOSP_MOUNT_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 8250.nr_uarts=1 clocksource=pit bootconfig\0";
+const DUAL_STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_DUAL_READ_WRITE=1\n";
 const STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_BLOCK_READ=1\n";
 const STORAGE_WRONG_SECTOR: &[u8] = b"NATIVE_VIRTIO_WRONG_SECTOR=1\n";
 const AOSP_FIRST_STAGE_LOG: &str = "init: init first stage started!";
@@ -34,6 +36,8 @@ enum Goal {
     VirtioStorage,
     PciStorage,
     AospPciGpt,
+    PciDualStorage,
+    AospMount,
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
@@ -43,6 +47,8 @@ impl Goal {
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
             Self::AospPciGpt => AOSP_PCI_BOOT_ARGS,
+            Self::PciDualStorage => PCI_STORAGE_BOOT_ARGS,
+            Self::AospMount => AOSP_MOUNT_BOOT_ARGS,
         }
     }
     fn description(self) -> &'static str {
@@ -52,6 +58,8 @@ impl Goal {
             Self::VirtioStorage => "guest VirtIO MMIO block proof",
             Self::PciStorage => "guest VirtIO PCI block proof",
             Self::AospPciGpt => "AOSP first-stage COM1 and stock PCI system GPT read proofs",
+            Self::PciDualStorage => "guest VirtIO PCI dual-disk I/O proof",
+            Self::AospMount => "genuine AOSP first-stage metadata/system/vendor mount proofs",
         }
     }
 }
@@ -101,6 +109,24 @@ fn put32(p:&mut [u8],addr:usize,value:usize)->Result<()> {
     Ok(())
 }
 
+fn check_bootconfig(initrd: &[u8]) -> Result<()> {
+    const MAGIC: &[u8] = b"#BOOTCONFIG\n";
+    const CAP: usize = 32 * 1024;
+    let trailer = initrd.strip_suffix(MAGIC)
+        .ok_or_else(|| invalid("AOSP mount probe requires a bootconfig-appended trusted initramfs"))?;
+    let end = trailer.len().checked_sub(8).ok_or_else(|| invalid("truncated bootconfig trailer"))?;
+    let length = usize32(trailer, end)?;
+    let expected = u32_at(trailer, end+4)?;
+    let start = end.checked_sub(length).filter(|&n|n>=6 && (1..=CAP).contains(&length))
+        .ok_or_else(|| invalid("bootconfig trailer length outside byte budget"))?;
+    let data = &initrd[start..end];
+    let actual = data.iter().fold(0u32, |sum, &byte| sum.wrapping_add(u32::from(byte)));
+    if expected != actual || !data.ends_with(&[0]) {
+        return Err(invalid("bootconfig trailer checksum or termination invalid"));
+    }
+    Ok(())
+}
+
 struct Layout {
     file_start:usize, payload_bytes:usize, load:usize, initrd:usize, zero:[u8;PAGE],
 }
@@ -115,6 +141,7 @@ impl Layout {
         if !initrd.starts_with(b"070701") && !initrd.starts_with(b"070702") {
             return Err(invalid("requires the trusted newc initramfs fixture (uncompressed)"));
         }
+        if goal == Goal::AospMount { check_bootconfig(initrd)?; }
         let version_header_end=0x202 + get::<1>(image,0x201)?[0] as usize;
         if !(0x264..=0x302).contains(&version_header_end) {
             return Err(invalid("unsupported setup header length"));
@@ -341,6 +368,35 @@ fn kernel_log_body(line: &[u8]) -> Option<&str> {
     Some(body)
 }
 
+const META_MOUNT: u8 = 1;
+const SYSTEM_MOUNT: u8 = 2;
+const VENDOR_MOUNT: u8 = 4;
+const ALL_MOUNTS: u8 = META_MOUNT | SYSTEM_MOUNT | VENDOR_MOUNT;
+
+fn fs_mgr_mount_success(body: &str) -> Option<u8> {
+    // First-stage init's libfs_mgr emits this only after an actual mount(2) call.
+    // Source and target must match a stock filesystem. Do not accept overlayfs,
+    // attempts, standalone ext4 messages, or generic substring success labels.
+    let body = body.strip_prefix("init: ").unwrap_or(body);
+    let msg = body.strip_prefix("[libfs_mgr]")?.trim_start();
+    let (fields, result) = msg.strip_prefix("__mount(source=")?.split_once(")=")?;
+    if result != "0" && !result.strip_prefix("0:").is_some_and(|v| v.starts_with(' ')) {
+        return None;
+    }
+    let (source, rest) = fields.split_once(",target=")?;
+    let (target, kind) = rest.split_once(",type=")?;
+    let dm = source.strip_prefix("/dev/block/dm-").or_else(||source.strip_prefix("/dev/dm-"))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()));
+    match (target, kind) {
+        ("/metadata","ext4")
+            if source == "/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata" =>
+        { Some(META_MOUNT) }
+        ("/system","ext4"|"erofs") if dm => Some(SYSTEM_MOUNT),
+        ("/vendor","ext4"|"erofs") if dm => Some(VENDOR_MOUNT),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct AospLog {
     line: Vec<u8>,
@@ -349,11 +405,13 @@ struct AospLog {
     diagnostics: usize,
     pci_probe: bool,
     panic: bool,
+    mounts: bool,
+    mounted: u8,
 }
 impl AospLog {
     fn receive(&mut self, byte: u8) {
         const MAX_LINE: usize = 384;
-        const MAX_DIAGNOSTIC_LINES: usize = 18;
+        let max_diagnostics = if self.mounts { 72 } else { 18 };
         if byte != b'\n' {
             if self.line.len() < MAX_LINE {
                 self.line.push(byte);
@@ -370,13 +428,24 @@ impl AospLog {
                         self.proof = std::str::from_utf8(&self.line).ok()
                             .map(|s| s.trim_end_matches('\r').to_owned());
                     }
-                } else if self.diagnostics < MAX_DIAGNOSTIC_LINES &&
+                }
+                let mount = (self.mounts && self.proof.is_some()).then(|| fs_mgr_mount_success(body)).flatten();
+                if let Some(bit) = mount {
+                    if self.mounted & bit == 0 {
+                        let safe = String::from_utf8_lossy(&self.line);
+                        eprintln!("AOSP guest COM1 mount evidence: {}", safe.trim_end_matches('\r').chars()
+                            .filter(|c| !c.is_control()).collect::<String>());
+                        self.mounted |= bit;
+                    }
+                } else if body != AOSP_FIRST_STAGE_LOG && self.diagnostics < max_diagnostics &&
                     (body.starts_with("Run /init as init process") ||
                      body.starts_with("Failed to execute /init") ||
                      body.starts_with("Kernel panic") ||
                      body.starts_with("init: ") ||
                      (self.pci_probe && (body.starts_with("pci 0000:00:03.0:") ||
-                      body.starts_with("virtio_blk ") || body.starts_with("vda: ")))) {
+                      body.starts_with("pci 0000:00:06.0:") ||
+                      body.starts_with("virtio_blk ") || body.starts_with("vda: ") ||
+                      body.starts_with("vdb: ")))) {
                     // Selected guest diagnostics are bounded and never treated as proof.
                     let safe: String = body.chars().filter(|c| !c.is_control()).collect();
                     eprintln!("AOSP guest COM1: {safe}");
@@ -398,6 +467,7 @@ struct Devices {
     trace:VecDeque<u8>,
     aosp: Option<AospLog>,
     storage_goal: bool,
+    dual_goal: bool,
     storage_failure: Option<String>,
     storage_wrong_len: usize,
     storage_wrong_sector: bool,
@@ -408,7 +478,7 @@ impl Devices {
         if self.trace.len()==MAX_TRACE{self.trace.pop_front();}
         self.trace.push_back(byte);
         if let Some(log) = &mut self.aosp { log.receive(byte); }
-        if self.storage_goal && byte == b'\n' && self.storage_failure.is_none() {
+        if (self.storage_goal || self.dual_goal) && byte == b'\n' && self.storage_failure.is_none() {
             // Preserve a bounded guest failure even if the guest panics and
             // KVM_RUN would otherwise remain in the kernel until the watchdog.
             let mut tail: Vec<_> = self.trace.iter().rev().skip(1).take(128)
@@ -453,7 +523,8 @@ impl Devices {
                         self.storage_wrong_len = usize::from(value == STORAGE_WRONG_SECTOR[0]);
                     }
                 }
-                let expected = if self.storage_goal { STORAGE_PROOF } else { PROOF };
+                let expected = if self.dual_goal { DUAL_STORAGE_PROOF }
+                    else if self.storage_goal { STORAGE_PROOF } else { PROOF };
                 if expected.get(self.marker_len).copied()==Some(value){
                     self.marker_len+=1;
                     if self.marker_len==expected.len(){self.proof=true;}
@@ -466,6 +537,7 @@ impl Devices {
     }
     fn exit_io(&mut self,vm:&File,run:&mut Mapping,
         pci: Option<(&mut virtio_pci::Pci,&virtio_block::Device)>,
+        scratch: Option<(&mut virtio_pci::Pci,&virtio_block::Device)>,
     )->Result<()> {
         let [dir,width,pl,ph,c0,c1,c2,c3]=run.read(RUN_IO_FIELDS)?;
         let width=usize::from(width);
@@ -478,7 +550,7 @@ impl Devices {
             if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
             if (0xcf8..=0xcff).contains(&port) {
                 let mut data = if dir == KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
-                if transport.ports(port,width,dir == KVM_EXIT_IO_OUT,&mut data,block)? {
+                if transport.ports_pair(port,width,dir == KVM_EXIT_IO_OUT,&mut data,block,scratch)? {
                     if dir == 0 {run.put(off,&data)?;}
                     return Ok(());
                 }
@@ -516,6 +588,7 @@ fn exit_mmio(
     ram: &mut Mapping,
     disk: Option<&mut virtio_block::Device>,
     pci: Option<&mut virtio_pci::Pci>,
+    scratch: Option<(&mut virtio_pci::Pci,&mut virtio_block::Device)>,
 ) -> Result<()> {
     let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
     let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
@@ -524,9 +597,19 @@ fn exit_mmio(
     if !(1..=8).contains(&len) || write>1 {
         return Err(invalid("bad MMIO transfer header"));
     }
+    if let Some((transport, device)) = scratch {
+        let base = transport.base();
+        if (base..base+virtio_pci::SIZE).contains(&addr) {
+            if end > base+virtio_pci::SIZE { return Err(invalid("VirtIO scratch access crosses its PCI BAR")); }
+            let mut data = run.read::<8>(MMIO_DATA)?;
+            transport.mmio(ram, device, (addr-base) as usize, write!=0, &mut data[..len])?;
+            if write==0 { run.put(MMIO_DATA,&data[..len])?; }
+            return Ok(());
+        }
+    }
     if let Some(device) = disk {
-        let (base,extent)=if pci.is_some() {(virtio_pci::BASE,virtio_pci::SIZE)}
-                          else {(virtio_block::BASE,virtio_block::REGION)};
+        let (base,extent)=pci.as_ref().map_or((virtio_block::BASE,virtio_block::REGION),
+            |p|(p.base(),virtio_pci::SIZE));
         if (base..base+extent).contains(&addr) {
             if end > base+extent {return Err(invalid("VirtIO access crosses MMIO device window"));}
             let off = (addr-base) as usize;
@@ -550,32 +633,49 @@ fn exit_mmio(
 }
 
 pub fn boot_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
-    run_linux_fixture(image_path, initrd_path, Goal::LinuxPid1, None)
+    run_linux_fixture(image_path, initrd_path, Goal::LinuxPid1, None, None)
 }
 
 pub fn boot_aosp_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
-    run_linux_fixture(image_path, initrd_path, Goal::AospFirstStage, None)
+    run_linux_fixture(image_path, initrd_path, Goal::AospFirstStage, None, None)
 }
 
 pub fn boot_storage_fixture(image_path: &Path, initrd_path: &Path, disk_path: &Path) -> Result<()> {
     let disk = virtio_block::read_fixture(disk_path).map_err(|e| at("open read-only storage fixture",e))?;
-    run_linux_fixture(image_path,initrd_path,Goal::VirtioStorage,Some(virtio_block::Device::new(disk)))
+    run_linux_fixture(image_path,initrd_path,Goal::VirtioStorage,Some(virtio_block::Device::new(disk)),None)
 }
 
 pub fn boot_pci_storage_fixture(image_path:&Path, initrd_path:&Path, disk_path:&Path)->Result<()> {
     let device=virtio_block::Device::open_file(disk_path)
         .map_err(|e|at("open read-only file-backed PCI disk fixture",e))?;
-    run_linux_fixture(image_path,initrd_path,Goal::PciStorage,Some(device))
+    run_linux_fixture(image_path,initrd_path,Goal::PciStorage,Some(device),None)
 }
 
 pub fn boot_aosp_pci_probe(image_path: &Path, initrd_path: &Path, disk_path: &Path) -> Result<()> {
     let device = virtio_block::Device::open_system_gpt_file(disk_path)
         .map_err(|e| at("open read-only AOSP PCI system disk fixture", e))?;
-    run_linux_fixture(image_path, initrd_path, Goal::AospPciGpt, Some(device))
+    run_linux_fixture(image_path, initrd_path, Goal::AospPciGpt, Some(device),None)
+}
+
+pub fn boot_pci_dual_storage(image_path: &Path, initrd_path: &Path, disk_path: &Path, scratch_path: &Path) -> Result<()> {
+    let disk = virtio_block::Device::open_file(disk_path)
+        .map_err(|e| at("open read-only PCI stock fixture", e))?;
+    let scratch = virtio_block::Device::open_scratch(scratch_path, &disk)
+        .map_err(|e| at("open dedicated PCI metadata scratch fixture", e))?;
+    run_linux_fixture(image_path, initrd_path, Goal::PciDualStorage, Some(disk), Some(scratch))
+}
+
+pub fn boot_aosp_mount_probe(image_path: &Path, initrd_path: &Path, disk_path: &Path, scratch_path: &Path) -> Result<()> {
+    let disk = virtio_block::Device::open_system_gpt_file(disk_path)
+        .map_err(|e| at("open read-only AOSP PCI system disk fixture", e))?;
+    let scratch = virtio_block::Device::open_scratch(scratch_path, &disk)
+        .map_err(|e| at("open dedicated AOSP PCI metadata scratch fixture", e))?;
+    run_linux_fixture(image_path, initrd_path, Goal::AospMount, Some(disk), Some(scratch))
 }
 
 fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
     mut disk: Option<virtio_block::Device>,
+    mut scratch: Option<virtio_block::Device>,
 )->Result<()> {
     let (kvm,_)=open_kvm()?;
     let image=load_file(image_path,MAX_KERNEL)?;
@@ -603,19 +703,23 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
     setup_protected_cpu(&kvm,&vcpu,layout.load)?;
 
     let mut devices=Devices {
-        aosp: matches!(goal, Goal::AospFirstStage | Goal::AospPciGpt).then(|| AospLog {
-            pci_probe: goal == Goal::AospPciGpt,
+        aosp: matches!(goal, Goal::AospFirstStage | Goal::AospPciGpt | Goal::AospMount).then(|| AospLog {
+            pci_probe: matches!(goal, Goal::AospPciGpt | Goal::AospMount),
+            mounts: goal == Goal::AospMount,
             ..AospLog::default()
         }),
         storage_goal: matches!(goal, Goal::VirtioStorage | Goal::PciStorage),
+        dual_goal: goal == Goal::PciDualStorage,
         ..Devices::default()
     };
     let mut block_irq = false;
     let mut pci = match goal {
         Goal::PciStorage => Some(virtio_pci::Pci::linux()),
-        Goal::AospPciGpt => Some(virtio_pci::Pci::aosp_system()),
+        Goal::AospPciGpt | Goal::AospMount | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
         _ => None,
     };
+    let mut scratch_pci = scratch.as_ref().map(|_|virtio_pci::Pci::metadata());
+    let mut scratch_reported = false;
     let mut aosp_reported = false;
     let mut gpt_reported = false;
     let result=(||{
@@ -626,8 +730,10 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                 Err(e)=>return Err(at("KVM_RUN (Linux)",e)),
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
-                KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()))?,
-                KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut())?,
+                KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()),
+                    scratch_pci.as_mut().zip(scratch.as_ref()))?,
+                KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut(),
+                    scratch_pci.as_mut().zip(scratch.as_mut()))?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
@@ -639,7 +745,8 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
             }
             if let Some(device) = &disk {
                 let (irq,asserted)=match &pci {
-                    Some(p)=>(virtio_pci::IRQ,p.asserted(device)),
+                    Some(p)=>(virtio_pci::IRQ,p.asserted(device) ||
+                        scratch_pci.as_ref().zip(scratch.as_ref()).is_some_and(|(p,d)|p.asserted(d))),
                     None=>(virtio_block::IRQ,device.asserted()),
                 };
                 if block_irq!=asserted {
@@ -659,6 +766,16 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                     }
                     let lane=if goal == Goal::PciStorage {"PCI"} else {"MMIO"};
                     eprintln!("VirtIO {lane} storage guest marker received after {reads} successful block reads");
+                }
+                if goal == Goal::PciDualStorage {
+                    let stock = disk.as_ref().ok_or_else(||invalid("missing stock disk proof endpoint"))?;
+                    let scratch = scratch.as_ref().ok_or_else(||invalid("missing scratch proof endpoint"))?;
+                    if stock.reads()==0 || stock.writes()!=0 || scratch.reads()==0 ||
+                        scratch.writes()==0 || scratch.flushes()==0 {
+                        return Err(invalid("dual-disk marker preceded completed stock read and scratch read/write/flush"));
+                    }
+                    eprintln!("VirtIO PCI dual-disk evidence: slot 03.0 {} stock reads and slot 06.0 {} scratch reads, {} writes, {} flushes",
+                        stock.reads(), scratch.reads(), scratch.writes(), scratch.flushes());
                 }
                 return Ok(());
             }
@@ -685,6 +802,21 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                 // Neither event proves a mount; require both regardless of order.
                 if goal == Goal::AospPciGpt && aosp_reported && gpt_reported {
                     return Ok(());
+                }
+                if goal == Goal::AospMount {
+                    if !scratch_reported && scratch.as_ref().is_some_and(|d|d.reads()>0) {
+                        eprintln!("AOSP PCI metadata evidence: 0000:00:06.0 completed a scratch disk read");
+                        scratch_reported = true;
+                    }
+                    if aosp_reported && gpt_reported && scratch_reported && log.mounted == ALL_MOUNTS {
+                        return Ok(());
+                    }
+                    if log.panic {
+                        return Err(invalid(format!(
+                            "guest panicked before all AOSP mount proofs (init={aosp_reported}, GPT={gpt_reported}, metadata-I/O={scratch_reported}, mount-mask={:#x})",
+                            log.mounted
+                        )));
+                    }
                 }
                 if goal == Goal::AospPciGpt && log.panic {
                     return Err(invalid(format!(
@@ -842,6 +974,63 @@ mod tests {
         assert!(!cmd.contains("virtio_mmio") && !cmd.contains("pci=off"));
         assert!(!cmd.contains("verity") && !cmd.contains("vbmeta") && !cmd.contains("selinux"));
         assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospPciGpt).is_ok());
+    }
+
+    #[test]
+    fn bootconfig_trailer_checksum_is_bounded_and_required_only_for_mount_probe() {
+        let mut init = b"070701 pristine fixture".to_vec();
+        let payload = b"androidboot.hardware = ranchu\n\0";
+        init.extend_from_slice(payload);
+        init.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        init.extend_from_slice(&payload.iter().map(|b|u32::from(*b)).sum::<u32>().to_le_bytes());
+        init.extend_from_slice(b"#BOOTCONFIG\n");
+        assert!(check_bootconfig(&init).is_ok());
+        assert!(Layout::parse(&synthetic(), &init, Goal::AospMount).is_ok());
+        init[b"070701 pristine fixture".len()] ^= 1;
+        assert!(check_bootconfig(&init).is_err());
+        assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospMount).is_err());
+        assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospPciGpt).is_ok());
+    }
+
+    #[test]
+    fn only_successful_exact_first_stage_mounts_count() {
+        let metadata = "init: [libfs_mgr]__mount(source=/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata,target=/metadata,type=ext4)=0: Success";
+        let system = "init: [libfs_mgr]__mount(source=/dev/block/dm-16,target=/system,type=ext4)=0";
+        let vendor = "init: [libfs_mgr] __mount(source=/dev/dm-4,target=/vendor,type=erofs)=0";
+        assert_eq!(fs_mgr_mount_success(metadata),Some(META_MOUNT));
+        assert_eq!(fs_mgr_mount_success(system),Some(SYSTEM_MOUNT));
+        assert_eq!(fs_mgr_mount_success(vendor),Some(VENDOR_MOUNT));
+        for false_evidence in [
+            system.replace(")=0",")=-1"),
+            system.replace(")=0",")=0000"),
+            system.replace("/system","/system_ext"),
+            system.replace("ext4","overlay"),
+            system.replace("/dev/block/dm-16","/dev/block/vda"),
+            system.replace("libfs_mgr","other"),
+            metadata.replace("06.0","03.0"),
+        ] {
+            assert!(fs_mgr_mount_success(&false_evidence).is_none());
+        }
+        let mut log=AospLog {mounts:true,..AospLog::default()};
+        let mut line = |body:&str| {
+            for b in format!("[    8.000003][    T1] {body}\n").bytes() { log.receive(b); }
+            log.mounted
+        };
+        assert_eq!(line(system),0); // trusted PID 1 first-stage log must precede all mounts
+        assert_eq!(line(AOSP_FIRST_STAGE_LOG),0);
+        assert_eq!(line(metadata),META_MOUNT);
+        assert_eq!(line(system),META_MOUNT|SYSTEM_MOUNT);
+        assert_eq!(line(vendor),ALL_MOUNTS);
+    }
+
+    #[test]
+    fn dual_marker_requires_exact_debug_port_sequence() {
+        let mut d=Devices {dual_goal:true,..Devices::default()};
+        for b in DUAL_STORAGE_PROOF { d.write(COM1,*b); }
+        for b in STORAGE_PROOF { d.write(DEBUG_PORT,*b); }
+        assert!(!d.proof);
+        for b in DUAL_STORAGE_PROOF { d.write(DEBUG_PORT,*b); }
+        assert!(d.proof);
     }
 
     #[test]

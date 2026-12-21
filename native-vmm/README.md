@@ -59,6 +59,15 @@ cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- pci-storag
 
 Satu endpoint uji belum memenuhi layout beberapa disk pada Android stok. Lihat [rencana perangkat PCI AOSP](../docs/aosp-pci-plan.md).
 
+## Dua disk PCI dan uji mount AOSP
+
+Uji dua disk membedakan fungsi PCI `00:03.0` (sistem, file baca-saja) dari `00:06.0` (metadata, file scratch khusus). Penulisan dilakukan hanya ke scratch, dengan kapasitas tetap. File blok fisik, symlink, dan scratch yang ternyata inode disk stok yang sama ditolak. Jangan memberikan data yang ingin dipertahankan sebagai scratch.
+
+- `pci-dual-storage-smoke --kernel FILE --initramfs FILE --disk FILE --metadata FILE` menjalankan uji dual-disk Linux dengan fixture CI.
+- `aosp-mount-probe` memakai opsi file yang sama, tetapi dengan kernel dan ramdisk AOSP resmi plus bootconfig standar. Uji ini memerlukan bukti mount asli dari guest, bukan sekadar init, deteksi PCI, pembacaan GPT, atau keberhasilan uji Linux.
+
+Uji dilakukan pada artefak yang dipercaya dan dipin. Lihat [rencana PCI AOSP](../docs/aosp-pci-plan.md). Bukti mount tahap awal, bila terpenuhi, belum membuktikan boot Android selesai, Home, APK, atau integrasi agen.
+
 ## Cara membaca hasil
 
 - Uji `smoke` memverifikasi operasi CPU dan I/O saja.

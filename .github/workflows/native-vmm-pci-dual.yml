@@ -1,0 +1,135 @@
+name: Native Rust VMM dual PCI storage evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-pci-dual.yml"
+      - "native-vmm/**"
+      - "tests/make-metadata-scratch.py"
+      - "tests/alpine-storage-kernel.py"
+      - "tests/build-storage-fixture.py"
+      - "tests/guest-storage-pid1.c"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-pci-dual-storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build own Rust VMM and isolated Alpine fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence-pci-dual
+          test -c /dev/kvm
+          cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture=$(mktemp -d "$RUNNER_TEMP/pci-dual.XXXXXXXX")
+          printf 'DUAL_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          timeout --kill-after=5s 160s python3 tests/alpine-storage-kernel.py "$fixture"
+          for config in CONFIG_PCI=y CONFIG_VIRTIO_PCI=y CONFIG_SYSFS=y; do
+            grep -Fx "$config" "$fixture/storage-driver-receipt.txt"
+          done
+          python3 tests/build-storage-fixture.py "$fixture" --transport pci-dual
+          python3 tests/make-metadata-scratch.py "$fixture/metadata.img" > evidence-pci-dual/scratch-receipt.txt
+          python3 tests/make-metadata-scratch.py "$fixture/metadata-repeat.img" > evidence-pci-dual/scratch-repeat.txt
+          cmp "$fixture/metadata.img" "$fixture/metadata-repeat.img"
+          if "$fixture/storage-init" > evidence-pci-dual/init-host-negative.log 2>&1; then
+            echo 'PID 1 fixture unexpectedly ran on the host.' >&2
+            exit 1
+          else
+            [[ "$?" == 25 && ! -s evidence-pci-dual/init-host-negative.log ]]
+          fi
+          cp "$fixture"/{kernel-receipt,storage-driver-receipt,storage-fixture}.txt evidence-pci-dual/
+      - name: Verify separate PCI endpoints, readonly stock-role disk, scratch write and flush
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$DUAL_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-pci-dual"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          isolated=$(mktemp -d "$RUNNER_TEMP/pci-dual-run.XXXXXXXX")
+          cd "$fixture"
+          [[ -f storage.img && ! -L storage.img && -f metadata.img && ! -L metadata.img ]]
+          [[ "$(stat -c '%a' storage.img)" == 444 && "$(stat -c '%a:%h' metadata.img)" == 600:1 ]]
+          [[ ! storage.img -ef metadata.img ]]
+          sha256sum storage.img > "$evidence/stock-role-before.sha256"
+          sha256sum metadata.img > "$evidence/scratch-before.sha256"
+          cp metadata.img metadata-before.img
+          cd "$isolated"
+          run_guest() {
+            local stock="$1" scratch="$2" log="$3"
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm || return
+            [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || return 1
+            env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 92s \
+              "$binary" pci-dual-storage-smoke --kernel "$fixture/bzImage" \
+              --initramfs "$fixture/storage-initramfs.cpio" --disk "$stock" --metadata "$scratch" \
+              >"$log" 2>&1
+          }
+          alias_rc=0
+          run_guest "$fixture/metadata.img" "$fixture/metadata.img" "$evidence/alias-negative.log" || alias_rc=$?
+          [[ "$alias_rc" != 0 && "$alias_rc" != 124 && "$alias_rc" != 137 ]]
+          grep -Fq 'scratch and stock disk must be different files' "$evidence/alias-negative.log"
+          if grep -Fxq 'PCI_DUAL_STORAGE_SMOKE=PASS' "$evidence/alias-negative.log"; then
+            echo 'Aliased backing must not pass.' >&2
+            exit 1
+          fi
+          (cd "$fixture"; sha256sum --check --strict "$evidence/scratch-before.sha256") > "$evidence/alias-unchanged.txt"
+          status=0
+          run_guest "$fixture/storage.img" "$fixture/metadata.img" "$evidence/pci-dual.log" || status=$?
+          (cd "$fixture"; sha256sum --check --strict "$evidence/stock-role-before.sha256") | tee "$evidence/stock-role-unchanged.txt"
+          if [[ $status != 0 ]]; then
+            tail -n 100 "$evidence/pci-dual.log" >&2
+            exit "$status"
+          fi
+          grep -Fxq 'GUEST_VIRTIO_PCI_DUAL_IO=PASS' "$evidence/pci-dual.log"
+          grep -Fxq 'PCI_DUAL_STORAGE_SMOKE=PASS' "$evidence/pci-dual.log"
+          python3 - "$fixture/metadata-before.img" "$fixture/metadata.img" >"$evidence/scratch-write.txt" <<'PY'
+          import hashlib, pathlib, sys
+          before, after = map(pathlib.Path, sys.argv[1:])
+          assert before.stat().st_size == after.stat().st_size == 80 * 1024 * 1024
+          expected = bytes((i * 19 + 13) & 255 for i in range(512))
+          offset = 40 * 512
+          with before.open('rb') as a, after.open('rb') as b:
+              assert a.read(offset) == b.read(offset)
+              assert a.read(512) == bytes(512)
+              assert b.read(512) == expected, "expected exact guest write on scratch backing"
+              while chunk := a.read(1 << 20):
+                  assert b.read(len(chunk)) == chunk, "unexpected write outside scratch sector"
+              assert b.read(1) == b""
+          with after.open('rb') as disk:
+              print("scratch_after_sha256=" + hashlib.file_digest(disk, 'sha256').hexdigest())
+          print("scratch_written_sector=40\nexact_payload_and_no_other_scratch_writes=verified")
+          PY
+          tail -n 20 "$evidence/pci-dual.log"
+          cat "$evidence/scratch-write.txt"
+          {
+            echo '### Native dual PCI storage on Alpine Linux passed'
+            echo 'Guest PID 1 checked two separate PCI ancestries, read the synthetic readonly stock-role disk, wrote and flushed the independent scratch disk and verified readback. The backing guard rejected aliasing.'
+            echo 'The readonly file hash did not change; exactly scratch sector 40 changed. This is Linux transport evidence, not Android mounting.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save verified text evidence
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-pci-dual-storage-evidence
+          path: evidence-pci-dual/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save text diagnostics only
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-pci-dual-storage-failure
+          path: evidence-pci-dual/
+          if-no-files-found: ignore
+          retention-days: 7

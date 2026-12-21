@@ -5,6 +5,8 @@ use std::io;
 
 pub const BASE: u64 = 0xd100_0000;
 pub const SIZE: u64 = 4096;
+pub const METADATA_BASE: u64 = 0xd200_0000;
+pub const METADATA_SLOT: u32 = 6;
 pub const IRQ: u32 = 5;
 pub const LINUX_SLOT: u32 = 6;
 pub const AOSP_SYSTEM_SLOT: u32 = 3;
@@ -31,15 +33,18 @@ fn put32(cfg: &mut [u8;256], index: usize, value: u32) {
 #[derive(Default)]
 pub struct Pci {
     slot: u32,
+    base: u64,
     address: u32,
     command: u16,
     bar_probe: bool,
     bar_assigned: bool,
 }
 impl Pci {
-    pub fn linux() -> Self { Self::new(LINUX_SLOT) }
-    pub fn aosp_system() -> Self { Self::new(AOSP_SYSTEM_SLOT) }
-    fn new(slot: u32) -> Self { Self { slot, bar_assigned: true, ..Self::default() } }
+    pub fn linux() -> Self { Self::new(LINUX_SLOT, BASE) }
+    pub fn aosp_system() -> Self { Self::new(AOSP_SYSTEM_SLOT, BASE) }
+    pub fn metadata() -> Self { Self::new(METADATA_SLOT, METADATA_BASE) }
+    fn new(slot: u32, base: u64) -> Self { Self { slot, base, bar_assigned: true, ..Self::default() } }
+    pub fn base(&self) -> u64 { self.base }
     pub fn mmio_enabled(&self) -> bool { self.bar_assigned && self.command&COMMAND_MEMORY!=0 }
     pub fn asserted(&self, block: &Block) -> bool {
         self.command&COMMAND_INTX_DISABLE==0 && block.asserted()
@@ -73,7 +78,7 @@ impl Pci {
         cfg[8]=1;               // modern virtio, revision 1
         cfg[0x0a]=0x80;        // mass storage, other
         cfg[0x0b]=0x01;
-        let bar=if self.bar_probe {!(SIZE as u32-1)}else if self.bar_assigned{BASE as u32}else{0};
+        let bar=if self.bar_probe {!(SIZE as u32-1)}else if self.bar_assigned{self.base as u32}else{0};
         put32(&mut cfg,0x10,bar); // 32-bit non-prefetch memory BAR
         put16(&mut cfg,0x2c,0x1af4);
         put16(&mut cfg,0x2e,0x0002);
@@ -96,7 +101,13 @@ impl Pci {
         put32(&mut cfg,0x60,4);           // notify_off_multiplier
         cfg
     }
+    #[cfg(test)]
     pub fn ports(&mut self, port: u16, width: usize, out: bool, data: &mut [u8], block: &Block) -> io::Result<bool> {
+        self.ports_pair(port,width,out,data,block,None)
+    }
+    pub fn ports_pair(&mut self, port: u16, width: usize, out: bool, data: &mut [u8],
+        block: &Block, mut other: Option<(&mut Self,&Block)>) -> io::Result<bool>
+    {
         if !((ADDRESS..ADDRESS+4).contains(&port) || (DATA..DATA+4).contains(&port)) {return Ok(false);}
         if !matches!(width,1|2|4) || data.len()%width!=0 {
             return Err(invalid("invalid PCI configuration I/O width"));
@@ -116,7 +127,14 @@ impl Pci {
                 if !out {word.fill(0xff);}
                 continue;
             };
-            if !out {
+            if let Some((scratch, storage)) = other.as_mut().filter(|(endpoint,_)| endpoint.slot == slot) {
+                if !out {
+                    let cfg=scratch.config(slot,storage);
+                    word.copy_from_slice(&cfg[offset..offset+width]);
+                } else {
+                    scratch.config_write(offset,word);
+                }
+            } else if !out {
                 let cfg=self.config(slot,block);
                 word.copy_from_slice(&cfg[offset..offset+width]);
             } else if slot==self.slot {
@@ -130,7 +148,7 @@ impl Pci {
             let bar=u32::from_le_bytes(bytes.try_into().unwrap());
             // Sizing and restore are supported; the only decoded GPA is the fixed safe BAR.
             self.bar_probe=bar==u32::MAX;
-            if !self.bar_probe {self.bar_assigned=bar & !(SIZE as u32-1)==BASE as u32;}
+            if !self.bar_probe {self.bar_assigned=bar & !(SIZE as u32-1)==self.base as u32;}
         }
         if (4..=5).contains(&offset) {
             let mut value=self.command.to_le_bytes();
@@ -282,6 +300,37 @@ mod tests {
         assert!(!p.mmio_enabled());
         cfg(&mut p,&b,3,4,Some(6));
         assert!(p.mmio_enabled());
+    }
+
+    #[test]
+    fn second_endpoint_has_own_config_bar_and_command_through_shared_address_port() {
+        let mut stock = Pci::aosp_system();
+        let mut scratch = Pci::metadata();
+        let stock_disk = Block::new(vec![0;512]);
+        let scratch_disk = Block::new(vec![0;512]);
+        let mut cfg = |slot:u32, off:u32, write:Option<u32>| {
+            let mut address = (0x8000_0000|(slot<<11)|off).to_le_bytes();
+            assert!(stock.ports_pair(0xcf8,4,true,&mut address,&stock_disk,
+                Some((&mut scratch,&scratch_disk))).unwrap());
+            let mut value = write.unwrap_or(0).to_le_bytes();
+            assert!(stock.ports_pair(0xcfc,4,write.is_some(),&mut value,&stock_disk,
+                Some((&mut scratch,&scratch_disk))).unwrap());
+            u32::from_le_bytes(value)
+        };
+        assert_eq!(cfg(3,0,None),0x1042_1af4);
+        assert_eq!(cfg(6,0,None),0x1042_1af4);
+        assert_eq!(cfg(5,0,None),u32::MAX);
+        assert_eq!(cfg(3,0x10,None),BASE as u32);
+        assert_eq!(cfg(6,0x10,None),METADATA_BASE as u32);
+        assert_eq!(cfg(3,0x3c,None)&0xffff,0x0105);
+        assert_eq!(cfg(6,0x3c,None)&0xffff,0x0105);
+        cfg(6,0x10,Some(u32::MAX));
+        assert_eq!(cfg(6,0x10,None),0xffff_f000);
+        assert_eq!(cfg(3,0x10,None),BASE as u32);
+        cfg(6,0x10,Some(METADATA_BASE as u32));
+        cfg(6,4,Some(6));
+        assert!(!stock.mmio_enabled());
+        assert!(scratch.mmio_enabled());
     }
 
     #[test]

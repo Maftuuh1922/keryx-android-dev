@@ -41,7 +41,8 @@ def main(out, transport="mmio"):
     modules = (out / "storage-modules.txt").read_text().split()
     if len(modules) != len(set(modules)) or not set(modules) <= MODULE_NAMES:
         raise ValueError("invalid module plan")
-    pci = transport == "pci"
+    pci = transport != "mmio"
+    dual = transport == "pci-dual"
     offset, disk_size = (PCI_OFFSET, PCI_DISK_SIZE) if pci else (OFFSET, DISK_SIZE)
     challenge = secrets.token_bytes(512)
     checksum = fnv64(challenge)
@@ -63,6 +64,8 @@ def main(out, transport="mmio"):
     (out / "guest-storage-plan.h").write_text("\n".join(declarations) + "\n")
     init = out / "storage-init"
     pci_define = ["-DSTORAGE_REQUIRE_PCI"] if pci else []
+    if dual:
+        pci_define += ["-DSTORAGE_REQUIRE_DUAL"]
     subprocess.run(["cc", *pci_define, "-I", str(out), "-Os", "-static", "-s", "-Wl,--build-id=none",
         "-o", str(init), str(Path(__file__).with_name("guest-storage-pid1.c"))], check=True)
     fixture = bytearray()
@@ -79,10 +82,15 @@ def main(out, transport="mmio"):
     fixture.extend(cpio_file(42, "TRAILER!!!", 0))
     assert challenge not in fixture
     (out / "storage-initramfs.cpio").write_bytes(fixture)
+    pci_receipt = (
+        "guest_stock_pci_endpoint=0000:00:03.0\n"
+        "guest_scratch_pci_endpoint=0000:00:06.0\nscratch_challenge_sector=40\n"
+        if dual else "guest_pci_endpoint=0000:00:06.0\n" if pci else ""
+    )
     (out / "storage-fixture.txt").write_text(
         f"guest_transport={transport}\ndisk_bytes={disk_size}\nchallenge_sector={offset // 512}\n"
-        + ("guest_pci_endpoint=0000:00:06.0\n"
-           "guest_pci_id=1af4:1042\nguest_block_ancestry=required\n" if pci else "")
+        + pci_receipt
+        + ("guest_pci_id=1af4:1042\nguest_block_ancestry=required\n" if pci else "")
         +
         "guest_requires_block_device=1\nguest_requires_blkroget=1\n"
         "holdout=one_changed_payload_byte_same_disk_size\n"
@@ -94,6 +102,6 @@ def main(out, transport="mmio"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture_dir", type=Path)
-    parser.add_argument("--transport", choices=("mmio", "pci"), default="mmio")
+    parser.add_argument("--transport", choices=("mmio", "pci", "pci-dual"), default="mmio")
     args = parser.parse_args()
     main(args.fixture_dir.resolve(), args.transport)
