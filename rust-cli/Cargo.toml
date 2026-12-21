@@ -1,0 +1,13 @@
+[package]
+name = "android-agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Native, dependency-free Linux launcher for Android SDK virtual devices"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"

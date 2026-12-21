@@ -42,7 +42,7 @@ if [[ $1 == install ]]; then
   cat > "$home/launcher.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=Keryx Android Dev
+Name=Android Agent for Linux
 Comment=Pilih dan jalankan Android Virtual Device
 Exec="$home/keryx-android" choose
 Icon=$id
@@ -53,7 +53,7 @@ DESKTOP
   (cd -- "$home" && sha256sum keryx-android icon.svg launcher.desktop > SHA256SUMS)
   ln -sT -- "$home/icon.svg" "$icon"; made_icon=1
   ln -sT -- "$home/launcher.desktop" "$desktop"; made_desktop=1
-  printf 'Terpasang: Keryx Android Dev di menu aplikasi. Android SDK, image dan AVD dipasang terpisah.\n'
+  printf 'Terpasang: Android Agent for Linux di menu aplikasi. Android SDK, image dan AVD dipasang terpisah.\n'
 else
   if absent "$home" && absent "$desktop" && absent "$icon"; then echo 'Pintasan belum terpasang.'; exit 0; fi
   [[ -d $home && ! -L $home && -f $home/SHA256SUMS && ! -L $home/SHA256SUMS ]] || fail 'Instalasi tidak dikenali. Tidak ada berkas yang dihapus.'

@@ -1,0 +1,2 @@
+# Official MCP Python SDK, stable v1 maintenance series
+mcp>=1.29.0,<2

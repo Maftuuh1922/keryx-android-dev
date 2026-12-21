@@ -4,7 +4,7 @@ set -euo pipefail
 die() { printf 'Keryx Android: %s\n' "$*" >&2; exit 1; }
 help_text() {
   cat <<'HELP'
-Keryx Android Dev 0.1
+Android Agent for Linux 0.1
   doctor                              Cek Android SDK, KVM dan daftar AVD
   list                                Daftar emulator yang sudah dibuat
   run NAMA [--lite] [--headless] [--cold] [--software]
@@ -83,9 +83,9 @@ case ${1:-help} in
     names=$(list_avds) || { zenity --error --text='Gagal membaca daftar AVD.'; exit 1; }
     [[ -n $names ]] || { zenity --error --text='Buat AVD dahulu di Android Studio Device Manager.'; exit 1; }
     mapfile -t rows <<< "$names"
-    avd=$(zenity --list --title="Keryx Android Dev" --text="Pilih Android Virtual Device" --column="AVD" -- "${rows[@]}") || exit 0
+    avd=$(zenity --list --title="Android Agent for Linux" --text="Pilih Android Virtual Device" --column="AVD" -- "${rows[@]}") || exit 0
     [[ -n $avd ]] || exit 0
-    mode=$(zenity --list --title="Keryx Android Dev" --text="Pilih profil" --column="Profil" -- Standar Lite) || exit 0
+    mode=$(zenity --list --title="Android Agent for Linux" --text="Pilih profil" --column="Profil" -- Standar Lite) || exit 0
     case $mode in Standar) run_avd "$avd";; Lite) run_avd "$avd" --lite;; *) exit 0;; esac ;;
   devices) [[ $# == 1 ]] || die 'Gunakan: devices'
     [[ -n $ADB ]] || die 'Pasang Android SDK Platform-Tools.'
