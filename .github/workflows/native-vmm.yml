@@ -1,0 +1,87 @@
+name: Native Rust VMM KVM smoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-native-vmm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test and build the std-only Rust executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          manifest=native-vmm/Cargo.toml
+          cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path "$manifest" |
+            python3 -c 'import json,sys; packages=json.load(sys.stdin)["packages"]; assert len(packages)==1 and not packages[0]["dependencies"], "native VMM must be std-only"'
+          cargo test --locked --offline --manifest-path "$manifest" --target-dir native-vmm/target
+          cargo build --locked --offline --release --manifest-path "$manifest" --target-dir native-vmm/target --bin android-agent-native-vmm
+      - name: Give only this runner user access to the existing KVM device
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/kvm ]]; then
+            echo 'This runner did not expose KVM; hardware smoke test cannot pass.' >&2
+            exit 1
+          fi
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Run the embedded guest directly on KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          evidence="$GITHUB_WORKSPACE/evidence"
+          isolated=$(mktemp -d "$RUNNER_TEMP/native-vmm.XXXXXXXX")
+          cd "$isolated"
+          # An empty working/home directory, no SDK variables and no PATH tools:
+          # the only program under test is our Rust binary with its embedded guest.
+          if ! env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 15s "$binary" doctor >"$evidence/doctor.log" 2>&1; then
+            cat "$evidence/doctor.log" >&2
+            exit 1
+          fi
+          grep -Fxq 'KVM_API_VERSION=12' "$evidence/doctor.log"
+          if ! env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 20s "$binary" smoke >"$evidence/smoke.log" 2>&1; then
+            cat "$evidence/smoke.log" >&2
+            exit 1
+          fi
+          for marker in 'GUEST_PIO_MARKER=RUST' 'GUEST_EXIT=HLT' 'KVM_SMOKE=PASS'; do
+            grep -Fxq "$marker" "$evidence/smoke.log"
+          done
+          cat "$evidence/doctor.log" "$evidence/smoke.log"
+          install -m 0755 "$binary" "$evidence/android-agent-native-vmm"
+          {
+            echo '### Native Rust VMM: embedded x86_64 guest passed'
+            echo 'The guest produced its exact port-I/O marker and halted through KVM.'
+            echo 'This test verifies the VMM substrate, not a Linux or Android system boot.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save verified native executable and proof
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-agent-native-vmm-linux-x86_64
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save failure diagnostics without any executable
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-failure-logs
+          path: evidence/*.log
+          if-no-files-found: ignore
+          retention-days: 7

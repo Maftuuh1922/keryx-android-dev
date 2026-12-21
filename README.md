@@ -10,6 +10,10 @@ Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Lin
 
 **Kode native Rust:** [desktop GTK](desktop-app/src/main.rs) · [launcher](rust-cli/src/main.rs) · [provisioning AVD](rust-cli/src/bin/android-agent-provision.rs) · [server MCP](mcp-rust/src/main.rs). Aplikasi desktop, peluncur, pengelola perangkat, pemasang desktop, dan server MCP menggunakan Rust. Skrip Bash dan MCP Python lama dipertahankan sebagai kompatibilitas, bukan syarat jalur native.
 
+## Eksperimen: mesin mandiri
+
+Branch ini mengembangkan mesin virtual Rust tanpa Android Emulator/AVD. Sistem guest yang ditargetkan adalah **AOSPA (Paranoid Android)**. Implementasi awal hanya menjalankan guest uji, bukan Android. Aplikasi dan rilis desktop lama tetap menggunakan backend SDK. Lihat [status eksperimen](native-vmm/README.md).
+
 ## Tampilan desktop
 
 [![Pengelola perangkat Android Agent for Linux, tampilan desktop native](docs/screenshots/linux-device-manager-v2.png)](docs/screenshots/linux-device-manager-v2.png)
