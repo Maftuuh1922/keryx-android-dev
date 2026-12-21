@@ -57,7 +57,7 @@ cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- pci-storag
   --kernel /path/ke/linux --initramfs /path/ke/pci-fixture.cpio --disk /path/ke/fixture.raw
 ```
 
-Satu endpoint uji belum memenuhi layout beberapa disk pada Android stok. Lihat [rencana perangkat PCI AOSP](../docs/aosp-storage-contract.md).
+Satu endpoint uji belum memenuhi layout beberapa disk pada Android stok. Lihat [rencana perangkat PCI AOSP](../docs/aosp-pci-plan.md).
 
 ## Cara membaca hasil
 
