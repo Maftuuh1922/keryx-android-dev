@@ -1,0 +1,119 @@
+name: Native Rust VMM PCI 2D DRM scanout evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-gpu.yml"
+      - "tests/native-vmm-gpu-*"
+      - "tests/alpine-storage-kernel.py"
+      - "tests/build-storage-fixture.py"
+      - "native-vmm/src/virtio_gpu*.rs"
+      - "native-vmm/src/virtio_pci.rs"
+      - "native-vmm/src/linux_boot.rs"
+      - "native-vmm/src/main.rs"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-pci-gpu-drm-scanout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build native Rust VMM and pinned Linux DRM fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence-pci-gpu
+          test -c /dev/kvm
+          if [[ ! -r /usr/include/libdrm/drm_mode.h && ! -r /usr/include/drm/drm_mode.h ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libdrm-dev
+          fi
+          cargo test --offline --locked --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --offline --locked --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture="$(mktemp -d "$RUNNER_TEMP/native-pci-gpu.XXXXXXXX")/fixture"
+          printf 'PCI_GPU_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          if ! timeout --kill-after=5s 185s python3 tests/native-vmm-gpu-fixture.py --repo "$PWD" --out "$fixture" \
+               > evidence-pci-gpu/fixture-build.json 2>evidence-pci-gpu/fixture-build.err; then
+            tail -n 60 evidence-pci-gpu/fixture-build.err | sed 's/^/fixture log | /' >&2
+            exit 1
+          fi
+          for name in gpu-positive gpu-one-pixel-holdout; do
+            status=0
+            "$fixture/$name-init" > "evidence-pci-gpu/$name-host-negative.log" 2>&1 || status=$?
+            [[ "$status" == 25 && ! -s "evidence-pci-gpu/$name-host-negative.log" ]]
+          done
+      - name: Compare real DRM scanout pixels and require rejection of the altered pixel
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$PCI_GPU_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-pci-gpu"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          isolated=$(mktemp -d "$RUNNER_TEMP/pci-gpu-run.XXXXXXXX")
+          cd "$fixture"
+          sha256sum gpu-bzImage gpu-positive.cpio gpu-one-pixel-holdout.cpio > "$evidence/guest-inputs.sha256"
+          printf '%s  %s\n' \
+            20a834c6bef9fd0b075b8877eae0755ee2620b342d171ec00857af8838a8fccb gpu-positive.reference.rgba \
+            1724ee37462350492bb6e84dcd85d641493b9c7ba2c020bd79d0f7e3c1b2b4fe gpu-one-pixel-holdout.reference.rgba \
+            | sha256sum --check --strict | tee "$evidence/reference-integrity.txt"
+          run_guest() (
+            cd "$isolated"
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm && [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || exit 125
+            env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 100s \
+              "$binary" pci-gpu-smoke --kernel "$fixture/gpu-bzImage" --initramfs "$fixture/$1.cpio" \
+              --output "$isolated/$1.rgba" > "$evidence/$1.log" 2>&1
+          )
+          positive=0
+          negative=0
+          run_guest gpu-positive || positive=$?
+          run_guest gpu-one-pixel-holdout || negative=$?
+          sha256sum --check --strict "$evidence/guest-inputs.sha256" | tee "$evidence/guest-inputs-unchanged.txt"
+          printf 'positive_exit_status=%s\nholdout_exit_status=%s\n' "$positive" "$negative" > "$evidence/exit-status.txt"
+          good="$evidence/gpu-positive.log"
+          bad="$evidence/gpu-one-pixel-holdout.log"
+          if [[ "$positive" != 0 || "$negative" != 1 ]] \
+             || ! grep -Fxq 'GUEST_VIRTIO_PCI_GPU_FRAME=PASS' "$good" \
+             || ! grep -Fxq 'PCI_GPU_SMOKE=PASS' "$good" \
+             || ! grep -Fq 'VirtIO PCI GPU frame evidence: 0000:00:02.0 640x480 RGBA, exact expected pixels, real DRM page flip' "$good" \
+             || ! grep -Fq 'VirtIO PCI GPU exact holdout: 0000:00:02.0 640x480 RGBA, changed red at 320,240 after real DRM page flip' "$bad" \
+             || grep -Eq '^(GUEST_VIRTIO_PCI_GPU_FRAME|PCI_GPU_SMOKE)=PASS$' "$bad" \
+             || ! cmp -s "$isolated/gpu-positive.rgba" gpu-positive.reference.rgba \
+             || ! cmp -s "$isolated/gpu-one-pixel-holdout.rgba" gpu-one-pixel-holdout.reference.rgba \
+             || cmp -s "$isolated/gpu-one-pixel-holdout.rgba" gpu-positive.reference.rgba; then
+            echo 'Real host scanout or one-pixel holdout proof is incomplete.' >&2
+            for log in "$good" "$bad"; do
+              if [[ -f "$log" ]]; then tail -n 75 "$log" | sed 's/^/guest log | /' >&2; fi
+            done
+            exit 1
+          fi
+          (cd "$isolated"; sha256sum gpu-positive.rgba gpu-one-pixel-holdout.rgba) | tee "$evidence/observed-rgba.sha256"
+          {
+            echo '### Native Rust PCI VirtIO GPU 2D Linux DRM scanout verified'
+            echo 'A real Alpine PID 1 ran DRM dumb-buffer setup and page flip. The host captured each completed scanout and compared all 1,228,800 RGBA bytes against independent references.'
+            echo 'The guest that changed only red bit 0 at pixel (320, 240) completed the same DRM operations but was rejected as the positive frame. This is Linux headless scanout proof, not Android UI or acceleration.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save text-only pixel proof
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-pci-gpu-drm-evidence
+          path: evidence-pci-gpu/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save text-only GPU proof diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-pci-gpu-drm-failure
+          path: evidence-pci-gpu/
+          if-no-files-found: ignore
+          retention-days: 7

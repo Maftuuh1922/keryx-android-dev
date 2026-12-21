@@ -7,9 +7,16 @@ mod virtio_block;
 mod virtio_pci;
 #[path = "virtio_console.rs"]
 mod virtio_console;
+#[path = "virtio_gpu_2d.rs"]
+mod virtio_gpu_2d;
+#[path = "virtio_gpu_transport.rs"]
+mod virtio_gpu_transport;
+#[path = "gpu_frame_proof.rs"]
+mod gpu_frame_proof;
 #[path = "aosp_hvc_log.rs"]
 mod aosp_hvc_log;
-use std::{collections::VecDeque, io::Read, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::VecDeque, fs::OpenOptions, io::{Read,Write},
+    os::unix::fs::{MetadataExt,OpenOptionsExt}, path::Path};
 
 const RAM: usize = 384 * 1024 * 1024;
 const DATA_RAM: usize = 1536 * 1024 * 1024;
@@ -51,6 +58,7 @@ enum Goal {
     AospData,
     AospHvcData,
     PciConsole,
+    PciGpu,
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
@@ -60,7 +68,7 @@ impl Goal {
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
             Self::AospPciGpt => AOSP_PCI_BOOT_ARGS,
-            Self::PciDualStorage | Self::PciConsole => PCI_STORAGE_BOOT_ARGS,
+            Self::PciDualStorage | Self::PciConsole | Self::PciGpu => PCI_STORAGE_BOOT_ARGS,
             Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData => AOSP_MOUNT_BOOT_ARGS,
         }
     }
@@ -82,6 +90,7 @@ impl Goal {
             Self::AospData => "stock AOSP late /data mount with actual userdata I/O",
             Self::AospHvcData => "stock AOSP late /data evidence from the HVC1 vold log",
             Self::PciConsole => "guest two-port VirtIO PCI console proof",
+            Self::PciGpu => "guest DRM page flip and exact VirtIO GPU 2D scanout",
         }
     }
 }
@@ -605,6 +614,55 @@ impl ConsoleRun {
     }
 }
 
+impl virtio_gpu_2d::GuestMemory for Mapping {
+    fn size(&self)->usize {self.length}
+    fn read(&self,addr:usize,out:&mut [u8])->Result<()> {
+        out.copy_from_slice(&self.read_dynamic(addr,out.len())?);
+        Ok(())
+    }
+}
+impl virtio_gpu_transport::GuestMemory for Mapping {
+    fn write(&mut self,addr:usize,data:&[u8])->Result<()> {self.put(addr,data)}
+}
+
+fn write_fresh_frame(path:&Path, bytes:&[u8])->Result<()> {
+    // Only the user-explicit destination, newly created as regular data;
+    // no preexisting file, symlink or device can be replaced.
+    let mut output=OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+        .map_err(|e|at("create fresh GPU RGBA evidence file",e))?;
+    output.write_all(bytes).and_then(|()|output.sync_data()).map_err(|e|at("write GPU RGBA evidence",e))
+}
+
+struct GpuRun {
+    pci:virtio_pci::Pci,
+    device:virtio_gpu_transport::Transport,
+    checked_generation:u64,
+}
+impl GpuRun {
+    fn new()->Self {
+        Self {pci:virtio_pci::Pci::gpu_2d(),device:virtio_gpu_transport::Transport::default(),checked_generation:0}
+    }
+    fn observe(&mut self,pio:bool,output:Option<&Path>)->Result<bool> {
+        let core=self.device.core();
+        if !pio || core.transfers()==0 || core.flushes_to_scanout()==0 {return Ok(false);}
+        let Some(frame)=core.frame() else {return Ok(false);};
+        if self.checked_generation==frame.generation {return Ok(false);}
+        self.checked_generation=frame.generation;
+        match gpu_frame_proof::classify(&frame) {
+            gpu_frame_proof::ResultFrame::Other=>Ok(false),
+            gpu_frame_proof::ResultFrame::Expected=>{
+                if let Some(path)=output{write_fresh_frame(path,frame.rgba)?;}
+                eprintln!("VirtIO PCI GPU frame evidence: 0000:00:02.0 640x480 RGBA, exact expected pixels, real DRM page flip");
+                Ok(true)
+            }
+            gpu_frame_proof::ResultFrame::Holdout=>{
+                if let Some(path)=output{write_fresh_frame(path,frame.rgba)?;}
+                Err(invalid("VirtIO PCI GPU exact holdout: 0000:00:02.0 640x480 RGBA, changed red at 320,240 after real DRM page flip"))
+            }
+        }
+    }
+}
+
 struct CompanionPci {
     transport: virtio_pci::Pci,
     disk: virtio_block::Device,
@@ -626,6 +684,7 @@ struct Devices {
     storage_goal: bool,
     dual_goal: bool,
     console_goal: bool,
+    gpu_goal: bool,
     storage_failure: Option<String>,
     storage_wrong_len: usize,
     storage_wrong_sector: bool,
@@ -681,7 +740,8 @@ impl Devices {
                         self.storage_wrong_len = usize::from(value == STORAGE_WRONG_SECTOR[0]);
                     }
                 }
-                let expected = if self.console_goal { CONSOLE_PIO_PROOF }
+                let expected = if self.gpu_goal { gpu_frame_proof::PIO_MARKER }
+                    else if self.console_goal { CONSOLE_PIO_PROOF }
                     else if self.dual_goal { DUAL_STORAGE_PROOF }
                     else if self.storage_goal { STORAGE_PROOF } else { PROOF };
                 if expected.get(self.marker_len).copied()==Some(value){
@@ -698,6 +758,7 @@ impl Devices {
         pci: Option<(&mut virtio_pci::Pci,&virtio_block::Device)>,
         companions: &mut [CompanionPci],
         console: Option<&mut ConsoleRun>,
+        gpu: Option<&mut GpuRun>,
     )->Result<()> {
         let [dir,width,pl,ph,c0,c1,c2,c3]=run.read(RUN_IO_FIELDS)?;
         let width=usize::from(width);
@@ -706,6 +767,15 @@ impl Devices {
         let off=usize::try_from(u64::from_le_bytes(run.read(RUN_IO_DATA_OFFSET)?)).map_err(|_|invalid("KVM I/O offset overflow"))?;
         if off<RUN_MIN_SIZE || !matches!(width,1|2|4) || count==0 { return Err(invalid("bad Linux PIO transfer header")); }
         let bytes=width.checked_mul(count).filter(|n|*n<=MAX_PIO_BYTES).ok_or_else(||invalid("Linux PIO transfer exceeds the size budget"))?;
+        if let Some(gpu)=gpu.filter(|_|(0xcf8..=0xcff).contains(&port)) {
+            if !matches!(dir,0|KVM_EXIT_IO_OUT){return Err(invalid("unknown Linux PIO direction"));}
+            let out=dir==KVM_EXIT_IO_OUT;
+            let mut data=if out{run.read_dynamic(off,bytes)?}else{vec![0xff;bytes]};
+            if gpu.pci.gpu_ports(port,width,out,&mut data,&gpu.device)? {
+                if !out{run.put(off,&data)?;}
+                return Ok(());
+            }
+        }
         if (0xcf8..=0xcff).contains(&port) && (pci.is_some()||console.is_some()) {
             if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
             let mut data=if dir==KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
@@ -761,6 +831,7 @@ fn exit_mmio(
     pci: Option<&mut virtio_pci::Pci>,
     companions: &mut [CompanionPci],
     console: Option<&mut ConsoleRun>,
+    gpu: Option<&mut GpuRun>,
 ) -> Result<()> {
     let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
     let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
@@ -768,6 +839,25 @@ fn exit_mmio(
     let end = addr.checked_add(len as u64).ok_or_else(|| invalid("MMIO address overflow"))?;
     if !(1..=8).contains(&len) || write>1 {
         return Err(invalid("bad MMIO transfer header"));
+    }
+    if let Some(gpu) = gpu {
+        let base=gpu.pci.base();
+        if (base..base+virtio_gpu_transport::BAR_BYTES as u64).contains(&addr) {
+            if end>base+virtio_gpu_transport::BAR_BYTES as u64{return Err(invalid("GPU MMIO crosses BAR boundary"));}
+            if !gpu.pci.mmio_enabled() {
+                if write==0 {run.put(MMIO_DATA,&[0xff;8][..len])?;}
+                return Ok(());
+            }
+            let offset=(addr-base) as usize;
+            if write!=0 &&
+                (virtio_gpu_transport::NOTIFY_BASE..virtio_gpu_transport::NOTIFY_BASE+virtio_gpu_transport::NOTIFY_LEN as usize)
+                .contains(&offset) && !gpu.pci.bus_master_enabled()
+            {return Ok(());}
+            let mut data=run.read::<8>(MMIO_DATA)?;
+            gpu.device.access(ram,offset,write!=0,&mut data[..len]).map_err(|e|at("VirtIO PCI GPU BAR",e))?;
+            if write==0 {run.put(MMIO_DATA,&data[..len])?;}
+            return Ok(());
+        }
     }
     if let Some(console) = console {
         let base=console.pci.base();
@@ -827,6 +917,10 @@ fn exit_mmio(
 
 pub fn boot_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
     run_linux_fixture(image_path, initrd_path, Goal::LinuxPid1, None, vec![])
+}
+
+pub fn boot_pci_gpu_smoke(image_path:&Path,initrd_path:&Path,output:Option<&Path>)->Result<()> {
+    run_linux_fixture_with_output(image_path,initrd_path,Goal::PciGpu,None,vec![],output)
 }
 
 pub fn boot_pci_console_smoke(image_path:&Path, initrd_path:&Path)->Result<()> {
@@ -903,9 +997,16 @@ pub fn boot_aosp_data_probe(image_path:&Path, initrd_path:&Path, disk_path:&Path
         vec![CompanionPci::cache(cache),CompanionPci::userdata(userdata),CompanionPci::metadata(metadata)])
 }
 
-fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
+fn run_linux_fixture(image_path:&Path,initrd_path:&Path,goal:Goal,
+    disk:Option<virtio_block::Device>,companions:Vec<CompanionPci>)->Result<()>
+{
+    run_linux_fixture_with_output(image_path,initrd_path,goal,disk,companions,None)
+}
+
+fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal,
     mut disk: Option<virtio_block::Device>,
     mut companions: Vec<CompanionPci>,
+    output: Option<&Path>,
 )->Result<()> {
     let (kvm,_)=open_kvm()?;
     let image=load_file(image_path,MAX_KERNEL)?;
@@ -942,10 +1043,13 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
         storage_goal: matches!(goal, Goal::VirtioStorage | Goal::PciStorage),
         dual_goal: goal == Goal::PciDualStorage,
         console_goal: goal == Goal::PciConsole,
+        gpu_goal: goal == Goal::PciGpu,
         ..Devices::default()
     };
     let mut block_irq = false;
     let mut console_irq = false;
+    let mut gpu_irq = false;
+    let mut gpu = (goal==Goal::PciGpu).then(GpuRun::new);
     let mut console = matches!(goal,Goal::PciConsole|Goal::AospHvcData).then(ConsoleRun::new);
     let mut hvc_mount = (goal==Goal::AospHvcData).then(aosp_hvc_log::MountLog::default);
     let mut saw_hvc_traffic = false;
@@ -969,9 +1073,9 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
                 KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()),
-                    &mut companions,console.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut())?,
                 KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut(),
-                    &mut companions,console.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut())?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
@@ -1018,7 +1122,16 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                     return Ok(());
                 }
             }
-            if devices.proof && goal != Goal::PciConsole {
+            if let Some(gpu)=&mut gpu {
+                let new=gpu.pci.intx(gpu.device.asserted());
+                if new!=gpu_irq {
+                    with_input(&vm,KVM_IRQ_LINE,&IrqLine{irq:virtio_pci::IRQ,level:u32::from(new)})
+                        .map_err(|e|at("KVM_IRQ_LINE (VirtIO GPU)",e))?;
+                    gpu_irq=new;
+                }
+                if gpu.observe(devices.proof,output)?{return Ok(());}
+            }
+            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu) {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {
@@ -1367,6 +1480,30 @@ mod tests {
         assert!(check_distinct_scratch([(0,1),actual,(0,3)],path,path).is_err());
         assert_eq!(Goal::AospPciGpt.ram_size(),RAM);
         assert_eq!(Goal::AospData.ram_size(),DATA_RAM);
+    }
+
+    #[test]
+    fn gpu_output_evidence_is_new_private_and_never_overwrites_or_follows_links() {
+        use std::{fs,os::unix::fs::symlink,time::{SystemTime,UNIX_EPOCH}};
+        let t=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("native-gpu-evidence-{}-{t}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(dir.clone());
+        let frame=dir.join("receipt.rgba");
+        write_fresh_frame(&frame,b"RGBA").unwrap();
+        assert_eq!(fs::metadata(&frame).unwrap().mode()&0o777,0o600);
+        assert!(write_fresh_frame(&frame,b"do not overwrite").is_err());
+        let link=dir.join("link.rgba");
+        symlink(&frame,&link).unwrap();
+        assert!(write_fresh_frame(&link,b"do not follow").is_err());
+        assert_eq!(fs::read(&frame).unwrap(),b"RGBA");
+        let mut pio=Devices {gpu_goal:true,..Devices::default()};
+        for &c in gpu_frame_proof::PIO_MARKER {pio.write(COM1,c);}
+        assert!(!pio.proof);
+        for &c in gpu_frame_proof::PIO_MARKER {pio.write(DEBUG_PORT,c);}
+        assert!(pio.proof);
     }
 
     #[test]

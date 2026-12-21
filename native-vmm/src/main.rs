@@ -22,6 +22,8 @@ Android Agent native VMM (Linux x86-64)
           Prove guest reads from a bounded read-only VirtIO MMIO block fixture.
   pci-storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW
           Prove guest reads through modern VirtIO PCI from a bounded read-only file.
+  pci-gpu-smoke --kernel BZIMAGE --initramfs NEWC [--output NEW_RGBA]
+          Verify a real Linux DRM page flip and exact VirtIO GPU scanout.
   pci-console-smoke --kernel BZIMAGE --initramfs NEWC
           Verify diagnostic output on a Linux guest's second VirtIO PCI console.
   aosp-pci-probe --kernel BZIMAGE --initramfs NEWC --disk RAW
@@ -148,6 +150,29 @@ fn console_bounded(kernel:&OsStr,initramfs:&OsStr)->Result<(),String> {
     bounded("--internal-pci-console-smoke-worker",&[kernel,initramfs],46)?;
     println!("GUEST_VIRTIO_PCI_CONSOLE_HVC1=PASS");
     println!("PCI_CONSOLE_SMOKE=PASS");
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn gpu_worker(kernel:&OsStr,initramfs:&OsStr,output:Option<&OsStr>)->Result<(),String> {
+    linux_kvm::arm_deadline(64);
+    linux_kvm::boot_pci_gpu_smoke(Path::new(kernel),Path::new(initramfs),output.map(Path::new))
+        .map_err(|e|e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn gpu_worker(_kernel:&OsStr,_initramfs:&OsStr,_output:Option<&OsStr>)->Result<(),String> {doctor()}
+
+fn gpu_bounded(values:&[OsString])->Result<(),String> {
+    let (base,output)=match values {
+        [base @ ..,flag,out] if flag=="--output" => (base,Some(out.as_os_str())),
+        _=>(values,None),
+    };
+    let (k,i)=fixture_args(base)?;
+    let mut args=vec![k,i];
+    args.extend(output);
+    bounded("--internal-pci-gpu-smoke-worker",&args,66)?;
+    println!("GUEST_VIRTIO_PCI_GPU_FRAME=PASS");
+    println!("PCI_GPU_SMOKE=PASS");
     Ok(())
 }
 
@@ -319,6 +344,9 @@ fn main() -> process::ExitCode {
             data_worker(k,i,d,m,u,c,p=="--internal-aosp-hvc-data-probe-worker"),
         [p,tail @ ..] if p=="pci-console-smoke"=>fixture_args(tail).and_then(|(k,i)|console_bounded(k,i)),
         [p,k,i] if p=="--internal-pci-console-smoke-worker"=>console_worker(k,i),
+        [p,tail @ ..] if p=="pci-gpu-smoke" => gpu_bounded(tail),
+        [p,k,i] if p=="--internal-pci-gpu-smoke-worker" => gpu_worker(k,i,None),
+        [p,k,i,out] if p=="--internal-pci-gpu-smoke-worker" => gpu_worker(k,i,Some(out)),
         _=>Err("unknown command; run --help".into()),
     };
     match answer{

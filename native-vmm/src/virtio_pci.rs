@@ -2,6 +2,7 @@
 //! VirtIO 1.2 §4.1: https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html
 use super::virtio_block::{Device as Block, Memory};
 use super::virtio_console as console;
+use super::{virtio_gpu_2d as gpu, virtio_gpu_transport as gpu_transport};
 use std::io;
 
 pub const BASE: u64 = 0xd100_0000;
@@ -14,6 +15,8 @@ const USERDATA_BASE: u64 = 0xd400_0000;
 pub const USERDATA_SLOT: u32 = 5;
 const CONSOLE_BASE: u64 = 0xd500_0000;
 pub const CONSOLE_SLOT: u32 = 7;
+const GPU_BASE: u64 = 0xd600_0000;
+pub const GPU_SLOT: u32 = 2;
 pub const IRQ: u32 = 5;
 pub const LINUX_SLOT: u32 = 6;
 pub const AOSP_SYSTEM_SLOT: u32 = 3;
@@ -46,6 +49,7 @@ pub struct Pci {
     bar_probe: bool,
     bar_assigned: bool,
     is_console: bool,
+    is_gpu: bool,
 }
 impl Pci {
     pub fn linux() -> Self { Self::new(LINUX_SLOT, BASE) }
@@ -56,6 +60,7 @@ impl Pci {
     pub fn output_console() -> Self {
         Self { is_console:true,..Self::new(CONSOLE_SLOT,CONSOLE_BASE) }
     }
+    pub fn gpu_2d() -> Self {Self {is_gpu:true,..Self::new(GPU_SLOT,GPU_BASE)}}
     pub fn slot(&self) -> u32 { self.slot }
     fn new(slot: u32, base: u64) -> Self { Self { slot, base, bar_assigned: true, ..Self::default() } }
     pub fn base(&self) -> u64 { self.base }
@@ -86,16 +91,16 @@ impl Pci {
         }
         if slot!=self.slot {return [0xff;256];}
         put16(&mut cfg,0,0x1af4);
-        put16(&mut cfg,2,if self.is_console {console::VIRTIO_PCI_DEVICE_ID}else{0x1042});
+        put16(&mut cfg,2,if self.is_gpu {gpu::PCI_DEVICE_ID}else if self.is_console {console::VIRTIO_PCI_DEVICE_ID}else{0x1042});
         put16(&mut cfg,4,self.command);
         put16(&mut cfg,6,0x10 | if irq{8}else{0});
         cfg[8]=1;               // modern virtio, revision 1
         cfg[0x0a]=0x80;        // mass storage, other
-        cfg[0x0b]=if self.is_console {0x07}else{0x01};
+        cfg[0x0b]=if self.is_gpu {0x03}else if self.is_console {0x07}else{0x01};
         let bar=if self.bar_probe {!(SIZE as u32-1)}else if self.bar_assigned{self.base as u32}else{0};
         put32(&mut cfg,0x10,bar); // 32-bit non-prefetch memory BAR
         put16(&mut cfg,0x2c,0x1af4);
-        put16(&mut cfg,0x2e,if self.is_console {3}else{2});
+        put16(&mut cfg,0x2e,if self.is_gpu {16}else if self.is_console {3}else{2});
         cfg[0x34]=0x40;        // pointer to linked vendor capabilities
         cfg[0x3c]=IRQ as u8;
         cfg[0x3d]=1;           // Interrupt Pin A
@@ -108,7 +113,9 @@ impl Pci {
             put32(&mut cfg,at+8,bar_off as u32);
             put32(&mut cfg,at+12,bar_len);
         };
-        let (common,notify,device,multiplier)=if self.is_console {
+        let (common,notify,device,multiplier)=if self.is_gpu {
+            (gpu_transport::COMMON_LEN,gpu_transport::NOTIFY_LEN,gpu_transport::DEVICE_LEN,gpu_transport::NOTIFY_MULTIPLIER)
+        } else if self.is_console {
             (console::COMMON_LEN,console::NOTIFY_LEN,console::DEVICE_LEN,console::NOTIFY_MULTIPLIER)
         } else { (0x38,4,0x100,4) };
         cap(0x40,0x50,1,16,0,common);
@@ -145,6 +152,12 @@ impl Pci {
         console:&console::Console) -> io::Result<bool>
     {
         self.ports_bus(port,width,out,data,console.asserted(),&mut [],None)
+    }
+
+    pub fn gpu_ports(&mut self,port:u16,width:usize,out:bool,data:&mut [u8],gpu:&gpu_transport::Transport)
+        ->io::Result<bool>
+    {
+        self.ports_bus(port,width,out,data,gpu.asserted(),&mut [],None)
     }
 
     fn ports_bus(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
@@ -347,6 +360,28 @@ mod tests {
         assert!(!p.mmio_enabled());
         cfg(&mut p,&b,3,4,Some(6));
         assert!(p.mmio_enabled());
+    }
+
+    #[test]
+    fn gpu_isolated_pci_function_reports_modern_2d_identity_and_two_queues() {
+        let mut p=Pci::gpu_2d();
+        let gpu=gpu_transport::Transport::default();
+        let mut cfg=|slot:u32,off:u32,write:Option<u32>|{
+            let mut addr=(0x8000_0000|(slot<<11)|off).to_le_bytes();
+            p.gpu_ports(0xcf8,4,true,&mut addr,&gpu).unwrap();
+            let mut v=write.unwrap_or(0).to_le_bytes();
+            p.gpu_ports(0xcfc,4,write.is_some(),&mut v,&gpu).unwrap();
+            u32::from_le_bytes(v)
+        };
+        assert_eq!(cfg(2,0,None),0x1050_1af4);
+        assert_eq!(cfg(2,8,None),0x0380_0001);
+        assert_eq!(cfg(2,0x10,None),GPU_BASE as u32);
+        assert_eq!(cfg(2,0x5c,None),8);
+        assert_eq!(cfg(2,0x80,None),16);
+        assert_eq!(cfg(7,0,None),u32::MAX);
+        assert_eq!(cfg(3,0,None),u32::MAX);
+        cfg(2,4,Some(6));
+        assert!(p.mmio_enabled() && p.bus_master_enabled());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! https://docs.kernel.org/virt/kvm/api.html
 #[path = "linux_boot.rs"]
 mod linux_boot;
-pub use linux_boot::{boot_aosp_fixture, boot_pci_console_smoke, boot_aosp_data_probe, boot_aosp_mount_probe, boot_pci_dual_storage, boot_aosp_pci_probe, boot_fixture, boot_pci_storage_fixture, boot_storage_fixture};
+pub use linux_boot::{boot_aosp_fixture, boot_pci_gpu_smoke, boot_pci_console_smoke, boot_aosp_data_probe, boot_aosp_mount_probe, boot_pci_dual_storage, boot_aosp_pci_probe, boot_fixture, boot_pci_storage_fixture, boot_storage_fixture};
 
 use std::{
     ffi::{c_int, c_ulong, c_void},
