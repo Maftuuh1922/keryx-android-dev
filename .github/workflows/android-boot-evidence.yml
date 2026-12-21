@@ -29,7 +29,8 @@ jobs:
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           mkdir -p evidence
           "$tools/sdkmanager" --list --channel=0 > "$RUNNER_TEMP/android-stable-catalog"
-          IMAGE=$(awk -F'|' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); if ($1 ~ /^system-images;android-[0-9]+([.][0-9]+)?;(default|google_apis);x86_64$/) print $1}' "$RUNNER_TEMP/android-stable-catalog" | sort -u | awk -F';' '{print $2, ($3=="default" ? 1 : 0), $0}' | sort -k1,1V -k2,2n | tail -1 | cut -d' ' -f3)
+          IMAGE='system-images;android-37.2;default;x86_64'
+          grep -Fq "$IMAGE" "$RUNNER_TEMP/android-stable-catalog"
           [[ -n "$IMAGE" ]] || { echo "No stable x86_64 Android image found."; exit 1; }
           printf "%s\n" "$IMAGE" | tee evidence/image.txt
           # Use the runner's existing SDK license state, not a blanket acceptance.
@@ -51,6 +52,15 @@ jobs:
           mkdir -p evidence
           adb="$ANDROID_HOME/platform-tools/adb"
           "$adb" start-server
+          capture_screen() {
+            local dir png
+            dir=$(mktemp -d)
+            "$adb" -s emulator-5554 emu screenrecord screenshot "$dir"
+            png=$(find "$dir" -maxdepth 1 -type f -iname '*.png' -print -quit)
+            test -n "$png"
+            python3 -c 'import pathlib,struct,sys; d=pathlib.Path(sys.argv[1]).read_bytes(); assert d[:8] == b"\x89PNG\r\n\x1a\n" and len(d)>1024; w,h=struct.unpack(">II",d[16:24]); assert w>=360 and h>=720' "$png"
+            cp "$png" "$1"
+          }
           cargo build --release --locked --manifest-path rust-cli/Cargo.toml --target-dir rust-cli/target --bin android-agent
           ./rust-cli/target/release/android-agent run AndroidAgentEvidence --lite --headless --cold --software >evidence/boot.log 2>&1 &
           emu=$!
@@ -65,23 +75,24 @@ jobs:
           [[ "$boot" == 1 ]] || { tail -60 evidence/boot.log; exit 1; }
           "$adb" -s "$serial" shell getprop ro.build.version.release >evidence/android-version.txt
           "$adb" -s "$serial" shell getprop ro.build.version.sdk >>evidence/android-version.txt
+          "$adb" -s "$serial" shell getprop ro.build.version.sdk_minor >>evidence/android-version.txt
           cat evidence/android-version.txt
           "$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
           "$adb" -s "$serial" shell input keyevent KEYCODE_HOME
           sleep 5
           "$adb" -s "$serial" shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' >evidence/home-activity.txt || true
           if ! grep -Eq 'com.google.android.apps.nexuslauncher|com.android.launcher3' evidence/home-activity.txt; then
-            "$adb" -s "$serial" exec-out screencap -p >evidence/first-boot.png
+            capture_screen evidence/first-boot.png
             echo 'Android booted but did not show the verified launcher yet.'
             exit 1
           fi
-          "$adb" -s "$serial" exec-out screencap -p >evidence/android-home.png
+          capture_screen evidence/android-home.png
           dimensions=$("$adb" -s "$serial" shell wm size | tr -d '\r' | awk '/size:/{print $NF}' | tail -1)
           [[ "$dimensions" =~ ^([0-9]+)x([0-9]+)$ ]]
           w="${BASH_REMATCH[1]}"; h="${BASH_REMATCH[2]}"
           "$adb" -s "$serial" shell input swipe "$((w/2))" "$((h*83/100))" "$((w/2))" "$((h*30/100))" 450
           sleep 3
-          "$adb" -s "$serial" exec-out screencap -p >evidence/android-app-drawer.png
+          capture_screen evidence/android-app-drawer.png
       - name: Save screenshots and boot log
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
