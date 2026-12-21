@@ -1,0 +1,8 @@
+# Rust is the primary app/runtime; retained Bash and Python paths are compatibility/test code.
+*.rs linguist-detectable=true
+/keryx-android linguist-detectable=false
+/setup-avd.sh linguist-detectable=false
+/setup-desktop.sh linguist-detectable=false
+/mcp/*.py linguist-detectable=false
+/tests/*.py linguist-detectable=false
+/rust-cli/test_contract.py linguist-detectable=false
