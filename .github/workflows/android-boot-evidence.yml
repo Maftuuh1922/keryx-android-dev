@@ -15,10 +15,10 @@ jobs:
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Prepare a clean Google Play AVD
+      - name: Prepare a clean Android Open Source Project AVD
         shell: bash
         env:
-          IMAGE: system-images;android-30;google_apis_playstore;x86_64
+          IMAGE: system-images;android-30;default;x86_64
         run: |
           if [[ ! -c /dev/kvm ]]; then echo 'Runner did not expose KVM.' >&2; exit 1; fi
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
@@ -27,7 +27,7 @@ jobs:
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           # Use the runner's existing SDK license state, not a blanket acceptance.
           "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" </dev/null
-          image_dir="$ANDROID_HOME/system-images/android-30/google_apis_playstore/x86_64"
+          image_dir="$ANDROID_HOME/system-images/android-30/default/x86_64"
           test -f "$image_dir/system.img"
           "$tools/avdmanager" create avd --name AndroidAgentEvidence --package "$IMAGE" <<< no
           "$ANDROID_HOME/emulator/emulator" -accel-check
