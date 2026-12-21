@@ -32,4 +32,4 @@ Jalankan sebagai pengguna biasa di Linux. Jika perangkat KVM tidak ada atau tida
 - Uji boot Linux baru lulus setelah proses `/init` di dalam guest membuktikan bahwa PID-nya 1 dan mengirim penanda melalui port I/O. UART dipakai untuk log. Waktu boot dan RSS di CI hanya kalibrasi untuk kernel dan initramfs pengujian.
 - Jangan menjalankan kernel atau initramfs tak tepercaya. Uji ini tidak menerbitkan image Android dan bukan mesin untuk tamu tak tepercaya.
 
-Lihat [riset emulator dan tolok ukur](../docs/emulator-research.md) serta [tahapan boot Android dan port AOSPA](../docs/native-android-milestones.md).
+Lihat [riset emulator dan tolok ukur](../docs/emulator-research.md), [tahapan boot Android](../docs/native-android-milestones.md), dan [audit target AOSPA x86‑64](../docs/aospa-port-audit.md).

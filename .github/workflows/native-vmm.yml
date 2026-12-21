@@ -112,27 +112,27 @@ jobs:
           fixture="$NATIVE_LINUX_FIXTURE"
           isolated=$(mktemp -d "$RUNNER_TEMP/linux-kvm.XXXXXXXX")
           evidence="$root/evidence"
-          python3 - "$vm" "$fixture" "$isolated" "$evidence" <<'PY'
-          import pathlib, resource, subprocess, sys, time
-          vm, fixture, isolated, evidence = map(pathlib.Path, sys.argv[1:])
-          with (evidence / "linux-boot.log").open("wb") as log:
-              start = time.monotonic()
-              result = subprocess.run(
-                  [str(vm), "linux-smoke", "--kernel", str(fixture / "bzImage"),
-                   "--initramfs", str(fixture / "initramfs.cpio")],
-                  cwd=isolated, env={"PATH": "/nonexistent", "HOME": str(isolated), "LC_ALL": "C"},
-                  capture_output=False, stdout=log, stderr=subprocess.STDOUT, timeout=80,
-              )
-              elapsed = time.monotonic() - start
-          info = resource.getrusage(resource.RUSAGE_CHILDREN)
-          (evidence / "linux-host-metrics.txt").write_text(
-              f"host_wall_seconds={elapsed:.3f}\nhost_peak_rss_kib={info.ru_maxrss}\n"
-              f"host_user_cpu_seconds={info.ru_utime:.3f}\nhost_system_cpu_seconds={info.ru_stime:.3f}\n"
-              "guest_vcpus=1\nguest_configured_memory_mib=384\n"
-              "scope=single Linux PID1 fixture boot; not an Android or responsiveness benchmark\n"
-          )
-          sys.exit(result.returncode)
-          PY
+          test -c /dev/kvm
+          # Refresh only this account's ACL immediately before launching the larger test.
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          cd "$isolated"
+          env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 15s "$vm" doctor \
+            >"$evidence/linux-kvm-preflight.log" 2>&1
+          grep -Fxq 'KVM_API_VERSION=12' "$evidence/linux-kvm-preflight.log"
+          result=0
+          env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/time \
+            -f 'host_wall_seconds=%e\nhost_peak_rss_kib=%M\nhost_user_cpu_seconds=%U\nhost_system_cpu_seconds=%S' \
+            -o "$evidence/linux-host-metrics.txt" \
+            /usr/bin/timeout --kill-after=5s 70s "$vm" linux-smoke \
+            --kernel "$fixture/bzImage" --initramfs "$fixture/initramfs.cpio" \
+            >"$evidence/linux-boot.log" 2>&1 || result=$?
+          printf '%s\n' 'guest_vcpus=1' 'guest_configured_memory_mib=384' \
+            'scope=single Linux PID1 fixture boot; not an Android or responsiveness benchmark' \
+            >> "$evidence/linux-host-metrics.txt"
+          if (( result != 0 )); then
+            tail -n 100 "$evidence/linux-boot.log" >&2
+            exit "$result"
+          fi
           for marker in 'GUEST_PID1=1' 'LINUX_BOOT_SMOKE=PASS'; do
             grep -Fxq "$marker" "$evidence/linux-boot.log"
           done
