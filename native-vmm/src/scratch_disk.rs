@@ -45,15 +45,15 @@ impl ScratchDisk {
         if (meta.dev(), meta.ino()) == stock_identity {
             return Err(bad("scratch and stock disk must be different files"));
         }
-        if meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
-            return Err(bad("scratch must be a dedicated single-link file, not group/world writable"));
+        if meta.nlink() != 1 || meta.mode() & 0o777 != 0o600 {
+            return Err(bad("scratch must be a dedicated single-link 0600 regular file"));
         }
         let file = OpenOptions::new().read(true).write(true)
             .open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
         let reopened = file.metadata()?;
         let identity = (meta.dev(), meta.ino());
         if reopened.len() != size || (reopened.dev(), reopened.ino()) != identity
-            || reopened.nlink() != 1 || reopened.mode() & 0o022 != 0 {
+            || reopened.nlink() != 1 || reopened.mode() & 0o777 != 0o600 {
             return Err(bad("scratch backing changed while opening"));
         }
         Ok(Self { file, size, identity })
@@ -92,7 +92,7 @@ impl ScratchDisk {
 mod tests {
     use super::*;
     use std::{
-        fs, os::unix::fs::symlink, path::PathBuf,
+        fs, os::unix::fs::{symlink, PermissionsExt}, path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -152,6 +152,11 @@ mod tests {
         symlink(&path, &symlink_path).unwrap();
         assert!(ScratchDisk::open(&symlink_path, id(&stock)).is_err());
         assert!(ScratchDisk::open(Path::new("/dev/null"), id(&stock)).is_err());
+        let shared = tmp.0.join("shared.raw");
+        let _readable = image(&shared);
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(ScratchDisk::open(&shared, id(&stock)).is_err());
+        assert!(ScratchDisk::open_userdata(&shared, id(&stock)).is_err());
     }
 
     #[test]

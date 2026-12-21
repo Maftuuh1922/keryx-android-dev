@@ -439,6 +439,7 @@ struct AospLog {
     data_probe: bool,
     data_mounted: bool,
     late_diag: usize,
+    data_trace_bytes: usize,
 }
 impl AospLog {
     fn receive(&mut self, byte: u8) {
@@ -491,6 +492,17 @@ impl AospLog {
             }
         }
         if self.data_probe && self.second_stage && !self.overflow {
+            // Keep a bounded live serial transcript even when the watchdog must kill an idle worker.
+            // Raw lines are diagnostics, never proof for the mount gate.
+            const DATA_TRACE_LIMIT: usize = 384 * 1024;
+            if self.data_trace_bytes < DATA_TRACE_LIMIT {
+                let safe: String = String::from_utf8_lossy(&self.line).chars()
+                    .filter(|c| !c.is_control()).collect();
+                if self.data_trace_bytes + safe.len() + 32 <= DATA_TRACE_LIMIT {
+                    eprintln!("AOSP guest COM1 raw: {safe}");
+                    self.data_trace_bytes += safe.len() + 32;
+                }
+            }
             if let Some(body) = kernel_log_body_task(&self.line, true) {
                 if !self.data_mounted && fs_mgr_data_mount_success(body) {
                     let line = String::from_utf8_lossy(&self.line);
@@ -817,6 +829,8 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
         _ => None,
     };
     let mut userdata_reported = false;
+    let mut reported_userdata_writes = 0;
+    let mut reported_userdata_flushes = 0;
     let mut scratch_reported = false;
     let mut aosp_reported = false;
     let mut gpt_reported = false;
@@ -912,6 +926,18 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                         row.transport.slot() == virtio_pci::USERDATA_SLOT && row.disk.reads()>0) {
                         eprintln!("AOSP PCI userdata evidence: 0000:00:05.0 completed a userdata disk read");
                         userdata_reported = true;
+                    }
+                    if goal == Goal::AospData {
+                        if let Some(userdata) = companions.iter().find(|row|
+                            row.transport.slot() == virtio_pci::USERDATA_SLOT).map(|row| &row.disk) {
+                            let (writes, flushes) = (userdata.writes(), userdata.flushes());
+                            if (writes.is_power_of_two() && writes != reported_userdata_writes)
+                                || (flushes.is_power_of_two() && flushes != reported_userdata_flushes) {
+                                eprintln!("AOSP userdata IO progress: {} reads, {writes} writes, {flushes} flushes", userdata.reads());
+                                reported_userdata_writes = writes;
+                                reported_userdata_flushes = flushes;
+                            }
+                        }
                     }
                     let stage_proof = match goal {
                         Goal::AospData => log.second_stage && userdata_reported && log.data_mounted,
