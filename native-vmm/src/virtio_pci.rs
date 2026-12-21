@@ -1,6 +1,7 @@
-//! Mechanism #1 and a single modern VirtIO PCI block endpoint, no hardware passthrough.
+//! Mechanism #1 and fixed modern VirtIO PCI lab endpoints, no hardware passthrough.
 //! VirtIO 1.2 §4.1: https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html
 use super::virtio_block::{Device as Block, Memory};
+use super::virtio_console as console;
 use std::io;
 
 pub const BASE: u64 = 0xd100_0000;
@@ -11,6 +12,8 @@ const CACHE_BASE: u64 = 0xd300_0000;
 const CACHE_SLOT: u32 = 4;
 const USERDATA_BASE: u64 = 0xd400_0000;
 pub const USERDATA_SLOT: u32 = 5;
+const CONSOLE_BASE: u64 = 0xd500_0000;
+pub const CONSOLE_SLOT: u32 = 7;
 pub const IRQ: u32 = 5;
 pub const LINUX_SLOT: u32 = 6;
 pub const AOSP_SYSTEM_SLOT: u32 = 3;
@@ -42,6 +45,7 @@ pub struct Pci {
     command: u16,
     bar_probe: bool,
     bar_assigned: bool,
+    is_console: bool,
 }
 impl Pci {
     pub fn linux() -> Self { Self::new(LINUX_SLOT, BASE) }
@@ -49,13 +53,16 @@ impl Pci {
     pub fn metadata() -> Self { Self::new(METADATA_SLOT, METADATA_BASE) }
     pub fn cache() -> Self { Self::new(CACHE_SLOT, CACHE_BASE) }
     pub fn userdata() -> Self { Self::new(USERDATA_SLOT, USERDATA_BASE) }
+    pub fn output_console() -> Self {
+        Self { is_console:true,..Self::new(CONSOLE_SLOT,CONSOLE_BASE) }
+    }
     pub fn slot(&self) -> u32 { self.slot }
     fn new(slot: u32, base: u64) -> Self { Self { slot, base, bar_assigned: true, ..Self::default() } }
     pub fn base(&self) -> u64 { self.base }
     pub fn mmio_enabled(&self) -> bool { self.bar_assigned && self.command&COMMAND_MEMORY!=0 }
-    pub fn asserted(&self, block: &Block) -> bool {
-        self.command&COMMAND_INTX_DISABLE==0 && block.asserted()
-    }
+    pub fn asserted(&self, block: &Block) -> bool { self.intx(block.asserted()) }
+    pub fn intx(&self, irq:bool) -> bool { self.command&COMMAND_INTX_DISABLE==0 && irq }
+    pub fn bus_master_enabled(&self)->bool { self.command&COMMAND_MASTER!=0 }
     fn selected(&self, port: u16, bytes: usize) -> Option<(u32, usize)> {
         if !(DATA..=DATA+3).contains(&port) ||
             usize::from(port-DATA).checked_add(bytes)? > 4 ||
@@ -68,7 +75,7 @@ impl Pci {
         let offset=(self.address&0xfc) as usize+usize::from(port-DATA);
         Some((slot,offset))
     }
-    fn config(&self, slot: u32, block: &Block) -> [u8;256] {
+    fn config(&self, slot: u32, irq:bool) -> [u8;256] {
         let mut cfg=[0u8;256];
         if slot==HOST {
             // A minimal type-0 host bridge is enough for Linux's bus-0 sanity probe.
@@ -79,16 +86,16 @@ impl Pci {
         }
         if slot!=self.slot {return [0xff;256];}
         put16(&mut cfg,0,0x1af4);
-        put16(&mut cfg,2,0x1042);
+        put16(&mut cfg,2,if self.is_console {console::VIRTIO_PCI_DEVICE_ID}else{0x1042});
         put16(&mut cfg,4,self.command);
-        put16(&mut cfg,6,0x10 | if block.asserted(){8}else{0});
+        put16(&mut cfg,6,0x10 | if irq{8}else{0});
         cfg[8]=1;               // modern virtio, revision 1
         cfg[0x0a]=0x80;        // mass storage, other
-        cfg[0x0b]=0x01;
+        cfg[0x0b]=if self.is_console {0x07}else{0x01};
         let bar=if self.bar_probe {!(SIZE as u32-1)}else if self.bar_assigned{self.base as u32}else{0};
         put32(&mut cfg,0x10,bar); // 32-bit non-prefetch memory BAR
         put16(&mut cfg,0x2c,0x1af4);
-        put16(&mut cfg,0x2e,0x0002);
+        put16(&mut cfg,0x2e,if self.is_console {3}else{2});
         cfg[0x34]=0x40;        // pointer to linked vendor capabilities
         cfg[0x3c]=IRQ as u8;
         cfg[0x3d]=1;           // Interrupt Pin A
@@ -101,11 +108,14 @@ impl Pci {
             put32(&mut cfg,at+8,bar_off as u32);
             put32(&mut cfg,at+12,bar_len);
         };
-        cap(0x40,0x50,1,16,0,0x38);       // common configuration
-        cap(0x50,0x64,2,20,NOTIFY,4);     // notify configuration
-        cap(0x64,0x74,3,16,ISR,1);        // ISR configuration
-        cap(0x74,0,4,16,DEVICE,0x100);    // device-specific configuration
-        put32(&mut cfg,0x60,4);           // notify_off_multiplier
+        let (common,notify,device,multiplier)=if self.is_console {
+            (console::COMMON_LEN,console::NOTIFY_LEN,console::DEVICE_LEN,console::NOTIFY_MULTIPLIER)
+        } else { (0x38,4,0x100,4) };
+        cap(0x40,0x50,1,16,0,common);
+        cap(0x50,0x64,2,20,NOTIFY,notify);
+        cap(0x64,0x74,3,16,ISR,1);
+        cap(0x74,0,4,16,DEVICE,device);
+        put32(&mut cfg,0x60,multiplier);
         cfg
     }
     #[cfg(test)]
@@ -121,6 +131,18 @@ impl Pci {
     }
     pub fn ports_many(&mut self, port: u16, width: usize, out: bool, data: &mut [u8],
         block: &Block, others: &mut [(&mut Self,&Block)]) -> io::Result<bool>
+    {
+        self.ports_bus(port,width,out,data,block.asserted(),others)
+    }
+
+    pub fn console_ports(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
+        console:&console::Console) -> io::Result<bool>
+    {
+        self.ports_bus(port,width,out,data,console.asserted(),&mut [])
+    }
+
+    fn ports_bus(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
+        irq:bool, others:&mut [(&mut Self,&Block)]) -> io::Result<bool>
     {
         if !((ADDRESS..ADDRESS+4).contains(&port) || (DATA..DATA+4).contains(&port)) {return Ok(false);}
         if !matches!(width,1|2|4) || data.len()%width!=0 {
@@ -143,13 +165,13 @@ impl Pci {
             };
             if let Some((scratch, storage)) = others.iter_mut().find(|(endpoint,_)| endpoint.slot == slot) {
                 if !out {
-                    let cfg=scratch.config(slot,storage);
+                    let cfg=scratch.config(slot,storage.asserted());
                     word.copy_from_slice(&cfg[offset..offset+width]);
                 } else {
                     scratch.config_write(offset,word);
                 }
             } else if !out {
-                let cfg=self.config(slot,block);
+                let cfg=self.config(slot,irq);
                 word.copy_from_slice(&cfg[offset..offset+width]);
             } else if slot==self.slot {
                 self.config_write(offset,word);
@@ -314,6 +336,30 @@ mod tests {
         assert!(!p.mmio_enabled());
         cfg(&mut p,&b,3,4,Some(6));
         assert!(p.mmio_enabled());
+    }
+
+    #[test]
+    fn console_isolated_pci_function_exposes_six_queue_notify_window() {
+        let mut p=Pci::output_console();
+        let console=console::Console::default();
+        let mut cfg=|slot:u32,off:u32,write:Option<u32>| {
+            let mut addr=(0x8000_0000|(slot<<11)|off).to_le_bytes();
+            p.console_ports(0xcf8,4,true,&mut addr,&console).unwrap();
+            let mut v=write.unwrap_or(0).to_le_bytes();
+            p.console_ports(0xcfc,4,write.is_some(),&mut v,&console).unwrap();
+            u32::from_le_bytes(v)
+        };
+        assert_eq!(cfg(7,0,None),0x1043_1af4);
+        assert_eq!(cfg(0,0,None),0x1237_8086);
+        assert_eq!(cfg(6,0,None),u32::MAX);
+        assert_eq!(cfg(3,0,None),u32::MAX);
+        assert_eq!(cfg(7,0x10,None),CONSOLE_BASE as u32);
+        assert_eq!(cfg(7,0x5c,None),console::NOTIFY_LEN);
+        assert_eq!(cfg(7,0x60,None),console::NOTIFY_MULTIPLIER);
+        assert_eq!(cfg(7,0x80,None),console::DEVICE_LEN);
+        assert_eq!(cfg(7,0x3c,None)&0xffff,0x0105);
+        cfg(7,4,Some(6));
+        assert!(p.mmio_enabled() && p.bus_master_enabled());
     }
 
     #[test]

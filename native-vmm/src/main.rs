@@ -22,6 +22,8 @@ Android Agent native VMM (Linux x86-64)
           Prove guest reads from a bounded read-only VirtIO MMIO block fixture.
   pci-storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW
           Prove guest reads through modern VirtIO PCI from a bounded read-only file.
+  pci-console-smoke --kernel BZIMAGE --initramfs NEWC
+          Verify diagnostic output on a Linux guest's second VirtIO PCI console.
   aosp-pci-probe --kernel BZIMAGE --initramfs NEWC --disk RAW
           Observe AOSP /init and a genuine read of the system disk GPT over VirtIO PCI.
 
@@ -130,6 +132,21 @@ fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr)->Result<()
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn data_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr)->Result<(),String> {
     doctor()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn console_worker(kernel:&OsStr,initramfs:&OsStr)->Result<(),String> {
+    linux_kvm::arm_deadline(44);
+    linux_kvm::boot_pci_console_smoke(Path::new(kernel),Path::new(initramfs)).map_err(|e|e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn console_worker(_kernel:&OsStr,_initramfs:&OsStr)->Result<(),String> {doctor()}
+
+fn console_bounded(kernel:&OsStr,initramfs:&OsStr)->Result<(),String> {
+    bounded("--internal-pci-console-smoke-worker",&[kernel,initramfs],46)?;
+    println!("GUEST_VIRTIO_PCI_CONSOLE_HVC1=PASS");
+    println!("PCI_CONSOLE_SMOKE=PASS");
+    Ok(())
 }
 
 fn bounded(worker:&str,args:&[&OsStr],seconds:u64)->Result<(),String>{
@@ -291,6 +308,8 @@ fn main() -> process::ExitCode {
         [p,k,i,d,s] if p=="--internal-aosp-second-stage-probe-worker" => dual_worker(k,i,d,s,"second"),
         [p,tail @ ..] if p=="aosp-data-probe" => data_bounded(tail),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" => data_worker(k,i,d,m,u,c),
+        [p,tail @ ..] if p=="pci-console-smoke"=>fixture_args(tail).and_then(|(k,i)|console_bounded(k,i)),
+        [p,k,i] if p=="--internal-pci-console-smoke-worker"=>console_worker(k,i),
         _=>Err("unknown command; run --help".into()),
     };
     match answer{

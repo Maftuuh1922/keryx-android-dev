@@ -5,6 +5,8 @@ use super::*;
 mod virtio_block;
 #[path = "virtio_pci.rs"]
 mod virtio_pci;
+#[path = "virtio_console.rs"]
+mod virtio_console;
 use std::{collections::VecDeque, io::Read, os::unix::fs::MetadataExt, path::Path};
 
 const RAM: usize = 384 * 1024 * 1024;
@@ -25,6 +27,9 @@ const STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0
 const PCI_STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
 const AOSP_PCI_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 8250.nr_uarts=1 clocksource=pit androidboot.hardware=ranchu androidboot.force_normal_boot=1\0";
 const AOSP_MOUNT_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 8250.nr_uarts=1 clocksource=pit printk.devkmsg=on bootconfig\0";
+const CONSOLE_PIO_PROOF: &[u8] = b"NATIVE_VIRTIO_CONSOLE_IO=1\n";
+const CONSOLE_HVC1_PROOF: &[u8] = b"NATIVE_VIRTIO_CONSOLE_HVC1=1";
+const CONSOLE_HVC1_HOLDOUT: &[u8] = b"NATIVE_VIRTIO_CONSOLE_HVC1=HOLDOUT";
 const DUAL_STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_DUAL_READ_WRITE=1\n";
 const STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_BLOCK_READ=1\n";
 const STORAGE_WRONG_SECTOR: &[u8] = b"NATIVE_VIRTIO_WRONG_SECTOR=1\n";
@@ -42,6 +47,7 @@ enum Goal {
     AospMount,
     AospSecondStage,
     AospData,
+    PciConsole,
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
@@ -51,7 +57,7 @@ impl Goal {
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
             Self::AospPciGpt => AOSP_PCI_BOOT_ARGS,
-            Self::PciDualStorage => PCI_STORAGE_BOOT_ARGS,
+            Self::PciDualStorage | Self::PciConsole => PCI_STORAGE_BOOT_ARGS,
             Self::AospMount | Self::AospSecondStage | Self::AospData => AOSP_MOUNT_BOOT_ARGS,
         }
     }
@@ -70,6 +76,7 @@ impl Goal {
             Self::AospMount => "genuine AOSP first-stage metadata/system/vendor mount proofs",
             Self::AospSecondStage => "genuine AOSP second-stage init plus both disks' I/O",
             Self::AospData => "stock AOSP late /data mount with actual userdata I/O",
+            Self::PciConsole => "guest two-port VirtIO PCI console proof",
         }
     }
 }
@@ -492,8 +499,9 @@ impl AospLog {
             }
         }
         if self.data_probe && self.second_stage && !self.overflow {
-            // Keep a bounded live serial transcript even when the watchdog must kill an idle worker.
-            // Raw lines are diagnostics, never proof for the mount gate.
+            // The external watchdog can end a silent KVM_RUN without unwinding.
+            // Stream a hard-capped, sanitized serial transcript as it happens;
+            // it is diagnostic only, never accepts a success marker on its own.
             const DATA_TRACE_LIMIT: usize = 384 * 1024;
             if self.data_trace_bytes < DATA_TRACE_LIMIT {
                 let safe: String = String::from_utf8_lossy(&self.line).chars()
@@ -522,6 +530,67 @@ impl AospLog {
     }
 }
 
+impl virtio_console::GuestMemory for Mapping {
+    fn size(&self)->usize { self.length }
+    fn read(&self,addr:usize,out:&mut [u8])->Result<()> {
+        out.copy_from_slice(&self.read_dynamic(addr,out.len())?);
+        Ok(())
+    }
+    fn write(&mut self,addr:usize,bytes:&[u8])->Result<()> { self.put(addr,bytes) }
+}
+
+#[derive(Default)]
+struct ConsoleMarker {
+    line: Vec<u8>,
+    outside_budget: bool,
+    proof: bool,
+    holdout: bool,
+    captured: u64,
+}
+impl ConsoleMarker {
+    fn receive(&mut self, bytes:&[u8]) {
+        self.captured=self.captured.saturating_add(bytes.len() as u64);
+        for &byte in bytes {
+            if byte==b'\n' {
+                if !self.outside_budget {
+                    let line=self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+                    self.proof|=line==CONSOLE_HVC1_PROOF;
+                    self.holdout|=line==CONSOLE_HVC1_HOLDOUT;
+                }
+                self.line.clear();
+                self.outside_budget=false;
+            } else if self.line.len()<64 { self.line.push(byte); }
+            else { self.outside_budget=true; }
+        }
+    }
+}
+
+struct ConsoleRun {
+    pci: virtio_pci::Pci,
+    device: virtio_console::Console,
+    marker: ConsoleMarker,
+}
+impl ConsoleRun {
+    fn new() -> Self {
+        Self {pci:virtio_pci::Pci::output_console(),device:virtio_console::Console::default(),marker:ConsoleMarker::default()}
+    }
+    fn observe(&mut self, pio:bool)->Result<bool> {
+        self.marker.receive(&self.device.take_diagnostic());
+        let discarded=self.device.discarded_hvc0_bytes();
+        if !pio || discarded==0 || self.marker.captured==0 {return Ok(false);}
+        if self.marker.holdout {
+            return Err(invalid(format!(
+                "VirtIO PCI console wrong-port holdout: discarded hvc0 bytes={discarded}, captured hvc1 bytes={}, real hvc1 receipt was HOLDOUT",
+                self.marker.captured
+            )));
+        }
+        if !self.marker.proof { return Ok(false); }
+        eprintln!("VirtIO PCI console evidence: 0000:00:07.0 discarded hvc0 bytes={discarded}, captured hvc1 bytes={}, exact NATIVE_VIRTIO_CONSOLE_HVC1=1",
+            self.marker.captured);
+        Ok(true)
+    }
+}
+
 struct CompanionPci {
     transport: virtio_pci::Pci,
     disk: virtio_block::Device,
@@ -542,6 +611,7 @@ struct Devices {
     aosp: Option<AospLog>,
     storage_goal: bool,
     dual_goal: bool,
+    console_goal: bool,
     storage_failure: Option<String>,
     storage_wrong_len: usize,
     storage_wrong_sector: bool,
@@ -597,7 +667,8 @@ impl Devices {
                         self.storage_wrong_len = usize::from(value == STORAGE_WRONG_SECTOR[0]);
                     }
                 }
-                let expected = if self.dual_goal { DUAL_STORAGE_PROOF }
+                let expected = if self.console_goal { CONSOLE_PIO_PROOF }
+                    else if self.dual_goal { DUAL_STORAGE_PROOF }
                     else if self.storage_goal { STORAGE_PROOF } else { PROOF };
                 if expected.get(self.marker_len).copied()==Some(value){
                     self.marker_len+=1;
@@ -612,6 +683,7 @@ impl Devices {
     fn exit_io(&mut self,vm:&File,run:&mut Mapping,
         pci: Option<(&mut virtio_pci::Pci,&virtio_block::Device)>,
         companions: &mut [CompanionPci],
+        console: Option<&mut ConsoleRun>,
     )->Result<()> {
         let [dir,width,pl,ph,c0,c1,c2,c3]=run.read(RUN_IO_FIELDS)?;
         let width=usize::from(width);
@@ -620,6 +692,16 @@ impl Devices {
         let off=usize::try_from(u64::from_le_bytes(run.read(RUN_IO_DATA_OFFSET)?)).map_err(|_|invalid("KVM I/O offset overflow"))?;
         if off<RUN_MIN_SIZE || !matches!(width,1|2|4) || count==0 { return Err(invalid("bad Linux PIO transfer header")); }
         let bytes=width.checked_mul(count).filter(|n|*n<=MAX_PIO_BYTES).ok_or_else(||invalid("Linux PIO transfer exceeds the size budget"))?;
+        if let Some(console) = console {
+            if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
+            if (0xcf8..=0xcff).contains(&port) {
+                let mut data = if dir==KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
+                if console.pci.console_ports(port,width,dir==KVM_EXIT_IO_OUT,&mut data,&console.device)? {
+                    if dir==0 {run.put(off,&data)?;}
+                    return Ok(());
+                }
+            }
+        }
         if let Some((transport,block)) = pci {
             if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
             if (0xcf8..=0xcff).contains(&port) {
@@ -664,6 +746,7 @@ fn exit_mmio(
     disk: Option<&mut virtio_block::Device>,
     pci: Option<&mut virtio_pci::Pci>,
     companions: &mut [CompanionPci],
+    console: Option<&mut ConsoleRun>,
 ) -> Result<()> {
     let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
     let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
@@ -671,6 +754,25 @@ fn exit_mmio(
     let end = addr.checked_add(len as u64).ok_or_else(|| invalid("MMIO address overflow"))?;
     if !(1..=8).contains(&len) || write>1 {
         return Err(invalid("bad MMIO transfer header"));
+    }
+    if let Some(console) = console {
+        let base=console.pci.base();
+        if (base..base+virtio_console::BAR_BYTES as u64).contains(&addr) {
+            if end>base+virtio_console::BAR_BYTES as u64 {return Err(invalid("console MMIO crosses BAR boundary"));}
+            if !console.pci.mmio_enabled() {
+                if write==0 {run.put(MMIO_DATA,&[0xff;8][..len])?;}
+                return Ok(());
+            }
+            let offset=(addr-base) as usize;
+            if write!=0 && (virtio_console::NOTIFY_BASE..virtio_console::NOTIFY_BASE+virtio_console::NOTIFY_LEN as usize)
+                .contains(&offset) && !console.pci.bus_master_enabled()
+            { return Ok(()); }
+            let mut data=run.read::<8>(MMIO_DATA)?;
+            console.device.access(ram,offset,write!=0,&mut data[..len])
+                .map_err(|e|at("VirtIO PCI console BAR",e))?;
+            if write==0 {run.put(MMIO_DATA,&data[..len])?;}
+            return Ok(());
+        }
     }
     for row in companions {
         let base = row.transport.base();
@@ -711,6 +813,10 @@ fn exit_mmio(
 
 pub fn boot_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
     run_linux_fixture(image_path, initrd_path, Goal::LinuxPid1, None, vec![])
+}
+
+pub fn boot_pci_console_smoke(image_path:&Path, initrd_path:&Path)->Result<()> {
+    run_linux_fixture(image_path, initrd_path, Goal::PciConsole, None, vec![])
 }
 
 pub fn boot_aosp_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
@@ -820,9 +926,12 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
         }),
         storage_goal: matches!(goal, Goal::VirtioStorage | Goal::PciStorage),
         dual_goal: goal == Goal::PciDualStorage,
+        console_goal: goal == Goal::PciConsole,
         ..Devices::default()
     };
     let mut block_irq = false;
+    let mut console_irq = false;
+    let mut console = (goal == Goal::PciConsole).then(ConsoleRun::new);
     let mut pci = match goal {
         Goal::PciStorage => Some(virtio_pci::Pci::linux()),
         Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
@@ -843,9 +952,9 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
                 KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()),
-                    &mut companions)?,
+                    &mut companions,console.as_mut())?,
                 KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut(),
-                    &mut companions)?,
+                    &mut companions,console.as_mut())?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
@@ -870,7 +979,19 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
             if let Some(reason) = &devices.storage_failure {
                 return Err(invalid(format!("guest storage fixture reported {reason}")));
             }
-            if devices.proof {
+            if let Some(console)=&mut console {
+                let new=console.pci.intx(console.device.asserted());
+                if new!=console_irq {
+                    with_input(&vm,KVM_IRQ_LINE,&IrqLine{irq:virtio_pci::IRQ,level:u32::from(new)})
+                        .map_err(|e|at("KVM_IRQ_LINE (VirtIO console)",e))?;
+                    console_irq=new;
+                }
+                if console.device.dropped_diagnostic_bytes()!=0 {
+                    return Err(invalid("VirtIO console diagnostic bytes exceeded their retention budget"));
+                }
+                if console.observe(devices.proof)? { return Ok(()); }
+            }
+            if devices.proof && goal != Goal::PciConsole {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {
@@ -1214,6 +1335,32 @@ mod tests {
         assert!(check_distinct_scratch([(0,1),actual,(0,3)],path,path).is_err());
         assert_eq!(Goal::AospPciGpt.ram_size(),RAM);
         assert_eq!(Goal::AospData.ram_size(),DATA_RAM);
+    }
+
+    #[test]
+    fn console_proof_requires_exact_bounded_hvc1_line_and_separate_pio() {
+        let mut log=ConsoleMarker::default();
+        log.receive(b"prefix NATIVE_VIRTIO_CONSOLE_HVC1=1\n");
+        log.receive(b"NATIVE_VIRTIO_CONSOLE_HVC1=1");
+        assert!(!log.proof);
+        log.receive(b" suffix\n");
+        assert!(!log.proof);
+        log.receive(&[b'x';80]);
+        log.receive(b"NATIVE_VIRTIO_CONSOLE_HVC1=1\n");
+        assert!(!log.proof);
+        log.receive(b"NATIVE_VIRTIO_CONSOLE_HVC1=HOLDOUT\r\n");
+        assert!(log.holdout && !log.proof);
+        log.receive(b"NATIVE_VIRTIO_CONSOLE_HVC1=1\r");
+        assert!(!log.proof);
+        log.receive(b"\n");
+        assert!(log.proof);
+        let mut pio=Devices {console_goal:true,..Devices::default()};
+        for &c in CONSOLE_PIO_PROOF { pio.write(COM1,c); }
+        for &c in PROOF { pio.write(DEBUG_PORT,c); }
+        assert!(!pio.proof);
+        for &c in CONSOLE_PIO_PROOF { pio.write(DEBUG_PORT,c); }
+        assert!(pio.proof);
+        assert!(!ConsoleRun::new().observe(true).unwrap());
     }
 
     #[test]
