@@ -29,6 +29,8 @@ Android Agent native VMM (Linux x86-64)
           Prove read-only stock disk plus independent scratch read/write/flush.
   aosp-mount-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH
           Observe stock first-stage AOSP metadata, system, and vendor filesystem mount logs.
+  aosp-second-stage-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH
+          Observe stock AOSP init reach its second stage, independently of exact mount logs.
 
 Only the explicit regular scratch image is writable. No complete Android boot,
 network, hardware passthrough, or third-party emulator runtime.";
@@ -103,17 +105,17 @@ fn aosp_pci_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr) -> Result
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn dual_worker(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr, scratch: &OsStr, aosp: bool) -> Result<(), String> {
-    linux_kvm::arm_deadline(if aosp { 104 } else { 64 });
+fn dual_worker(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr, scratch: &OsStr, mode: &str) -> Result<(), String> {
+    linux_kvm::arm_deadline(if mode != "linux" { 104 } else { 64 });
     let (kernel, initramfs, disk, scratch) = (Path::new(kernel),Path::new(initramfs),Path::new(disk),Path::new(scratch));
-    if aosp {
-        linux_kvm::boot_aosp_mount_probe(kernel,initramfs,disk,scratch)
-    } else {
-        linux_kvm::boot_pci_dual_storage(kernel,initramfs,disk,scratch)
+    match mode {
+        "mount" => linux_kvm::boot_aosp_mount_probe(kernel,initramfs,disk,scratch,false),
+        "second" => linux_kvm::boot_aosp_mount_probe(kernel,initramfs,disk,scratch,true),
+        _ => linux_kvm::boot_pci_dual_storage(kernel,initramfs,disk,scratch),
     }.map_err(|e| e.to_string())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn dual_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr, _scratch: &OsStr, _aosp: bool) -> Result<(), String> {
+fn dual_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr, _scratch: &OsStr, _mode: &str) -> Result<(), String> {
     doctor()
 }
 
@@ -181,9 +183,9 @@ fn aosp_pci_bounded(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr) -> Result<(
     Ok(())
 }
 
-fn dual_bounded(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr, scratch: &OsStr, aosp: bool) -> Result<(), String> {
+fn dual_bounded(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr, scratch: &OsStr, command: &OsStr) -> Result<(), String> {
     let args = &[kernel, initramfs, disk, scratch];
-    if aosp {
+    if command == "aosp-mount-probe" {
         bounded("--internal-aosp-mount-probe-worker", args, 106)?;
         println!("AOSP_FIRST_STAGE_INIT=SEEN");
         println!("AOSP_PCI_SYSTEM_GPT_READ=PASS");
@@ -192,6 +194,13 @@ fn dual_bounded(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr, scratch: &OsStr
         println!("AOSP_SYSTEM_MOUNT=SEEN");
         println!("AOSP_VENDOR_MOUNT=SEEN");
         println!("AOSP_MOUNT_PROBE=PASS");
+    } else if command == "aosp-second-stage-probe" {
+        bounded("--internal-aosp-second-stage-probe-worker", args, 106)?;
+        println!("AOSP_FIRST_STAGE_INIT=SEEN");
+        println!("AOSP_PCI_SYSTEM_GPT_READ=PASS");
+        println!("AOSP_PCI_METADATA_IO=SEEN");
+        println!("AOSP_SECOND_STAGE_INIT=SEEN");
+        println!("AOSP_SECOND_STAGE_PROBE=PASS");
     } else {
         bounded("--internal-pci-dual-storage-worker", args, 66)?;
         println!("GUEST_VIRTIO_PCI_DUAL_IO=PASS");
@@ -246,10 +255,11 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-pci-probe"=>
             storage_args(tail).and_then(|(k,i,d)|aosp_pci_bounded(k,i,d)),
         [p,k,i,d] if p=="--internal-aosp-pci-probe-worker"=>aosp_pci_worker(k,i,d),
-        [p,tail @ ..] if p=="pci-dual-storage-smoke" || p=="aosp-mount-probe" =>
-            dual_args(tail).and_then(|(k,i,d,s)|dual_bounded(k,i,d,s,p=="aosp-mount-probe")),
-        [p,k,i,d,s] if p=="--internal-pci-dual-storage-worker" || p=="--internal-aosp-mount-probe-worker" =>
-            dual_worker(k,i,d,s,p=="--internal-aosp-mount-probe-worker"),
+        [p,tail @ ..] if p=="pci-dual-storage-smoke" || p=="aosp-mount-probe" || p=="aosp-second-stage-probe" =>
+            dual_args(tail).and_then(|(k,i,d,s)|dual_bounded(k,i,d,s,p)),
+        [p,k,i,d,s] if p=="--internal-pci-dual-storage-worker" => dual_worker(k,i,d,s,"linux"),
+        [p,k,i,d,s] if p=="--internal-aosp-mount-probe-worker" => dual_worker(k,i,d,s,"mount"),
+        [p,k,i,d,s] if p=="--internal-aosp-second-stage-probe-worker" => dual_worker(k,i,d,s,"second"),
         _=>Err("unknown command; run --help".into()),
     };
     match answer{

@@ -55,8 +55,13 @@ const SECTOR: usize = 512;
 const PRIMARY_GPT_OFFSET: u64 = SECTOR as u64;
 const MAX_DISK: usize = 16 * 1024 * 1024;
 const MAX_REQUEST: usize = 512 * 1024;
+const MOUNT_SEGMENT_BYTES: usize = 256 * 1024;
+const MOUNT_SEGMENTS: usize = 16;
+const MOUNT_MAX_REQUEST: usize = MOUNT_SEGMENT_BYTES * MOUNT_SEGMENTS;
 const MAX_QUEUE: usize = 128;
 const VERSION_1: u64 = 1 << 32;
+const FEATURE_SIZE_MAX: u64 = 1 << 1;
+const FEATURE_SEG_MAX: u64 = 1 << 2;
 const FEATURE_RO: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
 const FEATURES_OK: u32 = 8;
@@ -139,7 +144,7 @@ struct Buffer {
     range:Range<usize>,
     writable:bool,
 }
-fn read_chain(mem:&impl Memory,q:&Queue,rings:&Rings,head:u16)->io::Result<Vec<Buffer>> {
+fn read_chain(mem:&impl Memory,q:&Queue,rings:&Rings,head:u16,max_request:usize)->io::Result<Vec<Buffer>> {
     let mut seen=[false;MAX_QUEUE];
     let mut next=head as usize;
     let mut any_writable=false;
@@ -156,7 +161,7 @@ fn read_chain(mem:&impl Memory,q:&Queue,rings:&Rings,head:u16)->io::Result<Vec<B
         let writable=flags&2!=0;
         if any_writable && !writable{return Err(invalid("VirtIO writable descriptor precedes a readable descriptor"));}
         any_writable|=writable;
-        total=total.checked_add(len).filter(|total|*total<=MAX_REQUEST+16+1)
+        total=total.checked_add(len).filter(|total|*total<=max_request+16+1)
             .ok_or_else(||invalid("VirtIO request exceeds the transfer bound"))?;
         let range=bounded(mem,gpa,len)?;
         if rings.regions().into_iter().any(|r|intersects(&range,r)){
@@ -336,6 +341,7 @@ pub struct Device {
     reads:u64,
     writes:u64,
     flushes:u64,
+    mount_limits:bool,
     gpt: Option<GptProbe>,
 }
 impl Device {
@@ -350,6 +356,11 @@ impl Device {
         device.gpt = Some(GptProbe::new(&device.disk)?);
         Ok(device)
     }
+    pub fn open_mount_system_file(path: &Path) -> io::Result<Self> {
+        let mut device = Self::open_system_gpt_file(path)?;
+        device.mount_limits = true;
+        Ok(device)
+    }
     pub fn completed_gpt_read(&self) -> Option<GptRead> {
         self.gpt.as_ref().and_then(|probe| probe.completed)
     }
@@ -360,10 +371,13 @@ impl Device {
         Ok(Self::from_backing(Backing::Scratch(scratch_disk::ScratchDisk::open(path, file.identity())?)))
     }
     fn features(&self) -> u64 {
-        VERSION_1 | if matches!(&self.disk, Backing::Scratch(_)) { FEATURE_FLUSH } else { FEATURE_RO }
+        let mut value = VERSION_1 |
+            if matches!(&self.disk, Backing::Scratch(_)) { FEATURE_FLUSH } else { FEATURE_RO };
+        if self.mount_limits { value |= FEATURE_SIZE_MAX | FEATURE_SEG_MAX; }
+        value
     }
     fn from_backing(disk: Backing) -> Self {
-        Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0,writes:0,flushes:0,gpt:None}
+        Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0,writes:0,flushes:0,mount_limits:false,gpt:None}
     }
     pub fn reads(&self)->u64 {self.reads}
     pub fn writes(&self)->u64 {self.writes}
@@ -398,8 +412,13 @@ impl Device {
     }
     pub fn read(&self,offset:usize,out:&mut [u8]) ->io::Result<()> {
         if offset>=0x100{
-            let mut config=[0u8;8];
-            config.copy_from_slice(&(self.disk.size()/SECTOR as u64).to_le_bytes());
+            // virtio_blk_config: capacity (0..8), size_max (8..12), seg_max (12..16).
+            let mut config=[0u8;16];
+            config[..8].copy_from_slice(&(self.disk.size()/SECTOR as u64).to_le_bytes());
+            if self.mount_limits {
+                config[8..12].copy_from_slice(&(MOUNT_SEGMENT_BYTES as u32).to_le_bytes());
+                config[12..16].copy_from_slice(&(MOUNT_SEGMENTS as u32).to_le_bytes());
+            }
             for (n,b) in out.iter_mut().enumerate(){*b=config.get(offset-0x100+n).copied().unwrap_or(0);}
             return Ok(());
         }
@@ -481,12 +500,13 @@ impl Device {
         let pending=next.wrapping_sub(self.queue.seen) as usize;
         if pending>self.queue.n{return Err(invalid("VirtIO available index exceeds queue capacity"));}
         fence(Ordering::Acquire);
+        let max_request = if self.mount_limits { MOUNT_MAX_REQUEST } else { MAX_REQUEST };
         let mut completed_gpt = None;
         let (mut reads, mut writes, mut flushes) = (0u64, 0u64, 0u64);
         for _ in 0..pending{
             let avail_slot=self.queue.seen as usize&(self.queue.n-1);
             let head=u16::from_le_bytes(mem.read(rings.avail.start+4+2*avail_slot)?);
-            let chain=read_chain(mem,&self.queue,&rings,head)?;
+            let chain=read_chain(mem,&self.queue,&rings,head,max_request)?;
             let (len,transfer)=serve(mem,&self.disk,&chain,self.gpt.as_ref(),self.accepted&FEATURE_FLUSH!=0)?;
             let used_slot=self.queue.tail as usize&(self.queue.n-1);
             let entry=rings.used.start+4+8*used_slot;
@@ -648,6 +668,33 @@ mod tests {
         header[12..16].copy_from_slice(&92u32.to_le_bytes());
         header[24..32].copy_from_slice(&1u64.to_le_bytes());
         header
+    }
+
+    #[test]
+    fn mount_stock_advertises_and_services_bounded_large_reads() {
+        let (mut d, mut m) = ready();
+        d.mount_limits = true;
+        let cap = MOUNT_SEGMENT_BYTES * 4;
+        d.disk = Backing::Memory(vec![0x7c;cap]);
+        m.0.resize(0x10000 + cap,0);
+        let mut config = [0;16];
+        d.read(0x100,&mut config).unwrap();
+        assert_eq!(u32::from_le_bytes(config[8..12].try_into().unwrap()), MOUNT_SEGMENT_BYTES as u32);
+        assert_eq!(u32::from_le_bytes(config[12..16].try_into().unwrap()), MOUNT_SEGMENTS as u32);
+        assert_eq!(get(&d,0x10), (FEATURE_RO|FEATURE_SIZE_MAX|FEATURE_SEG_MAX) as u32);
+        request(&mut m,0,0);
+        for i in 1..=4 {
+            desc(&mut m,i,(0x10000+(i-1)*MOUNT_SEGMENT_BYTES) as u64,MOUNT_SEGMENT_BYTES as u32,3,(i+1) as u16);
+        }
+        desc(&mut m,5,0x6000,1,2,0);
+        reg(&mut d,&mut m,0x50,0);
+        assert_eq!(m.read::<1>(0x10000+cap-1).unwrap(),[0x7c]);
+        assert_eq!(m.read::<1>(0x6000).unwrap(),[S_OK]);
+        assert_eq!(d.reads(),1);
+        let rings = d.queue.rings(&m).unwrap();
+        assert!(read_chain(&m,&d.queue,&rings,0,MAX_REQUEST).is_err());
+        desc(&mut m,1,0x10000,(MOUNT_MAX_REQUEST+1) as u32,3,5);
+        assert!(read_chain(&m,&d.queue,&rings,0,MOUNT_MAX_REQUEST).is_err());
     }
 
     #[test]

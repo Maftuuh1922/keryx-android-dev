@@ -85,17 +85,38 @@ jobs:
           (cd "$fixture"; sha256sum --check --strict aosp-system.sha256) | tee "$evidence/stock-after.txt"
           (cd "$fixture"; sha256sum metadata.img) > "$evidence/metadata-after.sha256"
           printf 'exit_status=%s\n' "$status" > "$evidence/probe-status.txt"
-          python3 - "$evidence/aosp-mount.log" "$evidence/observed-guest-mounts.txt" "$status" <<'PY'
+          verify_status=0
+          python3 - "$evidence/aosp-mount.log" "$evidence" "$status" <<'PY' || verify_status=$?
           import pathlib, re, sys
-          log, output = map(pathlib.Path, sys.argv[1:3])
+          log, evidence = map(pathlib.Path, sys.argv[1:3])
+          output = evidence / "observed-guest-mounts.txt"
           # A plain EXT4 notice can name some other disk or a temporary probe.
           # Require the original guest fs_mgr mount syscall return for each exact target.
           targets = {}
           seen_init = False
+          second_stage = None
+          modules = {"system": {}, "vendor": {}}
+          # Native diagnostics show selected COM1 lines with a tag, plus raw timestamped
+          # guest lines in the COM1 tail. Neither loading attempts nor kernel notices
+          # count as a successful load or as direct proof of a particular mount.
+          guest_prefix = r"(?:AOSP guest COM1(?: second-stage evidence)?:\s*|(?=\[\s*[0-9]+\.))"
+          guest_timestamp = r"(?:\[\s*[0-9]+\.[0-9]+\]\s*)?"
+          second = re.compile(guest_prefix + guest_timestamp + r"init: init second stage started!$")
+          loaded = re.compile(guest_prefix + guest_timestamp +
+                              r"dlkm_loader: Loaded kernel module /(system|vendor)/lib/modules/([A-Za-z0-9_.-]+\.ko)$")
           for line in log.read_text(errors="replace").splitlines():
-              if re.search(r"(?:^|\s)init: init first stage started!$", line):
+              if line.startswith("AOSP guest COM1 first-stage evidence:") and re.search(r"(?:^|\s)init: init first stage started!$", line):
                   seen_init = True
-              if not seen_init or not line.startswith("AOSP guest COM1 mount evidence:"):
+              if not seen_init:
+                  continue
+              if not second_stage and second.fullmatch(line):
+                  second_stage = line
+              if second_stage:
+                  module = loaded.fullmatch(line)
+                  if module:
+                      partition, filename = module.groups()
+                      modules[partition].setdefault(filename, line)
+              if not line.startswith("AOSP guest COM1 mount evidence:"):
                   continue
               found = re.search(r"\b__mount\(source=([^,\r\n]+),target=(/metadata|/system|/vendor),"
                                 r"type=(ext4|erofs)\)=0(?:\s|:|$)", line)
@@ -110,6 +131,16 @@ jobs:
           output.write_text("\n".join(f"{name}={targets.get(name, 'NOT OBSERVED')}"
                                        for name in ("/metadata", "/system", "/vendor")) + "\n")
           print(output.read_text(), end="")
+          partial = ["Partial guest checkpoints only; not substitutes for mount syscall evidence.",
+                     f"second_stage={'SEEN' if second_stage else 'NOT OBSERVED'}"]
+          if second_stage:
+              partial.append(f"second_stage_line={second_stage}")
+          for partition, loads in modules.items():
+              partial.append(f"{partition}_module_loads={len(loads)}")
+              partial.extend(f"{partition}_module_line={line}" for line in list(loads.values())[:6])
+          checkpoints = evidence / "observed-guest-checkpoints.txt"
+          checkpoints.write_text("\n".join(partial) + "\n")
+          print(checkpoints.read_text(), end="")
           if int(sys.argv[3]) != 0 or not {"/metadata", "/system", "/vendor"} <= targets.keys():
               print("Stock AOSP metadata/system/vendor mount proof is incomplete.", file=sys.stderr)
               sys.exit(1)
@@ -117,8 +148,16 @@ jobs:
           for proof in AOSP_FIRST_STAGE_INIT=SEEN AOSP_PCI_SYSTEM_GPT_READ=PASS \
             AOSP_PCI_METADATA_IO=SEEN AOSP_METADATA_MOUNT=SEEN AOSP_SYSTEM_MOUNT=SEEN \
             AOSP_VENDOR_MOUNT=SEEN AOSP_MOUNT_PROBE=PASS; do
-            grep -Fxq "$proof" "$evidence/aosp-mount.log"
+            if ! grep -Fxq "$proof" "$evidence/aosp-mount.log"; then
+              printf 'Missing native success marker: %s\n' "$proof" >&2
+              verify_status=1
+            fi
           done
+          if (( verify_status != 0 )); then
+            echo 'Last 90 lines from the native probe (partial evidence only):' >&2
+            tail -n 90 "$evidence/aosp-mount.log" | sed 's/^/probe log | /' >&2
+            exit "$verify_status"
+          fi
           {
             echo '### Stock AOSP filesystem mount syscalls observed'
             echo 'The native Rust VMM reported first-stage init, and original guest fs_mgr serial output proved successful mount(2) returns for /system and /vendor. The original system image did not change.'
