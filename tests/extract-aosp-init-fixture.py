@@ -5,11 +5,11 @@ The ramdisk is decompressed verbatim; the Android /init binary is not replaced.
 """
 
 import argparse
+import ctypes
 import gzip
 import hashlib
 import re
 import stat
-import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -23,6 +23,7 @@ FILENAME = "x86_64-37.2_r08.zip"
 REVISION = 8
 ARCHIVE_BYTES = 1122332599
 UPSTREAM_SHA1 = "68d95745ade605eebc270bf36df8cfc8a1219349"
+ARCHIVE_SHA256_PIN = "8c64fba67c1ddd296c57fbe1ce2f487bafb99792ff28a10337b714a058113475"
 KERNEL_MEMBER = "x86_64/kernel-ranchu"
 KERNEL_BYTES = 23749632
 KERNEL_SHA256 = "b044f78db74915d62f87d70824538e6061c923883c808af88b905af41cee12be"
@@ -35,6 +36,9 @@ AOSP_INIT_SHA256 = "e41ea86f7ec9a396099d988459e2648d35345ca9bf48e4ac1d0058c7e386
 CKERNEL_MAX = 64 * MIB
 RAMDISK_MAX = RAW_CPIO_BYTES
 METADATA_MAX = 8 * MIB
+LEGACY_LZ4_MAGIC = b"\x02\x21\x4c\x18"
+LEGACY_BLOCK_MAX = 8 * MIB
+LEGACY_COMPRESSED_MAX = LEGACY_BLOCK_MAX + LEGACY_BLOCK_MAX // 255 + 16
 
 
 def local_name(element):
@@ -88,7 +92,10 @@ def verify_archive(path):
             sha256.update(chunk)
     if sha1.hexdigest() != UPSTREAM_SHA1:
         raise ValueError("AOSP archive does not match Google's package checksum")
-    return sha256.hexdigest()
+    strong_hash = sha256.hexdigest()
+    if strong_hash != ARCHIVE_SHA256_PIN:
+        raise ValueError("AOSP archive did not match the independently pinned SHA256")
+    return strong_hash
 
 
 def copy_bounded(source, output, limit):
@@ -136,6 +143,46 @@ def extract_member(archive, item, output, limit):
         raise ValueError(f"incomplete archive member: {item.filename}")
 
 
+def inflate_legacy_lz4(source, output):
+    """Validate legacy framing and delegate each block to system liblz4."""
+    if source.read(4) != LEGACY_LZ4_MAGIC:
+        raise ValueError("invalid initial legacy LZ4 frame magic")
+    library = ctypes.CDLL("liblz4.so.1")
+    decompress = library.LZ4_decompress_safe
+    decompress.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    decompress.restype = ctypes.c_int
+    destination = ctypes.create_string_buffer(LEGACY_BLOCK_MAX)
+    frames, total, blocks = 1, 0, 0
+    while True:
+        header = source.read(4)
+        if not header:
+            break
+        if len(header) != 4:
+            raise ValueError("truncated legacy LZ4 block header")
+        if header == LEGACY_LZ4_MAGIC:
+            # Legacy LZ4 frames terminate at EOF or the next frame magic.
+            if not blocks or frames >= 2:
+                raise ValueError("unexpected number of legacy LZ4 frames")
+            frames += 1
+            blocks = 0
+            continue
+        length = int.from_bytes(header, "little")
+        if not 0 < length <= LEGACY_COMPRESSED_MAX:
+            raise ValueError("invalid legacy LZ4 compressed block length")
+        block = source.read(length)
+        if len(block) != length:
+            raise ValueError("truncated legacy LZ4 compressed block")
+        compressed = ctypes.create_string_buffer(block, length)
+        produced = decompress(compressed, destination, length, LEGACY_BLOCK_MAX)
+        if produced <= 0 or total + produced > RAW_CPIO_BYTES:
+            raise ValueError("legacy LZ4 block failed or exceeded the expected total size")
+        output.write(destination.raw[:produced])
+        total += produced
+        blocks += 1
+    if not blocks or frames != 2 or total != RAW_CPIO_BYTES:
+        raise ValueError("expected two complete legacy frames of the pinned AOSP archive")
+
+
 def inflate_ramdisk(source, output):
     with source.open("rb") as raw:
         magic = raw.read(6)
@@ -147,22 +194,11 @@ def inflate_ramdisk(source, output):
             with gzip.GzipFile(fileobj=raw) as inflated:
                 copy_bounded(inflated, output, RAMDISK_MAX)
             return "gzip-newc"
-        if magic[:4] not in {b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18"}:
+        if magic[:4] != LEGACY_LZ4_MAGIC:
             raise ValueError(f"unexpected official ramdisk signature {magic.hex()}")
-        with subprocess.Popen(
-            ["/usr/bin/lz4", "-dc", "-"],
-            stdin=raw,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        ) as decoder:
-            try:
-                copy_bounded(decoder.stdout, output, RAMDISK_MAX)
-            except BaseException:
-                decoder.kill()
-                raise
-            if decoder.wait(timeout=15):
-                raise ValueError("official LZ4 ramdisk failed to decompress")
-        return "lz4-newc"
+        with output.open("xb") as dest:
+            inflate_legacy_lz4(raw, dest)
+        return "two-legacy-lz4-frames-newc"
 
 
 def inspect_aosp_init(path):
@@ -267,5 +303,5 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     try:
         extract(arguments.metadata, arguments.archive, arguments.out)
-    except (ValueError, OSError, ET.ParseError, zipfile.BadZipFile, subprocess.SubprocessError) as err:
+    except (ValueError, OSError, ET.ParseError, zipfile.BadZipFile) as err:
         parser.exit(1, f"AOSP fixture: {err}\n")

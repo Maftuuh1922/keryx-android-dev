@@ -42,10 +42,10 @@ jobs:
               --location --retry 2 --connect-timeout 15 --max-time 290 --max-filesize "$3" \
               --output "$2" "$base/$1"
           }
-          # LZ4 is only a decompression utility, never guest virtualisation.
-          if [[ ! -x /usr/bin/lz4 ]]; then
+          # liblz4 is only a decompression library, never guest virtualisation.
+          if ! python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")' 2>/dev/null; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends lz4
+            sudo apt-get install -y --no-install-recommends liblz4-1
           fi
           exec 3>&2
           trap 'tail -n 60 evidence-aosp/aosp-extract.log >&3' ERR
@@ -84,6 +84,7 @@ jobs:
           fi
           grep -Fxq 'AOSP_FIRST_STAGE_INIT=SEEN' "$evidence/aosp-init.log"
           grep -Fxq 'AOSP_INIT_SMOKE=PASS' "$evidence/aosp-init.log"
+          grep -Eq '^AOSP guest COM1 first-stage evidence: .*init: init first stage started!$' "$evidence/aosp-init.log"
           tail -n 12 "$evidence/aosp-init.log"
           {
             echo '### Authentic AOSP first-stage init observed'

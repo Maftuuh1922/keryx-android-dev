@@ -4,9 +4,9 @@ Target uji ini **AOSP Android 17 x86-64**, bukan AOSPA. Kernel dan ramdisk resmi
 
 ## Fixture dan asalnya
 
-[Katalog SDK resmi Google](https://dl.google.com/android/repository/sys-img/android/sys-img2-3.xml) mendaftarkan `system-images;android-37.2;default;x86_64`, kanal stabil, revisi 8. [Arsip resmi `x86_64-37.2_r08.zip`](https://dl.google.com/android/repository/sys-img/android/x86_64-37.2_r08.zip) berukuran **1.122.332.599 byte** dengan SHA-1 katalog `68d95745ade605eebc270bf36df8cfc8a1219349`. Jalur pengujian harus memeriksa hash seluruh ZIP terhadap katalog sebelum ekstraksi; inspeksi awal di bawah hanya membaca anggota ZIP yang sudah tersedia, belum merupakan verifikasi hash seluruh arsip. `source.properties` menyebut revisi 8, tag `default`, dan ABI `x86_64`; `build.prop` mengidentifikasi Android 17, SDK utama 37, SDK penuh 37.2, dan `preview_sdk=0`.
+[Katalog SDK resmi Google](https://dl.google.com/android/repository/sys-img/android/sys-img2-3.xml) mendaftarkan `system-images;android-37.2;default;x86_64`, kanal stabil, revisi 8. [Arsip resmi `x86_64-37.2_r08.zip`](https://dl.google.com/android/repository/sys-img/android/x86_64-37.2_r08.zip) berukuran **1.122.332.599 byte** dengan SHA-1 katalog `68d95745ade605eebc270bf36df8cfc8a1219349`. Seluruh ZIP sudah cocok dengan hash resmi. SHA-256 yang dihitung pada arsip utuh adalah `8c64fba67c1ddd296c57fbe1ce2f487bafb99792ff28a10337b714a058113475`. Kedua bagian ramdisk berhasil didekompresi tanpa mengubah isi. `source.properties` menyebut revisi 8, tag `default`, dan ABI `x86_64`; `build.prop` mengidentifikasi Android 17, SDK utama 37, SDK penuh 37.2, dan `preview_sdk=0`.
 
-| Data guest | Hasil inspeksi awal |
+| Data guest | Hasil pemeriksaan fixture |
 | --- | --- |
 | `x86_64/kernel-ranchu` | 23.749.632 byte. Kernel 6.12.81; boot flag `0xAA55`, `HdrS`, protokol boot x86 `0x020f`, `xloadflags=0x23`. SHA-256 `b044f78db74915d62f87d70824538e6061c923883c808af88b905af41cee12be`. Nama file tidak berarti host harus menggunakan Android Emulator. |
 | `x86_64/ramdisk.img` | 2.327.818 byte, dua aliran LZ4 legacy berurutan (magic dalam byte `02 21 4c 18`). SHA-256 `a6ee489afea9e28428ceb83d8a0cb55e4ab08cfc755ae2d1f34aff35e1e55038`. |
