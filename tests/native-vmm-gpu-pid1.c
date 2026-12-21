@@ -114,6 +114,9 @@ static struct pipeline select_pipeline(int fd) {
         if (call(fd, DRM_IOCTL_MODE_GETCONNECTOR, &info) < 0) continue;
         info.count_modes = 128;
         info.count_encoders = 16;
+        /* GETCONNECTOR writes back available properties, but this test did
+         * not allocate property ID/value arrays. Ask only for modes/encoders. */
+        info.count_props = 0;
         info.modes_ptr = (uintptr_t)modes;
         info.encoders_ptr = (uintptr_t)encoders;
         if (call(fd, DRM_IOCTL_MODE_GETCONNECTOR, &info) < 0 || info.connection != CONNECTED ||
