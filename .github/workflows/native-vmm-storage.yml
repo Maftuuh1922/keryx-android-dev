@@ -7,8 +7,7 @@ on:
     paths:
       - ".github/workflows/native-vmm-storage.yml"
       - "native-vmm/**"
-      - "tests/fetch-debian-guest-kernel.sh"
-      - "tests/debian-storage-modules.py"
+      - "tests/alpine-storage-kernel.py"
       - "tests/build-storage-fixture.py"
       - "tests/guest-storage-pid1.c"
 
@@ -33,7 +32,7 @@ jobs:
           test -c /dev/kvm
           cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
-      - name: Verify Debian kernel and companion modules; build the disk-only challenge
+      - name: Verify the Alpine virt kernel and matching driver; build the disk-only challenge
         shell: bash
         run: |
           set -euo pipefail
@@ -42,8 +41,7 @@ jobs:
           exec 3>&2
           trap 'tail -n 75 evidence-storage/storage-fixture-build.log >&3' ERR
           {
-            bash tests/fetch-debian-guest-kernel.sh "$fixture"
-            timeout --kill-after=5s 160s python3 tests/debian-storage-modules.py "$fixture"
+            timeout --kill-after=5s 160s python3 tests/alpine-storage-kernel.py "$fixture"
             python3 tests/build-storage-fixture.py "$fixture"
             if "$fixture/storage-init" >evidence-storage/init-host-negative.log 2>&1; then
               echo 'PID 1 fixture wrongly passed on the host.' >&2
@@ -104,7 +102,7 @@ jobs:
           printf 'holdout_exit_status=%s\nholdout_guest_checksum_rejection=verified\n' "$negative_rc" > "$evidence/storage-holdout.txt"
           {
             echo '### Native VirtIO-MMIO block checkpoint passed'
-            echo 'Debian Linux PID 1 observed a read-only virtual block device, read the challenge sector and proved receipt via dedicated PIO.'
+            echo 'Alpine Linux PID 1 observed a read-only virtual block device, read the challenge sector and proved receipt via dedicated PIO.'
             echo 'The same guest rejected a one-byte-changed holdout and both host files retained their original SHA256.'
             echo 'This is a raw read-only block test, not an Android mount or full Android boot.'
           } >> "$GITHUB_STEP_SUMMARY"
