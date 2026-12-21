@@ -1,6 +1,9 @@
-//! Native VMM milestone: real fixed x86 machine-code execution through Linux KVM.
+//! Native Rust VMM milestones: fixed x86 guest and trusted Linux PID 1 fixture via KVM.
 use std::{
-    env, process, thread,
+    env,
+    ffi::{OsStr,OsString},
+    path::Path,
+    process, thread,
     time::{Duration, Instant},
 };
 
@@ -11,9 +14,10 @@ const HELP: &str = "\
 Android Agent native VMM (Linux x86-64)
   doctor  Verify /dev/kvm access and API version.
   smoke   Execute a fixed x86 guest; verify its port write(s) and halt.
+  linux-smoke --kernel BZIMAGE --initramfs NEWC
+          Direct-boot the trusted Linux fixture and verify PID 1.
 
 No Android boot, disk, network, or third-party emulator runtime in this milestone.";
-const SMOKE_LIMIT: Duration = Duration::from_secs(5);
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn doctor() -> Result<(), String> {
@@ -28,71 +32,78 @@ fn doctor() -> Result<(), String> {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn worker() -> Result<(), String> {
-    // Keep an independent process deadline even if someone invokes the hidden worker directly.
-    linux_kvm::arm_deadline();
+    linux_kvm::arm_deadline(4);
     linux_kvm::smoke().map_err(|e| e.to_string())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn worker() -> Result<(), String> {
-    doctor()
-}
+fn worker() -> Result<(), String> { doctor() }
 
-fn smoke_bounded() -> Result<(), String> {
-    // No external program: this same binary does the KVM_RUN loop in a subprocess.
-    let exe =
-        env::current_exe().map_err(|e| format!("cannot locate native VMM executable: {e}"))?;
-    let mut child = process::Command::new(exe)
-        .arg("--internal-fixed-smoke-worker")
-        .stdin(process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("cannot start native VMM worker: {e}"))?;
-    let deadline = Instant::now() + SMOKE_LIMIT;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn linux_worker(kernel:&OsStr,initramfs:&OsStr) -> Result<(), String> {
+    linux_kvm::arm_deadline(44);
+    linux_kvm::boot_fixture(Path::new(kernel),Path::new(initramfs)).map_err(|e|e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn linux_worker(_kernel:&OsStr,_initramfs:&OsStr) -> Result<(), String> { doctor() }
+
+fn bounded(worker:&str,args:&[&OsStr],seconds:u64)->Result<(),String>{
+    // No external emulator executable: this binary's own worker invokes KVM_RUN.
+    let exe=env::current_exe().map_err(|e|format!("cannot locate native VMM executable: {e}"))?;
+    let mut child=process::Command::new(exe).arg(worker).args(args).stdin(process::Stdio::null())
+        .spawn().map_err(|e|format!("cannot start native VMM worker: {e}"))?;
+    let deadline=Instant::now()+Duration::from_secs(seconds);
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                println!("GUEST_PIO_MARKER=RUST");
-                println!("GUEST_EXIT=HLT");
-                println!("KVM_SMOKE=PASS");
-                return Ok(());
-            }
-            Ok(Some(status)) => return Err(format!("native KVM smoke worker failed ({status})")),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.try_wait();
+        match child.try_wait(){
+            Ok(Some(status)) if status.success()=>return Ok(()),
+            Ok(Some(status))=>return Err(format!("native KVM worker failed ({status})")),
+            Err(e)=>{
+                let _=child.kill();let _=child.try_wait();
                 return Err(format!("cannot observe native VMM worker: {e}"));
-            }
-            Ok(None) => {}
+            },
+            Ok(None)=>{}
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.try_wait();
-            return Err("native KVM smoke timed out".into());
+        if Instant::now()>=deadline{
+            let _=child.kill();let _=child.try_wait();
+            return Err(format!("native KVM worker timed out ({seconds}s)"));
         }
         thread::sleep(Duration::from_millis(15));
     }
 }
-
+fn smoke_bounded()->Result<(),String>{
+    bounded("--internal-fixed-smoke-worker",&[],5)?;
+    println!("GUEST_PIO_MARKER=RUST");
+    println!("GUEST_EXIT=HLT");
+    println!("KVM_SMOKE=PASS");
+    Ok(())
+}
+fn linux_bounded(kernel:&OsStr,initramfs:&OsStr)->Result<(),String>{
+    bounded("--internal-linux-smoke-worker",&[kernel,initramfs],46)?;
+    println!("GUEST_PID1=1");
+    println!("LINUX_BOOT_SMOKE=PASS");
+    Ok(())
+}
+fn fixture_args(values:&[OsString])->Result<(&OsStr,&OsStr),String>{
+    match values {
+        [k, kernel, i, initramfs] if k=="--kernel" && i=="--initramfs" => Ok((kernel,initramfs)),
+        [i, initramfs, k, kernel] if k=="--kernel" && i=="--initramfs" => Ok((kernel,initramfs)),
+        _=>Err("expected linux-smoke --kernel BZIMAGE --initramfs NEWC".into()),
+    }
+}
 fn main() -> process::ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let answer = match args.as_slice() {
-        [] => {
-            println!("{HELP}");
-            Ok(())
-        }
-        [p] if p == "help" || p == "--help" || p == "-h" => {
-            println!("{HELP}");
-            Ok(())
-        }
-        [p] if p == "doctor" => doctor(),
-        [p] if p == "smoke" => smoke_bounded(),
-        [p] if p == "--internal-fixed-smoke-worker" => worker(),
-        _ => Err("expected doctor or smoke, with no image or other arguments".into()),
+    let args:Vec<_>=env::args_os().skip(1).collect();
+    let answer=match args.as_slice(){
+        []=>{println!("{HELP}");Ok(())},
+        [p] if p=="help" || p=="--help" || p=="-h"=>{println!("{HELP}");Ok(())},
+        [p] if p=="doctor"=>doctor(),
+        [p] if p=="smoke"=>smoke_bounded(),
+        [p] if p=="--internal-fixed-smoke-worker"=>worker(),
+        [p,tail @ ..] if p=="linux-smoke"=>fixture_args(tail).and_then(|(k,i)|linux_bounded(k,i)),
+        [p,k,i] if p=="linux-boot"=>linux_bounded(k,i),
+        [p,k,i] if p=="--internal-linux-smoke-worker"=>linux_worker(k,i),
+        _=>Err("expected doctor, smoke, or linux-smoke; run --help".into()),
     };
-    match answer {
-        Ok(()) => process::ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("android-agent-native-vmm: {msg}");
-            process::ExitCode::FAILURE
-        }
+    match answer{
+        Ok(())=>process::ExitCode::SUCCESS,
+        Err(msg)=>{eprintln!("android-agent-native-vmm: {msg}");process::ExitCode::FAILURE}
     }
 }

@@ -1,5 +1,9 @@
 //! Minimal Linux x86-64 KVM userspace ABI, based on the published kernel UAPI.
 //! https://docs.kernel.org/virt/kvm/api.html
+#[path = "linux_boot.rs"]
+mod linux_boot;
+pub use linux_boot::boot_fixture;
+
 use std::{
     ffi::{c_int, c_ulong, c_void},
     fs::{File, OpenOptions},
@@ -158,12 +162,12 @@ extern "C" {
     fn signal(sig: c_int, handler: usize) -> usize;
 }
 
-pub fn arm_deadline() {
+pub fn arm_deadline(seconds: u32) {
     // This runs only in the dedicated worker, before touching /dev/kvm.
     // SAFETY: only reset the worker's SIGALRM disposition, then schedule its deadline.
     unsafe {
         signal(14, 0);
-        alarm(4);
+        alarm(seconds);
     }
 }
 fn checked(value: c_int) -> Result<c_int> {

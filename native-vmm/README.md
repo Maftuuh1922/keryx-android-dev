@@ -5,7 +5,7 @@ Eksperimen mesin virtual untuk Android Agent for Linux. Jalur ini terpisah dari 
 - **Host awal:** Linux x86-64 dengan virtualisasi CPU aktif dan akun yang dapat mengakses `/dev/kvm`. Mesin virtual dan penanganan perangkat ditulis dalam Rust. [KVM](https://docs.kernel.org/virt/kvm/api.html) adalah antarmuka akselerasi kernel Linux, bukan emulator tambahan yang harus dipasang.
 - **Tidak memakai:** Android Emulator, Android Studio, AVD, QEMU, crosvm, atau Waydroid untuk menjalankan tes ini.
 - **Sistem guest yang ditargetkan:** [AOSPA / Paranoid Android](https://github.com/AOSPA/manifest), bukan ROM siap-flash dari HP fisik. Target virtual x86-64 perlu dibangun dan divalidasi secara terpisah.
-- **Batas tahap ini:** hanya program uji tertanam. Tidak ada boot Android, tampilan ponsel, APK, jaringan, disk virtual, atau GApps. Hasil tes pada tahap ini membuktikan jalur eksekusi guest, bukan kompatibilitas Android.
+- **Batas tahap ini:** perangkat virtual minimal untuk program uji dan boot kernel Linux ke proses awal PID 1. Tidak ada boot Android/AOSPA, tampilan ponsel, APK, jaringan, disk virtual, atau GApps. Hasil pengujian Linux tidak menunjukkan kompatibilitas atau performa Android.
 
 ## Uji dari sumber
 
@@ -15,6 +15,21 @@ cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- doctor
 cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- smoke
 ```
 
+Uji lanjutan menggunakan kernel Linux dan initramfs **fixture CI** yang disiapkan sesuai workflow:
+
+```bash
+cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- linux-smoke \
+  --kernel /path/ke/linux --initramfs /path/ke/native-pid1.cpio
+```
+
+Lihat [workflow CI](../.github/workflows/native-vmm.yml) untuk mendapatkan kernel terverifikasi dan membuat initramfs. Jangan gunakan ROM Android atau image dari perangkat fisik dengan perintah tersebut.
+
 Jalankan sebagai pengguna biasa di Linux. Jika perangkat KVM tidak ada atau tidak dapat diakses, perintah akan gagal dengan pesan yang bisa ditindaklanjuti. Tidak ada mode cadangan yang memanggil emulator lain.
 
-Lihat [tahapan boot Android dan port AOSPA](../docs/native-android-milestones.md).
+## Cara membaca hasil
+
+- Uji `smoke` memverifikasi operasi CPU dan I/O saja.
+- Uji boot Linux baru lulus setelah proses `/init` di dalam guest membuktikan bahwa PID-nya 1 dan mengirim penanda melalui port I/O. UART dipakai untuk log. Waktu boot dan RSS di CI hanya kalibrasi untuk kernel dan initramfs pengujian.
+- Jangan menjalankan kernel atau initramfs tak tepercaya. Uji ini tidak menerbitkan image Android dan bukan mesin untuk tamu tak tepercaya.
+
+Lihat [riset emulator dan tolok ukur](../docs/emulator-research.md) serta [tahapan boot Android dan port AOSPA](../docs/native-android-milestones.md).

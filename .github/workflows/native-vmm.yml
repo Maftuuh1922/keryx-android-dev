@@ -11,7 +11,7 @@ permissions:
 jobs:
   verify-native-vmm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 12
     env:
       CARGO_NET_OFFLINE: "true"
     steps:
@@ -69,6 +69,80 @@ jobs:
             echo 'The guest produced its exact port-I/O marker and halted through KVM.'
             echo 'This test verifies the VMM substrate, not a Linux or Android system boot.'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify official Debian kernel and build a reproducible PID 1 fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d "$RUNNER_TEMP/native-linux.XXXXXXXX")
+          printf 'NATIVE_LINUX_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          bash tests/fetch-debian-guest-kernel.sh "$fixture"
+          cp "$fixture/kernel-receipt.txt" evidence/linux-kernel.txt
+          cc -nostdlib -static -no-pie -Wl,--build-id=none -o "$fixture/init" tests/guest-linux-pid1.S
+          # Outside a guest's PID 1, the payload must refuse to print a marker.
+          if /usr/bin/timeout 2s "$fixture/init" >evidence/linux-init-nonpid1.log; then
+            echo 'The init fixture incorrectly passed outside PID 1.' >&2
+            exit 1
+          else
+            [[ "$?" == 25 && ! -s evidence/linux-init-nonpid1.log ]]
+          fi
+          python3 tests/make-linux-initramfs.py "$fixture/init" "$fixture/initramfs.cpio"
+          python3 tests/make-linux-initramfs.py "$fixture/init" "$fixture/rebuilt.cpio"
+          cmp "$fixture/initramfs.cpio" "$fixture/rebuilt.cpio"
+          (
+            cd "$fixture"
+            sha256sum bzImage initramfs.cpio
+          ) > evidence/linux-input-checksums.txt
+          python3 - "$fixture/bzImage" >> evidence/linux-kernel.txt <<'PY'
+          import pathlib, sys
+          head = pathlib.Path(sys.argv[1]).read_bytes()[:65536]
+          assert head[0x1fe:0x200] == b"\x55\xaa" and head[0x202:0x206] == b"HdrS"
+          offset = 0x200 + int.from_bytes(head[0x20e:0x210], "little")
+          assert 0x200 < offset < len(head)
+          version = head[offset:].split(b"\0", 1)[0].decode("ascii")
+          assert version.isprintable() and len(version) <= 512
+          print(f"kernel_version={version}")
+          PY
+          cat evidence/linux-kernel.txt
+      - name: Boot the authenticated Linux kernel to its userspace PID 1 via KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE"
+          vm="$root/native-vmm/target/release/android-agent-native-vmm"
+          fixture="$NATIVE_LINUX_FIXTURE"
+          isolated=$(mktemp -d "$RUNNER_TEMP/linux-kvm.XXXXXXXX")
+          evidence="$root/evidence"
+          python3 - "$vm" "$fixture" "$isolated" "$evidence" <<'PY'
+          import pathlib, resource, subprocess, sys, time
+          vm, fixture, isolated, evidence = map(pathlib.Path, sys.argv[1:])
+          with (evidence / "linux-boot.log").open("wb") as log:
+              start = time.monotonic()
+              result = subprocess.run(
+                  [str(vm), "linux-smoke", "--kernel", str(fixture / "bzImage"),
+                   "--initramfs", str(fixture / "initramfs.cpio")],
+                  cwd=isolated, env={"PATH": "/nonexistent", "HOME": str(isolated), "LC_ALL": "C"},
+                  capture_output=False, stdout=log, stderr=subprocess.STDOUT, timeout=80,
+              )
+              elapsed = time.monotonic() - start
+          info = resource.getrusage(resource.RUSAGE_CHILDREN)
+          (evidence / "linux-host-metrics.txt").write_text(
+              f"host_wall_seconds={elapsed:.3f}\nhost_peak_rss_kib={info.ru_maxrss}\n"
+              f"host_user_cpu_seconds={info.ru_utime:.3f}\nhost_system_cpu_seconds={info.ru_stime:.3f}\n"
+              "guest_vcpus=1\nguest_configured_memory_mib=384\n"
+              "scope=single Linux PID1 fixture boot; not an Android or responsiveness benchmark\n"
+          )
+          sys.exit(result.returncode)
+          PY
+          for marker in 'GUEST_PID1=1' 'LINUX_BOOT_SMOKE=PASS'; do
+            grep -Fxq "$marker" "$evidence/linux-boot.log"
+          done
+          tail -n 12 "$evidence/linux-boot.log"
+          cat "$evidence/linux-host-metrics.txt"
+          {
+            echo '### Authenticated Linux guest boot passed'
+            echo 'The native VMM booted an official Debian kernel and received the fixture marker from userspace PID 1.'
+            echo 'The host stopped the guest after this marker; no clean shutdown or Android boot is asserted.'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Save verified native executable and proof
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -82,6 +156,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-vmm-failure-logs
-          path: evidence/*.log
+          path: |
+            evidence/*.log
+            evidence/*.txt
           if-no-files-found: ignore
           retention-days: 7
