@@ -4,8 +4,8 @@ Eksperimen mesin virtual untuk Android Agent for Linux. Jalur ini terpisah dari 
 
 - **Host awal:** Linux x86-64 dengan virtualisasi CPU aktif dan akun yang dapat mengakses `/dev/kvm`. Mesin virtual dan penanganan perangkat ditulis dalam Rust. [KVM](https://docs.kernel.org/virt/kvm/api.html) adalah antarmuka akselerasi kernel Linux, bukan emulator tambahan yang harus dipasang.
 - **Tidak memakai:** Android Emulator, Android Studio, AVD, QEMU, crosvm, atau Waydroid untuk menjalankan tes ini.
-- **Sistem guest yang ditargetkan:** [AOSPA / Paranoid Android](https://github.com/AOSPA/manifest), bukan ROM siap-flash dari HP fisik. Target virtual x86-64 perlu dibangun dan divalidasi secara terpisah.
-- **Batas tahap ini:** perangkat virtual minimal untuk program uji dan boot kernel Linux ke proses awal PID 1. Tidak ada boot Android/AOSPA, tampilan ponsel, APK, jaringan, disk virtual, atau GApps. Hasil pengujian Linux tidak menunjukkan kompatibilitas atau performa Android.
+- **Sistem guest yang ditargetkan:** [AOSP dari Google](https://source.android.com/docs/setup/about), tanpa Google Play/GMS dalam image awal. Target papan virtual x86-64 untuk VMM ini perlu dibangun dan diuji secara terpisah.
+- **Batas tahap ini:** perangkat virtual minimal untuk program uji dan boot kernel Linux ke proses awal PID 1. Tidak ada boot Android AOSP, tampilan ponsel, APK, jaringan, disk virtual, atau GApps. Hasil pengujian Linux tidak menunjukkan kompatibilitas atau performa Android.
 
 ## Uji dari sumber
 
@@ -32,4 +32,4 @@ Jalankan sebagai pengguna biasa di Linux. Jika perangkat KVM tidak ada atau tida
 - Uji boot Linux baru lulus setelah proses `/init` di dalam guest membuktikan bahwa PID-nya 1 dan mengirim penanda melalui port I/O. UART dipakai untuk log. Waktu boot dan RSS di CI hanya kalibrasi untuk kernel dan initramfs pengujian.
 - Jangan menjalankan kernel atau initramfs tak tepercaya. Uji ini tidak menerbitkan image Android dan bukan mesin untuk tamu tak tepercaya.
 
-Lihat [riset emulator dan tolok ukur](../docs/emulator-research.md), [tahapan boot Android](../docs/native-android-milestones.md), dan [audit target AOSPA x86‑64](../docs/aospa-port-audit.md).
+Lihat [riset emulator dan tolok ukur](../docs/emulator-research.md), [tahapan boot Android](../docs/native-android-milestones.md), dan [peta target AOSP x86‑64](../docs/aosp-guest-target.md).
