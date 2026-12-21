@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'Keryx Android: %s\n' "$*" >&2; exit 1; }
+help_text() {
+  cat <<'HELP'
+Keryx Android Dev 0.1
+  doctor                              Cek Android SDK, KVM dan daftar AVD
+  list                                Daftar emulator yang sudah dibuat
+  run NAMA [--lite] [--headless] [--cold] [--software]
+                                      Jalankan AVD tanpa membuka Android Studio
+  choose                              Pilih AVD dari jendela (opsional: Zenity)
+  devices                             Tampilkan perangkat ADB dan serialnya
+  install SERIAL APK                  Pasang/perbarui debug APK pada emulator pilihan
+  logs SERIAL [FILTER ...]            Baca Logcat dari emulator pilihan
+  help
+HELP
+}
+sdk_tool() {
+  local part=$1 bin=$2 base
+  for base in "$SDK_HOME" "$HOME/Android/Sdk"; do
+    if [[ -n $base && -x $base/$part/$bin ]]; then
+      printf '%s\n' "$base/$part/$bin"; return
+    fi
+  done
+  type -P "$bin"
+}
+serial_ok() {
+  [[ $1 =~ ^emulator-[0-9]+$ ]] || die "Pilih serial emulator dari 'devices', misalnya emulator-5554."
+}
+list_avds() { "$EMULATOR" -list-avds; }
+run_avd() {
+  [[ $# -ge 1 ]] || die "Pilih nama AVD dari 'list'."
+  local avd=$1 avds flags=() gpu=auto lite=0 software=0
+  shift
+  [[ $avd =~ ^[A-Za-z0-9._-]+$ && $avd != -* ]] || die 'Nama AVD tidak valid.'
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --lite) lite=1 ;;
+      --headless) flags+=(-no-window) ;;
+      --cold) flags+=(-no-snapshot-load) ;;
+      --software) software=1 ;;
+      *) die "Opsi tidak dikenal: $1" ;;
+    esac
+    shift
+  done
+  avds=$(list_avds) || die 'Gagal membaca daftar AVD.'
+  grep -Fxq -- "$avd" <<< "$avds" || die "AVD '$avd' tidak ditemukan."
+  if ((lite)); then flags+=(-cores 2 -memory 2048); fi
+  if ((software)); then gpu=software; fi
+  exec "$EMULATOR" -avd "$avd" -gpu "$gpu" "${flags[@]}"
+}
+doctor() {
+  printf 'Arsitektur Linux: %s\n' "$(uname -m)"
+  local result=0 avds
+  if [[ -n $EMULATOR ]]; then
+    printf 'Emulator SDK: %s\n' "$EMULATOR"
+    "$EMULATOR" -accel-check || result=1
+    if avds=$(list_avds); then
+      if [[ -n $avds ]]; then printf 'AVD:\n%s\n' "$avds"
+      else printf 'AVD belum ada; buat satu lewat Device Manager atau avdmanager.\n'; result=1; fi
+    else printf 'Gagal membaca daftar AVD.\n'; result=1; fi
+  else printf 'Android Emulator belum ditemukan. Isi ANDROID_HOME atau pasang SDK.\n'; result=1; fi
+  if [[ -n $ADB ]]; then printf 'ADB SDK: %s\n' "$ADB"
+  else printf 'ADB belum ditemukan. Pasang SDK Platform-Tools.\n'; result=1; fi
+  return "$result"
+}
+SDK_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+EMULATOR=$(sdk_tool emulator emulator || :)
+ADB=$(sdk_tool platform-tools adb || :)
+case ${1:-help} in
+  -h|--help|help) help_text ;;
+  doctor) [[ $# == 1 ]] || die 'Gunakan: doctor'; doctor ;;
+  list) [[ $# == 1 ]] || die 'Gunakan: list'
+    [[ -n $EMULATOR ]] || die "Android Emulator belum ditemukan. Jalankan 'doctor'."
+    list_avds ;;
+  run) [[ -n $EMULATOR ]] || die "Android Emulator belum ditemukan. Jalankan 'doctor'."
+    shift; run_avd "$@" ;;
+  choose)
+    [[ $# == 1 ]] || die 'Gunakan: choose'
+    command -v zenity >/dev/null || die "Pasang Zenity atau gunakan 'list' lalu 'run NAMA'."
+    [[ -n $EMULATOR ]] || { zenity --error --text='Android Emulator belum ditemukan. Jalankan keryx-android doctor di terminal.'; exit 1; }
+    names=$(list_avds) || { zenity --error --text='Gagal membaca daftar AVD.'; exit 1; }
+    [[ -n $names ]] || { zenity --error --text='Buat AVD dahulu di Android Studio Device Manager.'; exit 1; }
+    mapfile -t rows <<< "$names"
+    avd=$(zenity --list --title="Keryx Android Dev" --text="Pilih Android Virtual Device" --column="AVD" -- "${rows[@]}") || exit 0
+    [[ -n $avd ]] || exit 0
+    mode=$(zenity --list --title="Keryx Android Dev" --text="Pilih profil" --column="Profil" -- Standar Lite) || exit 0
+    case $mode in Standar) run_avd "$avd";; Lite) run_avd "$avd" --lite;; *) exit 0;; esac ;;
+  devices) [[ $# == 1 ]] || die 'Gunakan: devices'
+    [[ -n $ADB ]] || die 'Pasang Android SDK Platform-Tools.'
+    exec "$ADB" devices -l ;;
+  install) [[ $# == 3 ]] || die 'Gunakan: install SERIAL APK'
+    serial_ok "$2"; [[ -n $ADB ]] || die 'Pasang Android SDK Platform-Tools.'
+    apk=$3
+    [[ -f $apk && -r $apk && $apk == *.apk ]] || die 'Pilih berkas .apk yang bisa dibaca.'
+    [[ $apk = /* ]] || apk=$PWD/$apk
+    exec "$ADB" -s "$2" install -r "$apk" ;;
+  logs) [[ $# -ge 2 ]] || die 'Gunakan: logs SERIAL [FILTER ...]'
+    serial_ok "$2"; [[ -n $ADB ]] || die 'Pasang Android SDK Platform-Tools.'
+    serial=$2; shift 2
+    exec "$ADB" -s "$serial" logcat "$@" ;;
+  *) die "Perintah tidak dikenal: $1. Jalankan 'help'." ;;
+esac
