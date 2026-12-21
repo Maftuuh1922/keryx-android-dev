@@ -84,7 +84,7 @@ jobs:
              || ! grep -Fxq 'GUEST_VIRTIO_PCI_CONSOLE_HVC1=PASS' "$good" \
              || ! grep -Fxq 'PCI_CONSOLE_SMOKE=PASS' "$good" \
              || ! grep -Eq '^VirtIO PCI console evidence: 0000:00:07\.0 discarded hvc0 bytes=[1-9][0-9]*, captured hvc1 bytes=[1-9][0-9]*, exact NATIVE_VIRTIO_CONSOLE_HVC1=1$' "$good" \
-             || ! grep -Eq '^VirtIO PCI console wrong-port holdout: discarded hvc0 bytes=[1-9][0-9]*, captured hvc1 bytes=[1-9][0-9]*, real hvc1 receipt was HOLDOUT$' "$bad" \
+             || ! grep -Eq '^android-agent-native-vmm: VirtIO PCI console wrong-port holdout: discarded hvc0 bytes=[1-9][0-9]*, captured hvc1 bytes=[1-9][0-9]*, real hvc1 receipt was HOLDOUT$' "$bad" \
              || grep -Eq '^(GUEST_VIRTIO_PCI_CONSOLE_HVC1|PCI_CONSOLE_SMOKE)=PASS$' "$bad"; then
             echo 'Two-port PCI console proof is incomplete. Tail of each guest run:' >&2
             for log in "$good" "$bad"; do
@@ -92,7 +92,7 @@ jobs:
             done
             exit 1
           fi
-          grep -E '^VirtIO PCI console (evidence|wrong-port holdout):' "$good" "$bad"
+          grep -E '^(VirtIO PCI console evidence:|android-agent-native-vmm: VirtIO PCI console wrong-port holdout:)' "$good" "$bad"
           {
             echo '### Native VirtIO PCI console routing verified'
             echo 'A real Alpine guest PID 1 verified the virtio-pci and virtio_console drivers at PCI slot 00:07.0 and wrote distinct receipts to hvc0 and hvc1. Only hvc1 output was captured.'
