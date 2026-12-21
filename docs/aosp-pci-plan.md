@@ -27,3 +27,9 @@ Uji endpoint Linux tunggal pada **06.0** membuktikan I/O pada satu fungsi PCI, b
 [GitHub Actions run 50765701465](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50765701465) lulus. Kernel Alpine virt mengenali perangkat modern `1af4:1042` di `0000:00:06.0`, memeriksa asal `/dev/vda` lewat sysfs, dan membaca sektor 49.160 dari disk file-backed 32 MiB. Uji menolak disk dengan satu byte berbeda dan SHA-256 kedua file host tidak berubah. Ini bukan bukti bahwa stock Android memasang partisinya; pada Android nanti perangkat sistem menempati 03.0 dan metadata 06.0.
 
 Setelah Android benar-benar mencapai Home dan membuka APK uji, verifikasi MCP secara end-to-end pada identitas VM native yang eksplisit: screenshot, tap, perubahan layar, lalu penolakan VM/paket yang salah. Guard MCP untuk Google Emulator/AVD lama tidak boleh dianggap otomatis kompatibel.
+
+## Hasil probe Android stok
+
+[GitHub Actions run 50766428583](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50766428583) lulus pada image resmi AOSP 37.2 r8. Guest mengirim baris `init: init first stage started!` dan perangkat `0000:00:03.0` menyelesaikan pembacaan delapan sektor dari LBA 0, termasuk sektor GPT LBA 1 dari disk stok yang cocok dengan hash. Hash file sistem tetap sama sebelum dan sesudah uji. Ini bukti Android memakai jalur blok native PCI, bukan bukti `system`/`vendor` terpasang atau AVB telah memverifikasi sistem.
+
+Perangkat metadata terpisah yang dapat ditulis di 06.0, konfigurasi boot-device, dan verifikasi mount tahap pertama masih diperlukan. Tidak ada Home, APK atau MCP native yang diklaim dari probe ini.
