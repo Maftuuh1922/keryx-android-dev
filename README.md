@@ -1,38 +1,63 @@
 <div align="center">
   <img src="assets/keryx-android-dev.svg" width="92" height="92" alt="Ikon Android Agent for Linux">
   <h1>Android Agent for Linux</h1>
-  <p><strong>Jalankan emulator Android di Linux tanpa membuka Android Studio.</strong></p>
+  <p><strong>Buat dan jalankan HP virtual dari aplikasi desktop Linux.</strong></p>
   <p>Rust • Linux x86-64 • Google Play opsional • MCP lokal • MIT</p>
   <p><a href="#instalasi">Instalasi</a> · <a href="#pakai-untuk-development">Development</a> · <a href="#jika-ada-masalah">Bantuan</a></p>
 </div>
 
-Android Agent membuka **Android Emulator resmi dari Google** dari terminal atau menu aplikasi. Pilih Android Lite atau versi stabil terbaru, pasang APK debug, lalu cek Logcat atau uji UI lewat MCP lokal. Android Studio boleh ditutup setelah SDK siap. Launcher native ditulis dalam Rust tanpa crate eksternal. Tidak ada daemon Keryx; Android tetap berjalan di mesin emulator resmi.
+Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Linux. Buka dari menu aplikasi, buat perangkat Lite atau Android versi stabil terbaru, kemudian jalankan. Android tampil di **jendela emulator tersendiri** yang bisa diklik dan dikendalikan seperti ponsel; jendela pengelola bukan tiruan tampilan Android. Mesin emulator dan image Android tetap dari SDK Google, dan Android Studio tidak perlu dibuka setelah SDK siap.
 
-### Uji nyata di cloud
+**Kode Rust:** [aplikasi desktop GTK](desktop-app/) · [launcher CLI](rust-cli/). Aplikasi desktop, peluncur, pengelola perangkat, dan pemasang desktop menggunakan Rust. Skrip Bash lama dipertahankan sebagai kompatibilitas, bukan syarat jalur native.
+
+## Tampilan asli
 
 <div align="center">
-  <a href="docs/screenshots/cloud-launch-terminal.png"><img src="docs/screenshots/cloud-launch-terminal.png" width="590" alt="Log peluncuran Android Emulator resmi dan pemeriksaan KVM"></a>
-  <a href="docs/screenshots/google-play-boot-splash.png"><img src="docs/screenshots/google-play-boot-splash.png" width="172" alt="Layar pembuka Android dari eksperimen tanpa KVM"></a>
+  <a href="docs/screenshots/android-home.png"><img src="docs/screenshots/android-home.png" width="225" alt="Layar utama Android 11 AOSP yang benar-benar boot"></a>
+  <a href="docs/screenshots/android-app-drawer.png"><img src="docs/screenshots/android-app-drawer.png" width="225" alt="Daftar aplikasi Android 11 AOSP yang berjalan di emulator"></a>
 </div>
 
-**Kiri:** launcher menemukan image Google Play resmi. Boot standar berhenti karena KVM tidak tersedia. **Kanan:** eksperimen terpisah memakai emulasi CPU perangkat lunak mencapai layar pembuka Android, bukan Home atau login Play Store. Lihat [log uji](docs/cloud-kvm-test.txt).
+**Kiri: layar utama Android. Kanan: daftar aplikasi.** Keduanya adalah tangkapan langsung Android 11 AOSP yang berhasil boot dengan KVM pada [uji GitHub Actions](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50745731339). Screenshot ini bukan dari image Google Play, sehingga tidak menampilkan Play Store.
+
+[![Jendela pengelola perangkat Android Agent for Linux](docs/screenshots/linux-device-manager.png)](docs/screenshots/linux-device-manager.png)
+
+**Pengelola perangkat Rust/GTK di Linux:** pilih AVD, tinjau paket, lalu klik **Mulai Android**. Screenshot ini berasal dari uji GUI Linux terpisah; status KVM mengacu pada mesin uji itu.
+
+<details>
+<summary>Hasil uji terdahulu pada mesin tanpa KVM</summary>
+
+Mode normal mengenali image Google Play API 28 tetapi berhenti tanpa KVM. Percobaan perangkat lunak terpisah hanya mencapai layar pembuka, belum Home. [Log uji](docs/cloud-kvm-test.txt) · [Layar pembuka](docs/screenshots/google-play-boot-splash.png).
+
+</details>
 
 ## Instalasi
 
-### 1. Siapkan SDK dan satu perangkat virtual
+### 1. Pasang aplikasi desktop
+
+Gunakan **Linux x86-64** dengan sesi desktop, Rust/Cargo untuk build, dan runtime GTK 3 serta linker sistem. Contoh paket GTK 3: Debian/Ubuntu **libgtk-3-0** atau **libgtk-3-0t64**, Fedora **gtk3**, Arch **gtk3**.
+
+```bash
+git clone https://github.com/Maftuuh1922/keryx-android-dev.git
+cd keryx-android-dev
+cargo build --release --locked --manifest-path rust-cli/Cargo.toml --target-dir rust-cli/target
+cargo build --release --locked --manifest-path desktop-app/Cargo.toml --target-dir desktop-app/target
+./desktop-app/target/release/android-agent-install install
+```
+
+Setelah instalasi satu kali, cari **Android Agent for Linux** di menu aplikasi. Program terbuka sebagai jendela biasa, bukan terminal. Pemasangan ini untuk akun pengguna saat ini dan tidak memakai sudo. Untuk mencopot aplikasi, jalankan `./desktop-app/target/release/android-agent-install uninstall`; SDK dan semua HP virtual tetap tersimpan.
+
+### 2. Siapkan SDK, lalu buat HP virtual
 
 | Yang diperlukan | Keterangan |
 | --- | --- |
 | **Linux x86-64** | Target awal. Tidak harus Keryx Linux atau Arch. Gunakan Bash dan jalankan sebagai pengguna biasa, bukan root. |
 | **KVM** | Aktifkan virtualisasi CPU di firmware (Intel VT-x atau AMD-V) dan pastikan pengguna bisa mengakses KVM. [Panduan Google untuk Linux](https://developer.android.com/studio/run/emulator-acceleration). |
 | **Android SDK** | Pasang Android Emulator dan SDK Platform-Tools; sediakan ruang untuk image Android. Internet diperlukan saat mengunduh SDK dan image. |
-| **Zenity** | Opsional, hanya untuk dialog pemilih dan pintasan desktop. Pasang dari repositori distro jika ingin fitur ini. |
+| **GTK 3** | Untuk aplikasi desktop Rust. Zenity tidak diperlukan untuk aplikasi desktop; hanya dipakai jika memilih dialog CLI lama. |
 
-**Paling mudah lewat [Android Studio](https://developer.android.com/studio):**
+Buka **Android Agent for Linux** dan lihat status SDK. Untuk membuat AVD langsung dari jendela ini, pasang [Command-line Tools resmi Google](https://developer.android.com/studio#command-tools) dan JDK yang kompatibel. Letakkan tools di `$HOME/Android/Sdk/cmdline-tools/latest/bin/` atau atur `ANDROID_HOME` untuk sesi desktopmu jika SDK disimpan di tempat lain.
 
-1. Buka **SDK Manager → SDK Tools**, centang **Android Emulator** serta **Android SDK Platform-Tools**, lalu klik **Apply**.
-2. Buka **Device Manager → Create Virtual Device**. Pilih profil ponsel bertanda Play Store, lalu pilih system image **Google Play** dengan ABI **x86_64** dan API yang ingin diuji. Label **Google APIs** saja tidak berarti ada Play Store. Untuk uji tanpa layanan Google, pilih image AOSP terpisah.
-3. Beri nama AVD, misalnya `Dev_Play`, lalu klik **Finish**. Setelah AVD dibuat, Android Studio boleh ditutup. AVD adalah profil perangkat virtual beserta image dan data aplikasinya.
+Pilih **Lite** atau **Terbaru**, lalu pilih image **Google Play** atau **AOSP**. Aplikasi memperlihatkan image dan nama perangkat sebelum memasang apa pun. Jika lisensi SDK belum tersedia, tinjau dan terima lisensi melalui SDK Manager Google; aplikasi tidak menerimanya otomatis. Jika kamu sudah punya AVD dari Android Studio, pilih perangkat itu langsung dari daftar dan jalankan. Android Studio tidak perlu dibuka selama memakai emulator.
 
 <details>
 <summary><strong>Alternatif: siapkan SDK dan AVD tanpa Android Studio</strong></summary>
@@ -59,19 +84,9 @@ Baca dan pilih sendiri lisensi yang diminta. Saat ditanya apakah ingin membuat p
 
 </details>
 
-### 2. Ambil Android Agent dan jalankan
+### 3. Alternatif terminal
 
-```bash
-git clone https://github.com/Maftuuh1922/keryx-android-dev.git
-cd keryx-android-dev
-chmod +x keryx-android setup-avd.sh setup-desktop.sh
-
-./keryx-android doctor
-./keryx-android list
-./keryx-android run Dev_Play --lite
-```
-
-Ganti `Dev_Play` dengan nama persis dari `list`. Tanpa Git, pilih **Code → Download ZIP** di halaman repo dan jalankan baris mulai dari `chmod` di direktori hasil ekstrak.
+Kalau lebih nyaman lewat terminal, gunakan launcher native Rust atau fallback Bash.
 
 **Launcher native Rust.** Dengan Rust dan Cargo terpasang, build sekali:
 
@@ -87,7 +102,7 @@ Gunakan nama AVD yang muncul dari perintah `list`. Launcher Rust mendukung perin
 **Belum punya AVD?** Jika SDK Command-line Tools dan JDK sudah siap, jalankan:
 
 ```bash
-./setup-avd.sh
+./rust-cli/target/release/android-agent-provision
 ```
 
 - **Lite:** mengutamakan Android 11/API 30. Jika tidak tersedia, pilih image Google Play x86_64 dengan API paling rendah yang tersedia mulai API 28. Jalankan perintah `--lite` yang ditampilkan setelah setup.
@@ -96,14 +111,6 @@ Gunakan nama AVD yang muncul dari perintah `list`. Launcher Rust mendukung perin
 Setup menampilkan API, paket, dan nama AVD sebelum meminta konfirmasi. Lisensi tetap ditangani langsung oleh SDK Google. AVD yang sudah ada tidak ditimpa. Mode Lite mengubah alokasi saat diluncurkan dengan `--lite`, bukan membuat jaminan bahwa semua aplikasi lebih cepat.
 
 **Lokasi SDK berbeda?** Jalankan `export ANDROID_HOME="/lokasi/sdk"` sebelum setup atau `doctor`. Lokasi standar adalah `$HOME/Android/Sdk`; launcher bisa menemukan `emulator` dan `adb` melalui `PATH`.
-
-### 3. Tambahkan ke menu aplikasi (opsional)
-
-```bash
-./setup-desktop.sh install
-```
-
-Dengan Zenity terpasang, buka **Android Agent for Linux** dari menu aplikasi untuk memilih perangkat dan profil. Jika hanya mau mencoba dialog, gunakan `./keryx-android choose` dari terminal. Pintasan dipasang untuk akun pengguna saat ini, tanpa sudo. Hapus dengan `./setup-desktop.sh uninstall`; SDK dan AVD tidak ikut terhapus. Jika memakai SDK di lokasi khusus, pastikan `ANDROID_HOME` juga tersedia di sesi desktop, atau gunakan terminal.
 
 ## Pakai untuk development
 
@@ -141,12 +148,13 @@ Gunakan serial emulator dengan status `device`. Perintah `install` dan `logs` me
 
 ## Status pengujian
 
-Tes otomatis menggunakan SDK, ADB dan Zenity tiruan untuk menguji peluncur asli, termasuk pilihan profil, filter log, penargetan emulator, dan APK dengan spasi pada nama berkas. Percobaan nyata memakai Android Emulator 37.3.10, ADB 37.0.3 dan AVD Google Play API 28 mencapai pemeriksaan awal emulator. **Boot penuh dan login Play Store belum terverifikasi** karena mesin uji tidak menyediakan KVM.
+Tes otomatis menggunakan SDK, ADB dan Zenity tiruan untuk menguji peluncur asli, termasuk pilihan profil, filter log, penargetan emulator, dan APK dengan spasi pada nama berkas. Uji KVM dengan AOSP mencapai Home Android dan daftar aplikasi. Login Play Store belum diuji. Screenshot pengelola perangkat menunjukkan aplikasi GTK yang berbeda dari jendela Android.
 
 ```bash
 bash -n keryx-android && bash -n setup-avd.sh && bash -n setup-desktop.sh
 python3 -m unittest discover -s tests -v
 cargo test --locked --manifest-path rust-cli/Cargo.toml
+cargo test --locked --manifest-path desktop-app/Cargo.toml
 python3 rust-cli/test_contract.py
 ```
 
