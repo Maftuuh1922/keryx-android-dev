@@ -26,6 +26,17 @@ Lihat [workflow CI](../.github/workflows/native-vmm.yml) untuk mendapatkan kerne
 
 Jalankan sebagai pengguna biasa di Linux. Jika perangkat KVM tidak ada atau tidak dapat diakses, perintah akan gagal dengan pesan yang bisa ditindaklanjuti. Tidak ada mode cadangan yang memanggil emulator lain.
 
+## Uji pertama AOSP
+
+`aosp-init-smoke` menerima kernel dan ramdisk dari paket AOSP resmi yang diverifikasi CI. Program hanya mencari log startup dari `init` AOSP asli melalui keluaran serial guest. Untuk uji ini, image sistem, vendor, dan userdata tidak dipasang. SDK hanya sumber file guest; tidak ada Google Android Emulator, AVD, atau paket host Cuttlefish yang dipasang atau dijalankan.
+
+```bash
+cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- aosp-init-smoke \
+  --kernel /path/ke/stock-kernel --initramfs /path/ke/stock-ramdisk.cpio
+```
+
+Lihat [protokol bukti AOSP](../docs/aosp-init-evidence.md) dan [workflow terpisah](../.github/workflows/native-vmm-aosp.yml). Jangan menjalankan kernel atau ramdisk tak tepercaya. Uji ini tidak menguji Home, input, APK, performa Android, atau instalasi aplikasi.
+
 ## Cara membaca hasil
 
 - Uji `smoke` memverifikasi operasi CPU dan I/O saja.

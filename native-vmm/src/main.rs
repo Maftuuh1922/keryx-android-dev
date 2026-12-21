@@ -16,8 +16,10 @@ Android Agent native VMM (Linux x86-64)
   smoke   Execute a fixed x86 guest; verify its port write(s) and halt.
   linux-smoke --kernel BZIMAGE --initramfs NEWC
           Direct-boot the trusted Linux fixture and verify PID 1.
+  aosp-init-smoke --kernel BZIMAGE --initramfs NEWC
+          Observe the trusted AOSP /init first-stage startup line on guest COM1.
 
-No Android boot, disk, network, or third-party emulator runtime in this milestone.";
+No complete Android boot, disk, network, or third-party emulator runtime.";
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn doctor() -> Result<(), String> {
@@ -45,6 +47,15 @@ fn linux_worker(kernel:&OsStr,initramfs:&OsStr) -> Result<(), String> {
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn linux_worker(_kernel:&OsStr,_initramfs:&OsStr) -> Result<(), String> { doctor() }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn aosp_worker(kernel: &OsStr, initramfs: &OsStr) -> Result<(), String> {
+    linux_kvm::arm_deadline(54);
+    linux_kvm::boot_aosp_fixture(Path::new(kernel), Path::new(initramfs))
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn aosp_worker(_kernel: &OsStr, _initramfs: &OsStr) -> Result<(), String> { doctor() }
 
 fn bounded(worker:&str,args:&[&OsStr],seconds:u64)->Result<(),String>{
     // No external emulator executable: this binary's own worker invokes KVM_RUN.
@@ -82,11 +93,17 @@ fn linux_bounded(kernel:&OsStr,initramfs:&OsStr)->Result<(),String>{
     println!("LINUX_BOOT_SMOKE=PASS");
     Ok(())
 }
+fn aosp_bounded(kernel: &OsStr, initramfs: &OsStr) -> Result<(), String> {
+    bounded("--internal-aosp-init-smoke-worker", &[kernel, initramfs], 56)?;
+    println!("AOSP_FIRST_STAGE_INIT=SEEN");
+    println!("AOSP_INIT_SMOKE=PASS");
+    Ok(())
+}
 fn fixture_args(values:&[OsString])->Result<(&OsStr,&OsStr),String>{
     match values {
         [k, kernel, i, initramfs] if k=="--kernel" && i=="--initramfs" => Ok((kernel,initramfs)),
         [i, initramfs, k, kernel] if k=="--kernel" && i=="--initramfs" => Ok((kernel,initramfs)),
-        _=>Err("expected linux-smoke --kernel BZIMAGE --initramfs NEWC".into()),
+        _=>Err("expected --kernel BZIMAGE --initramfs NEWC".into()),
     }
 }
 fn main() -> process::ExitCode {
@@ -99,8 +116,10 @@ fn main() -> process::ExitCode {
         [p] if p=="--internal-fixed-smoke-worker"=>worker(),
         [p,tail @ ..] if p=="linux-smoke"=>fixture_args(tail).and_then(|(k,i)|linux_bounded(k,i)),
         [p,k,i] if p=="linux-boot"=>linux_bounded(k,i),
+        [p,tail @ ..] if p=="aosp-init-smoke"=>fixture_args(tail).and_then(|(k,i)|aosp_bounded(k,i)),
+        [p,k,i] if p=="--internal-aosp-init-smoke-worker"=>aosp_worker(k,i),
         [p,k,i] if p=="--internal-linux-smoke-worker"=>linux_worker(k,i),
-        _=>Err("expected doctor, smoke, or linux-smoke; run --help".into()),
+        _=>Err("expected doctor, smoke, linux-smoke, or aosp-init-smoke; run --help".into()),
     };
     match answer{
         Ok(())=>process::ExitCode::SUCCESS,

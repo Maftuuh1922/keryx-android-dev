@@ -14,6 +14,30 @@ const HEADER: usize = 0x1f1;
 const LEGACY_RAM_END: u64 = 0x9fc00;
 const LOW_BOUNDARY: usize = 0x100000;
 const BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
+// The first-phase smoke uses the real init image supplied by the trusted fixture.
+const AOSP_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 androidboot.hardware=android_agent_native androidboot.force_normal_boot=1\0";
+const AOSP_FIRST_STAGE_LOG: &str = "init: init first stage started!";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goal {
+    LinuxPid1,
+    AospFirstStage,
+}
+impl Goal {
+    fn cmdline(self) -> &'static [u8] {
+        match self {
+            Self::LinuxPid1 => BOOT_ARGS,
+            Self::AospFirstStage => AOSP_BOOT_ARGS,
+        }
+    }
+    fn description(self) -> &'static str {
+        match self {
+            Self::LinuxPid1 => "Linux PID 1 proof",
+            Self::AospFirstStage => "AOSP first-stage init log",
+        }
+    }
+}
+
 const PROOF: &[u8] = b"NATIVE_LINUX_PID1=1\n";
 const COM1: u16 = 0x3f8;
 const IRQ4: u32 = 4;
@@ -63,7 +87,7 @@ struct Layout {
     file_start:usize, payload_bytes:usize, load:usize, initrd:usize, zero:[u8;PAGE],
 }
 impl Layout {
-    fn parse(image:&[u8],initrd:&[u8])->Result<Self> {
+    fn parse(image:&[u8],initrd:&[u8],goal: Goal)->Result<Self> {
         if get::<2>(image,0x1fe)?!=[0x55,0xaa] || get::<4>(image,0x202)?!=*b"HdrS" {
             return Err(invalid("not an x86 Linux bzImage boot header"));
         }
@@ -111,7 +135,7 @@ impl Layout {
         if load<LOW_BOUNDARY || image_end>init_location || init_location>=RAM {
             return Err(invalid("kernel/initramfs placement overlaps or exceeds guest RAM"));
         }
-        if BOOT_ARGS.len() > usize32(image,0x238)?.saturating_add(1) {
+        if goal.cmdline().len() > usize32(image,0x238)?.saturating_add(1) {
             return Err(invalid("kernel command buffer is too short"));
         }
 
@@ -263,6 +287,75 @@ impl Uart {
         Ok(())
     }
 }
+// Decode a complete kernel printk line, not a substring in arbitrary serial bytes.
+// printk.time=1 requests a timestamp; kernels configured for caller tagging may add [T1].
+fn kernel_log_body(line: &[u8]) -> Option<&str> {
+    let mut rest = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
+    if rest.starts_with('<') {
+        let (priority, payload) = rest[1..].split_once('>')?;
+        if priority.is_empty() || priority.len()>3 || !priority.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest = payload;
+    }
+    let (time, payload) = rest.strip_prefix('[')?.split_once(']')?;
+    let (seconds, micros) = time.trim().split_once('.')?;
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !decimal(seconds) || !decimal(micros) {
+        return None;
+    }
+    let body = payload.trim_start_matches(' ');
+    if let Some(caller) = body.strip_prefix('[') {
+        let (tag, body) = caller.split_once(']')?;
+        if tag.trim() != "T1" {
+            return None;
+        }
+        return Some(body.trim_start_matches(' '));
+    }
+    Some(body)
+}
+
+#[derive(Default)]
+struct AospLog {
+    line: Vec<u8>,
+    overflow: bool,
+    proof: Option<String>,
+    diagnostics: usize,
+}
+impl AospLog {
+    fn receive(&mut self, byte: u8) {
+        const MAX_LINE: usize = 384;
+        const MAX_DIAGNOSTIC_LINES: usize = 18;
+        if byte != b'\n' {
+            if self.line.len() < MAX_LINE {
+                self.line.push(byte);
+            } else {
+                self.overflow = true;
+            }
+            return;
+        }
+        if !self.overflow {
+            if let Some(body) = kernel_log_body(&self.line) {
+                if body == AOSP_FIRST_STAGE_LOG {
+                    self.proof = std::str::from_utf8(&self.line).ok()
+                        .map(|s| s.trim_end_matches('\r').to_owned());
+                } else if self.diagnostics < MAX_DIAGNOSTIC_LINES &&
+                    (body.starts_with("Run /init as init process") ||
+                     body.starts_with("Failed to execute /init") ||
+                     body.starts_with("Kernel panic") ||
+                     body.starts_with("init: ")) {
+                    // Selected guest diagnostics are bounded and never treated as proof.
+                    let safe: String = body.chars().filter(|c| !c.is_control()).collect();
+                    eprintln!("AOSP guest COM1: {safe}");
+                    self.diagnostics += 1;
+                }
+            }
+        }
+        self.line.clear();
+        self.overflow = false;
+    }
+}
+
 #[derive(Default)]
 struct Devices {
     uart:Uart,
@@ -270,12 +363,14 @@ struct Devices {
     marker_len:usize,
     proof:bool,
     trace:VecDeque<u8>,
+    aosp: Option<AospLog>,
 }
 impl Devices {
     fn remember(&mut self,byte:u8) {
         const MAX_TRACE:usize=16*1024;
         if self.trace.len()==MAX_TRACE{self.trace.pop_front();}
         self.trace.push_back(byte);
+        if let Some(log) = &mut self.aosp { log.receive(byte); }
     }
     fn read(&mut self,port:u16)->u8{
         match port {
@@ -295,7 +390,7 @@ impl Devices {
     }
     fn write(&mut self,port:u16,value:u8) {
         match port {
-            DEBUG_PORT=>{
+            DEBUG_PORT if self.aosp.is_none()=>{
                 // Dedicated proof port. Do not accept a matching byte sequence from printk/COM1.
                 if PROOF.get(self.marker_len).copied()==Some(value){
                     self.marker_len+=1;
@@ -356,18 +451,26 @@ fn exit_mmio(run:&mut Mapping)->Result<()> {
     Ok(())
 }
 
-pub fn boot_fixture(image_path:&Path,initrd_path:&Path)->Result<()> {
+pub fn boot_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
+    run_linux_fixture(image_path, initrd_path, Goal::LinuxPid1)
+}
+
+pub fn boot_aosp_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
+    run_linux_fixture(image_path, initrd_path, Goal::AospFirstStage)
+}
+
+fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal)->Result<()> {
     let (kvm,_)=open_kvm()?;
     let image=load_file(image_path,MAX_KERNEL)?;
     let initrd=load_file(initrd_path,MAX_INITRD)?;
-    let layout=Layout::parse(&image,&initrd)?;
+    let layout=Layout::parse(&image,&initrd,goal)?;
     let run_len=scalar(&kvm,KVM_GET_VCPU_MMAP_SIZE,0).map_err(|e|at("KVM_GET_VCPU_MMAP_SIZE",e))? as usize;
     // mmap is lazy and zeroed, so only pages touched by loader or guest are backed.
     let mut ram=Mapping::new(RAM,MAP_PRIVATE|MAP_ANONYMOUS,-1).map_err(|e|at("allocate Linux guest RAM",e))?;
     ram.put(layout.load,&image[layout.file_start..layout.file_start+layout.payload_bytes])?;
     ram.put(layout.initrd,&initrd)?;
     ram.put(PARAMS,&layout.zero)?;
-    ram.put(CMDLINE,BOOT_ARGS)?;
+    ram.put(CMDLINE,goal.cmdline())?;
     ram.put(GDT,&mock_gdt())?;
 
     let vm=new_fd(&kvm,KVM_CREATE_VM,0).map_err(|e|at("KVM_CREATE_VM",e))?;
@@ -382,7 +485,10 @@ pub fn boot_fixture(image_path:&Path,initrd_path:&Path)->Result<()> {
     let mut run=Mapping::run(&vcpu,run_len).map_err(|e|at("mmap kvm_run",e))?;
     setup_protected_cpu(&kvm,&vcpu,layout.load)?;
 
-    let mut devices=Devices::default();
+    let mut devices=Devices {
+        aosp: (goal == Goal::AospFirstStage).then(AospLog::default),
+        ..Devices::default()
+    };
     let result=(||{
         for _ in 0..1_000_000 {
             match scalar(&vcpu,KVM_RUN,0) {
@@ -394,11 +500,15 @@ pub fn boot_fixture(image_path:&Path,initrd_path:&Path)->Result<()> {
                 KVM_EXIT_IO=>devices.exit_io(&vm,&mut run)?,
                 KVM_EXIT_MMIO=>exit_mmio(&mut run)?,
                 KVM_EXIT_INTR=>{},
-                reason=>return Err(invalid(format!("Linux guest exited before PID 1 proof: {reason}"))),
+                reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
             if devices.proof {return Ok(());}
+            if let Some(line) = devices.aosp.as_ref().and_then(|log| log.proof.as_ref()) {
+                eprintln!("AOSP guest COM1 first-stage evidence: {line}");
+                return Ok(());
+            }
         }
-        Err(invalid("Linux smoke exceeded its KVM exit budget before PID 1"))
+        Err(invalid(format!("KVM exit budget exhausted before {}", goal.description())))
     })();
     if result.is_err() {
         let tail=devices.serial_tail();
@@ -430,7 +540,7 @@ mod tests {
     }
     #[test]
     fn valid_linux_setup_uses_protected_entry_and_disjoint_regions(){
-        let l=Layout::parse(&synthetic(),b"070701 fixture").unwrap();
+        let l=Layout::parse(&synthetic(),b"070701 fixture", Goal::LinuxPid1).unwrap();
         assert_eq!(l.file_start,2560);
         assert_eq!(l.payload_bytes,1024);
         assert_eq!(l.load,0x100_0000);
@@ -442,14 +552,14 @@ mod tests {
     }
     #[test]
     fn refuses_missing_header_and_overlapping_placements(){
-        assert!(Layout::parse(&synthetic()[..0x220],b"070701 fixture").is_err());
+        assert!(Layout::parse(&synthetic()[..0x220],b"070701 fixture", Goal::LinuxPid1).is_err());
         let mut bad=synthetic();
         bad[0x258..0x260].copy_from_slice(&0xffff_ffff_ffff_ffffu64.to_le_bytes());
-        assert!(Layout::parse(&bad,b"070701 fixture").is_err());
+        assert!(Layout::parse(&bad,b"070701 fixture", Goal::LinuxPid1).is_err());
         let mut bad=synthetic();
         bad[0x22c..0x230].copy_from_slice(&0x100000u32.to_le_bytes());
-        assert!(Layout::parse(&bad,b"070701 fixture").is_err());
-        assert!(Layout::parse(&synthetic(),b"not cpio").is_err());
+        assert!(Layout::parse(&bad,b"070701 fixture", Goal::LinuxPid1).is_err());
+        assert!(Layout::parse(&synthetic(),b"not cpio", Goal::LinuxPid1).is_err());
     }
     #[test]
     fn checks_cpuid_pit_and_irq_abi(){
@@ -489,5 +599,54 @@ mod tests {
         assert!(!d.proof);
         d.write(DEBUG_PORT,b'\n');
         assert!(d.proof);
+    }
+
+    #[test]
+    fn aosp_proof_requires_complete_genuine_style_uart_line() {
+        let mut devices = Devices {aosp:Some(AospLog::default()), ..Devices::default()};
+        for &c in PROOF {
+            devices.write(DEBUG_PORT, c);
+        }
+        assert!(!devices.proof);
+        for line in [
+            "init: init first stage started!\n",
+            "[  1.022] other: init first stage started!\n",
+            "[  1.022] init: init first stage started! extras\n",
+            "[  1.022][ C1] init: init first stage started!\n",
+            "[  1.022] init: init first stage started!",
+        ] {
+            for &c in line.as_bytes() { devices.write(COM1, c); }
+            assert!(devices.aosp.as_ref().unwrap().proof.is_none());
+        }
+        // Complete the previous line with an invalid suffix so it cannot count.
+        for &c in b" invalid\n<6>[    1.040332][    T1] init: init first stage started!\r" {
+            devices.write(COM1, c);
+        }
+        assert!(devices.aosp.as_ref().unwrap().proof.is_none());
+        devices.write(COM1,b'\n');
+        assert_eq!(devices.aosp.as_ref().unwrap().proof.as_deref(),
+            Some("<6>[    1.040332][    T1] init: init first stage started!"));
+    }
+
+    #[test]
+    fn accepts_kernel_printk_without_caller_tag_and_stays_bounded() {
+        assert_eq!(kernel_log_body(b"[    6.011072] init: init first stage started!"),
+            Some(AOSP_FIRST_STAGE_LOG));
+        assert!(kernel_log_body(b"[garbage] init: init first stage started!").is_none());
+        let mut log=AospLog::default();
+        for _ in 0..999 {log.receive(b'x');}
+        assert!(log.overflow);
+        assert_eq!(log.line.len(),384);
+        log.receive(b'\n');
+        assert!(!log.overflow && log.line.is_empty() && log.proof.is_none());
+    }
+
+    #[test]
+    fn aosp_has_logging_and_scoped_boot_arguments() {
+        let a = std::str::from_utf8(Goal::AospFirstStage.cmdline()).unwrap();
+        let l = std::str::from_utf8(Goal::LinuxPid1.cmdline()).unwrap();
+        assert!(a.contains("rdinit=/init") && a.contains("loglevel=7") && a.contains("printk.time=1"));
+        assert!(a.contains("androidboot.hardware=android_agent_native") && !l.contains("androidboot"));
+        assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospFirstStage).is_ok());
     }
 }
