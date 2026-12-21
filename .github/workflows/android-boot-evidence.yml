@@ -87,11 +87,11 @@ jobs:
             exit 1
           fi
           capture_screen evidence/android-home.png
-          dimensions=$("$adb" -s "$serial" shell wm size | tr -d '\r' | awk '/size:/{print $NF}' | tail -1)
-          [[ "$dimensions" =~ ^([0-9]+)x([0-9]+)$ ]]
-          w="${BASH_REMATCH[1]}"; h="${BASH_REMATCH[2]}"
-          "$adb" -s "$serial" shell input swipe "$((w/2))" "$((h*83/100))" "$((w/2))" "$((h*30/100))" 450
-          sleep 3
+          "$adb" -s "$serial" shell am start -W -a android.intent.action.ALL_APPS -p com.android.launcher3
+          sleep 4
+          "$adb" -s "$serial" shell uiautomator dump /sdcard/android-agent-drawer.xml
+          "$adb" -s "$serial" exec-out cat /sdcard/android-agent-drawer.xml > evidence/drawer-view.xml
+          grep -Eiq 'apps_list_view|apps_view|Search apps|All apps' evidence/drawer-view.xml
           capture_screen evidence/android-app-drawer.png
       - name: Save screenshots and boot log
         if: always()
