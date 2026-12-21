@@ -27,6 +27,7 @@ REQUIRED = {
     "CONFIG_VIRTIO": "y", "CONFIG_VIRTIO_MMIO": "y",
     "CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES": "y", "CONFIG_VIRTIO_BLK": "m",
 }
+PCI_CONFIG = ("CONFIG_PCI", "CONFIG_VIRTIO_PCI", "CONFIG_SYSFS")
 
 
 def check_archive(path):
@@ -109,6 +110,7 @@ def main(out, supplied=None):
     (out / "storage-driver-receipt.txt").write_text(
         f"guest_load_order=virtio_blk\nmodule_sha256={MODULE_SHA256}\n"
         + "".join(f"{key}={config[key]}\n" for key in REQUIRED)
+        + "".join(f"{key}={config.get(key, 'unset')}\n" for key in PCI_CONFIG)
     )
 
 

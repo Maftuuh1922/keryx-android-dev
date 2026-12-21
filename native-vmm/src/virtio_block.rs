@@ -9,6 +9,40 @@ use std::{
     sync::atomic::{fence, Ordering},
 };
 
+#[path = "file_disk.rs"]
+mod file_disk;
+
+enum Backing {
+    Memory(Vec<u8>),
+    File(file_disk::FileDisk),
+}
+impl Backing {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Memory(data) => data.len() as u64,
+            Self::File(file) => file.size(),
+        }
+    }
+    fn read_at(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        if offset.checked_add(data.len() as u64).map_or(true, |end| end > self.size()) {
+            return Err(invalid("read exceeds virtual disk capacity"));
+        }
+        match self {
+            Self::Memory(image) => {
+                let start = usize::try_from(offset).map_err(|_|invalid("invalid memory disk offset"))?;
+                let slice = image.get(start..start+data.len()).ok_or_else(||invalid("invalid memory disk read"))?;
+                data.copy_from_slice(slice);
+                Ok(())
+            }
+            Self::File(file) => file.read_exact_at(offset, data),
+        }
+    }
+    #[cfg(test)]
+    fn memory(&self) -> &[u8] {
+        match self { Self::Memory(data) => data, Self::File(_) => panic!("expected test memory backing") }
+    }
+}
+
 pub const BASE: u64 = 0xd000_0000;
 pub const REGION: u64 = 4096;
 pub const IRQ: u32 = 5;
@@ -139,7 +173,7 @@ fn copy_out(mem:&mut impl Memory,buffers:&[Buffer],bytes:&[u8])->io::Result<()>{
     Ok(())
 }
 
-fn serve(mem:&mut impl Memory,disk:&[u8],buffers:&[Buffer])->io::Result<(u32,bool)> {
+fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer])->io::Result<(u32,bool)> {
     let readonly_total:usize=buffers.iter().filter(|b|!b.writable).map(|b|b.range.len()).sum();
     let writable_total:usize=buffers.iter().filter(|b|b.writable).map(|b|b.range.len()).sum();
     let Some(status_addr)=buffers.iter().rev().find(|b|b.writable&&!b.range.is_empty()).map(|b|b.range.end-1) else {
@@ -164,10 +198,13 @@ fn serve(mem:&mut impl Memory,disk:&[u8],buffers:&[Buffer])->io::Result<(u32,boo
     let mut wrote=0usize;
     let status=match kind {
         0 if readonly_total==16 && payload!=0 && payload%SECTOR==0=>{
-            let data=sector.checked_mul(SECTOR as u64).and_then(|a|usize::try_from(a).ok())
-                .and_then(|a|a.checked_add(payload).and_then(|end|disk.get(a..end)));
-            if let Some(data)=data {
-                copy_out(mem,buffers,data)?;wrote=data.len();read=true;S_OK
+            if let Some(offset)=sector.checked_mul(SECTOR as u64) {
+                if offset.checked_add(payload as u64).is_some_and(|end|end<=disk.size()) {
+                    let mut data=vec![0u8;payload];
+                    if disk.read_at(offset,&mut data).is_ok() {
+                        copy_out(mem,buffers,&data)?;wrote=data.len();read=true;S_OK
+                    } else {S_IOERR}
+                } else {S_IOERR}
             } else {S_IOERR}
         },
         0|1=>S_IOERR, // invalid read or any attempted write
@@ -182,7 +219,7 @@ fn serve(mem:&mut impl Memory,disk:&[u8],buffers:&[Buffer])->io::Result<(u32,boo
 }
 
 pub struct Device {
-    disk:Vec<u8>,
+    disk:Backing,
     device_sel:u32,
     driver_sel:u32,
     accepted:u64,
@@ -194,10 +231,39 @@ pub struct Device {
 }
 impl Device {
     pub fn new(disk:Vec<u8>)->Self{
+        Self::from_backing(Backing::Memory(disk))
+    }
+    pub fn open_file(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_backing(Backing::File(file_disk::FileDisk::open(path)?)))
+    }
+    fn from_backing(disk: Backing) -> Self {
         Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0}
     }
     pub fn reads(&self)->u64 {self.reads}
     pub fn asserted(&self)->bool {self.interrupt!=0}
+    pub fn pci_isr(&self) -> u32 { self.interrupt }
+
+    // Common PCI registers that need reads as well as their MMIO-equivalent writes.
+    pub fn pci_read(&self,reg:usize) -> io::Result<u32> {
+        Ok(match reg {
+            0x14 => self.device_sel,
+            0x24 => self.driver_sel,
+            0x20 if self.driver_sel < 2 => (self.accepted >> (self.driver_sel*32)) as u32,
+            0x30 => self.selected,
+            0x38 if self.selected == 0 => {
+                if self.queue.n == 0 {MAX_QUEUE as u32} else {self.queue.n as u32}
+            }
+            0x80|0x84|0x90|0x94|0xa0|0xa4 if self.selected == 0 => {
+                let base=match reg {0x80|0x84=>self.queue.desc,0x90|0x94=>self.queue.avail,_=>self.queue.used};
+                (base>>(if reg&4==0{0}else{32})) as u32
+            }
+            _ => {
+                let mut word=[0u8;4];
+                self.read(reg,&mut word)?;
+                u32::from_le_bytes(word)
+            }
+        })
+    }
     fn failed(&mut self) {
         self.status|=NEEDS_RESET;
         if self.status&DRIVER_OK!=0{self.interrupt|=2;}
@@ -205,7 +271,7 @@ impl Device {
     pub fn read(&self,offset:usize,out:&mut [u8]) ->io::Result<()> {
         if offset>=0x100{
             let mut config=[0u8;8];
-            config.copy_from_slice(&((self.disk.len()/SECTOR) as u64).to_le_bytes());
+            config.copy_from_slice(&(self.disk.size()/SECTOR as u64).to_le_bytes());
             for (n,b) in out.iter_mut().enumerate(){*b=config.get(offset-0x100+n).copied().unwrap_or(0);}
             return Ok(());
         }
@@ -400,12 +466,12 @@ mod tests {
     #[test]
     fn rejects_write_and_out_of_disk_without_mutating_disk() {
         let (mut d,mut m)=ready();
-        let prior=d.disk.clone();
+        let prior=d.disk.memory().to_owned();
         request(&mut m,1,1);
         m.write(0x5000,b"tried to alter fixture").unwrap();
         reg(&mut d,&mut m,0x50,0);
         assert_eq!(m.read::<1>(0x6000).unwrap(),[S_IOERR]);
-        assert_eq!(d.disk,prior);
+        assert_eq!(d.disk.memory(),prior.as_slice());
         assert_eq!(u32::from_le_bytes(m.read(0x3008).unwrap()),1);
         assert_eq!(d.reads(),0);
 

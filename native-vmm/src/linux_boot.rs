@@ -3,6 +3,8 @@
 use super::*;
 #[path = "virtio_block.rs"]
 mod virtio_block;
+#[path = "virtio_pci.rs"]
+mod virtio_pci;
 use std::{collections::VecDeque, io::Read, path::Path};
 
 const RAM: usize = 384 * 1024 * 1024;
@@ -19,6 +21,7 @@ const BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115
 // The first-phase smoke uses the real init image supplied by the trusted fixture.
 const AOSP_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 androidboot.hardware=android_agent_native androidboot.force_normal_boot=1\0";
 const STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5 virtio_mmio.device=4K@0xd0000000:5\0";
+const PCI_STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
 const STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_BLOCK_READ=1\n";
 const STORAGE_WRONG_SECTOR: &[u8] = b"NATIVE_VIRTIO_WRONG_SECTOR=1\n";
 const AOSP_FIRST_STAGE_LOG: &str = "init: init first stage started!";
@@ -28,6 +31,7 @@ enum Goal {
     LinuxPid1,
     AospFirstStage,
     VirtioStorage,
+    PciStorage,
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
@@ -35,13 +39,15 @@ impl Goal {
             Self::LinuxPid1 => BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
+            Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
         }
     }
     fn description(self) -> &'static str {
         match self {
             Self::LinuxPid1 => "Linux PID 1 proof",
             Self::AospFirstStage => "AOSP first-stage init log",
-            Self::VirtioStorage => "guest VirtIO block proof",
+            Self::VirtioStorage => "guest VirtIO MMIO block proof",
+            Self::PciStorage => "guest VirtIO PCI block proof",
         }
     }
 }
@@ -447,7 +453,9 @@ impl Devices {
             _=>{}
         }
     }
-    fn exit_io(&mut self,vm:&File,run:&mut Mapping)->Result<()> {
+    fn exit_io(&mut self,vm:&File,run:&mut Mapping,
+        pci: Option<(&mut virtio_pci::Pci,&virtio_block::Device)>,
+    )->Result<()> {
         let [dir,width,pl,ph,c0,c1,c2,c3]=run.read(RUN_IO_FIELDS)?;
         let width=usize::from(width);
         let count=u32::from_le_bytes([c0,c1,c2,c3]) as usize;
@@ -455,6 +463,16 @@ impl Devices {
         let off=usize::try_from(u64::from_le_bytes(run.read(RUN_IO_DATA_OFFSET)?)).map_err(|_|invalid("KVM I/O offset overflow"))?;
         if off<RUN_MIN_SIZE || !matches!(width,1|2|4) || count==0 { return Err(invalid("bad Linux PIO transfer header")); }
         let bytes=width.checked_mul(count).filter(|n|*n<=MAX_PIO_BYTES).ok_or_else(||invalid("Linux PIO transfer exceeds the size budget"))?;
+        if let Some((transport,block)) = pci {
+            if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
+            if (0xcf8..=0xcff).contains(&port) {
+                let mut data = if dir == KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
+                if transport.ports(port,width,dir == KVM_EXIT_IO_OUT,&mut data,block)? {
+                    if dir == 0 {run.put(off,&data)?;}
+                    return Ok(());
+                }
+            }
+        }
         match dir {
             KVM_EXIT_IO_OUT=>{
                 let data=run.read_dynamic(off,bytes)?;
@@ -485,9 +503,8 @@ impl Devices {
 fn exit_mmio(
     run: &mut Mapping,
     ram: &mut Mapping,
-    vm: &File,
     disk: Option<&mut virtio_block::Device>,
-    block_irq: &mut bool,
+    pci: Option<&mut virtio_pci::Pci>,
 ) -> Result<()> {
     let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
     let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
@@ -497,24 +514,20 @@ fn exit_mmio(
         return Err(invalid("bad MMIO transfer header"));
     }
     if let Some(device) = disk {
-        if (virtio_block::BASE..virtio_block::BASE+virtio_block::REGION).contains(&addr) {
-            if end > virtio_block::BASE+virtio_block::REGION {
-                return Err(invalid("VirtIO MMIO access crosses device window"));
-            }
-            let off = (addr-virtio_block::BASE) as usize;
+        let (base,extent)=if pci.is_some() {(virtio_pci::BASE,virtio_pci::SIZE)}
+                          else {(virtio_block::BASE,virtio_block::REGION)};
+        if (base..base+extent).contains(&addr) {
+            if end > base+extent {return Err(invalid("VirtIO access crosses MMIO device window"));}
+            let off = (addr-base) as usize;
             let mut data = run.read::<8>(MMIO_DATA)?;
-            if write == 0 {
-                device.read(off, &mut data[..len])?;
-                run.put(MMIO_DATA, &data[..len])?;
+            if let Some(transport)=pci {
+                transport.mmio(ram,device,off,write!=0,&mut data[..len])?;
+            } else if write==0 {
+                device.read(off,&mut data[..len])?;
             } else {
-                device.write(ram, off, &data[..len])?;
+                device.write(ram,off,&data[..len])?;
             }
-            let asserted = device.asserted();
-            if asserted != *block_irq {
-                with_input(vm, KVM_IRQ_LINE, &IrqLine{irq:virtio_block::IRQ,level:u32::from(asserted)})
-                    .map_err(|e|at("KVM_IRQ_LINE (VirtIO block)",e))?;
-                *block_irq = asserted;
-            }
+            if write == 0 {run.put(MMIO_DATA,&data[..len])?;}
             return Ok(());
         }
     }
@@ -536,6 +549,12 @@ pub fn boot_aosp_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
 pub fn boot_storage_fixture(image_path: &Path, initrd_path: &Path, disk_path: &Path) -> Result<()> {
     let disk = virtio_block::read_fixture(disk_path).map_err(|e| at("open read-only storage fixture",e))?;
     run_linux_fixture(image_path,initrd_path,Goal::VirtioStorage,Some(virtio_block::Device::new(disk)))
+}
+
+pub fn boot_pci_storage_fixture(image_path:&Path, initrd_path:&Path, disk_path:&Path)->Result<()> {
+    let device=virtio_block::Device::open_file(disk_path)
+        .map_err(|e|at("open read-only file-backed PCI disk fixture",e))?;
+    run_linux_fixture(image_path,initrd_path,Goal::PciStorage,Some(device))
 }
 
 fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
@@ -568,10 +587,11 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
 
     let mut devices=Devices {
         aosp: (goal == Goal::AospFirstStage).then(AospLog::default),
-        storage_goal: goal == Goal::VirtioStorage,
+        storage_goal: matches!(goal, Goal::VirtioStorage | Goal::PciStorage),
         ..Devices::default()
     };
     let mut block_irq = false;
+    let mut pci = (goal == Goal::PciStorage).then(virtio_pci::Pci::new);
     let result=(||{
         for _ in 0..1_000_000 {
             match scalar(&vcpu,KVM_RUN,0) {
@@ -580,8 +600,8 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                 Err(e)=>return Err(at("KVM_RUN (Linux)",e)),
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
-                KVM_EXIT_IO=>devices.exit_io(&vm,&mut run)?,
-                KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, &vm, disk.as_mut(), &mut block_irq)?,
+                KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()))?,
+                KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut())?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
@@ -591,16 +611,28 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                 }
                 return Err(invalid("guest storage fixture reported STORAGE_FIXTURE_FAIL=payload-checksum (PIO after VirtIO read)"));
             }
+            if let Some(device) = &disk {
+                let (irq,asserted)=match &pci {
+                    Some(p)=>(virtio_pci::IRQ,p.asserted(device)),
+                    None=>(virtio_block::IRQ,device.asserted()),
+                };
+                if block_irq!=asserted {
+                    with_input(&vm,KVM_IRQ_LINE,&IrqLine{irq,level:u32::from(asserted)})
+                        .map_err(|e|at("KVM_IRQ_LINE (VirtIO block)",e))?;
+                    block_irq=asserted;
+                }
+            }
             if let Some(reason) = &devices.storage_failure {
                 return Err(invalid(format!("guest storage fixture reported {reason}")));
             }
             if devices.proof {
-                if goal == Goal::VirtioStorage {
+                if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {
                         return Err(invalid("guest storage marker preceded any successful real VirtIO read"));
                     }
-                    eprintln!("VirtIO storage guest marker received after {reads} successful block reads");
+                    let lane=if goal == Goal::PciStorage {"PCI"} else {"MMIO"};
+                    eprintln!("VirtIO {lane} storage guest marker received after {reads} successful block reads");
                 }
                 return Ok(());
             }

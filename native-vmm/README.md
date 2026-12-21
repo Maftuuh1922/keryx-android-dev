@@ -48,6 +48,17 @@ cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- storage-sm
 
 Lihat [workflow uji disk](../.github/workflows/native-vmm-storage.yml) dan [kontrak penyimpanan AOSP](../docs/aosp-storage-contract.md). Bukti baca disk Linux berbeda dari boot AOSP tahap kedua. Image Android resmi membutuhkan layout dan transport penyimpanan yang cocok serta tetap menggunakan mekanisme verifikasi Android.
 
+## Uji disk lewat PCI
+
+`pci-storage-smoke` menguji jalur VirtIO-blk PCI modern terpisah dari jalur MMIO. Guest Linux mencari fungsi `0000:00:06.0`, lalu membaca sektor uji. Backend file baca-saja memakai pembacaan berdasarkan offset, sehingga image besar tidak dimuat utuh ke RAM. File yang diberikan harus file biasa dan bukan perangkat blok host.
+
+```bash
+cargo run --locked --offline --manifest-path native-vmm/Cargo.toml -- pci-storage-smoke \
+  --kernel /path/ke/linux --initramfs /path/ke/pci-fixture.cpio --disk /path/ke/fixture.raw
+```
+
+Satu endpoint uji belum memenuhi layout beberapa disk pada Android stok. Lihat [rencana perangkat PCI AOSP](../docs/aosp-storage-contract.md).
+
 ## Cara membaca hasil
 
 - Uji `smoke` memverifikasi operasi CPU dan I/O saja.

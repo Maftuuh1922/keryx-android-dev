@@ -1,4 +1,5 @@
-"""Build a tiny static guest initramfs; challenge bytes are stored only in its raw disk."""
+"""Build an MMIO or PCI guest initramfs; challenge bytes exist only in the raw disk."""
+import argparse
 import hashlib
 import secrets
 import stat
@@ -9,6 +10,8 @@ from pathlib import Path
 
 OFFSET = 8 * 512
 DISK_SIZE = 128 * 512
+PCI_OFFSET = (24 << 20) + OFFSET
+PCI_DISK_SIZE = 32 << 20
 MODULE_NAMES = {"virtio", "virtio_ring", "virtio_mmio", "virtio_blk"}
 
 
@@ -26,25 +29,30 @@ def fnv64(data):
     return value
 
 
-def main(out):
+def disk_fixture(path, size, offset, sector):
+    with path.open("xb") as raw:
+        raw.truncate(size)
+        raw.seek(offset)
+        raw.write(sector)
+    path.chmod(0o444)
+
+
+def main(out, transport="mmio"):
     modules = (out / "storage-modules.txt").read_text().split()
     if len(modules) != len(set(modules)) or not set(modules) <= MODULE_NAMES:
         raise ValueError("invalid module plan")
+    pci = transport == "pci"
+    offset, disk_size = (PCI_OFFSET, PCI_DISK_SIZE) if pci else (OFFSET, DISK_SIZE)
     challenge = secrets.token_bytes(512)
     checksum = fnv64(challenge)
-    disk = bytearray(DISK_SIZE)
-    disk[OFFSET:OFFSET + len(challenge)] = challenge
-    positive = out / "storage.img"
-    positive.write_bytes(disk)
-    positive.chmod(0o444)
+    disk_fixture(out / "storage.img", disk_size, offset, challenge)
     # Distinct but equally well-formed disk, same kernel/initramfs/sector.
-    disk[OFFSET + 111] ^= 0x40
-    assert fnv64(disk[OFFSET:OFFSET + 512]) != checksum
-    holdout = out / "storage-holdout.img"
-    holdout.write_bytes(disk)
-    holdout.chmod(0o444)
+    wrong = bytearray(challenge)
+    wrong[111] ^= 0x40
+    assert fnv64(wrong) != checksum
+    disk_fixture(out / "storage-holdout.img", disk_size, offset, wrong)
     declarations = [
-        f"#define CHALLENGE_OFFSET {OFFSET}",
+        f"#define CHALLENGE_OFFSET {offset}",
         f"#define EXPECTED_CHALLENGE_FNV64 UINT64_C({checksum})",
         "static const struct module_entry module_plan[] = {",
     ]
@@ -54,7 +62,8 @@ def main(out):
     declarations += ["    { NULL, NULL },", "};"]
     (out / "guest-storage-plan.h").write_text("\n".join(declarations) + "\n")
     init = out / "storage-init"
-    subprocess.run(["cc", "-I", str(out), "-Os", "-static", "-s", "-Wl,--build-id=none",
+    pci_define = ["-DSTORAGE_REQUIRE_PCI"] if pci else []
+    subprocess.run(["cc", *pci_define, "-I", str(out), "-Os", "-static", "-s", "-Wl,--build-id=none",
         "-o", str(init), str(Path(__file__).with_name("guest-storage-pid1.c"))], check=True)
     fixture = bytearray()
     fixture.extend(cpio_file(1, "dev", stat.S_IFDIR | 0o755))
@@ -62,6 +71,8 @@ def main(out):
     fixture.extend(cpio_file(3, "dev/null", stat.S_IFCHR | 0o666, major=1, minor=3))
     fixture.extend(cpio_file(4, "modules", stat.S_IFDIR | 0o755))
     fixture.extend(cpio_file(5, "init", stat.S_IFREG | 0o755, init.read_bytes()))
+    if pci:
+        fixture.extend(cpio_file(41, "sys", stat.S_IFDIR | 0o755))
     for ino, module in enumerate(modules, start=6):
         data = (out / "storage-mods" / (module + ".ko")).read_bytes()
         fixture.extend(cpio_file(ino, "modules/" + module + ".ko", stat.S_IFREG | 0o644, data))
@@ -69,7 +80,10 @@ def main(out):
     assert challenge not in fixture
     (out / "storage-initramfs.cpio").write_bytes(fixture)
     (out / "storage-fixture.txt").write_text(
-        f"disk_bytes={DISK_SIZE}\nchallenge_sector={OFFSET // 512}\n"
+        f"guest_transport={transport}\ndisk_bytes={disk_size}\nchallenge_sector={offset // 512}\n"
+        + ("guest_pci_endpoint=0000:00:06.0\n"
+           "guest_pci_id=1af4:1042\nguest_block_ancestry=required\n" if pci else "")
+        +
         "guest_requires_block_device=1\nguest_requires_blkroget=1\n"
         "holdout=one_changed_payload_byte_same_disk_size\n"
         f"expected_fingerprint={checksum:016x}\n"
@@ -78,6 +92,8 @@ def main(out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: build-storage-fixture.py VERIFIED_FIXTURE_DIR")
-    main(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixture_dir", type=Path)
+    parser.add_argument("--transport", choices=("mmio", "pci"), default="mmio")
+    args = parser.parse_args()
+    main(args.fixture_dir.resolve(), args.transport)

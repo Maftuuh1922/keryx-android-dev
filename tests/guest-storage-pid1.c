@@ -3,8 +3,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/io.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -20,6 +23,37 @@ static void fail(const char *why)
     dprintf(STDERR_FILENO, "STORAGE_FIXTURE_FAIL=%s errno=%d\n", why, errno);
     _exit(25);
 }
+
+#ifdef STORAGE_REQUIRE_PCI
+#define PCI_ENDPOINT "/sys/bus/pci/devices/0000:00:06.0"
+
+static void require_pci_id(const char *path, const char *expected)
+{
+    char value[32];
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        fail("pci-id-open");
+    ssize_t size = read(fd, value, sizeof value);
+    close(fd);
+    size_t expected_size = strlen(expected);
+    if (size < 0 || (size_t)size != expected_size || memcmp(value, expected, expected_size) != 0)
+        fail("pci-id");
+}
+
+static void require_pci_disk(void)
+{
+    char endpoint[PATH_MAX], ancestor[PATH_MAX];
+    require_pci_id(PCI_ENDPOINT "/vendor", "0x1af4\n");
+    require_pci_id(PCI_ENDPOINT "/device", "0x1042\n");
+    if (!realpath(PCI_ENDPOINT, endpoint) ||
+        !realpath("/sys/class/block/vda/device", ancestor))
+        fail("pci-ancestry-path");
+    size_t endpoint_len = strlen(endpoint);
+    if (strncmp(ancestor, endpoint, endpoint_len) != 0 ||
+        strncmp(ancestor + endpoint_len, "/virtio", 7) != 0)
+        fail("pci-ancestry");
+}
+#endif
 
 int main(void)
 {
@@ -39,6 +73,10 @@ int main(void)
     }
     if (mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755") < 0 && errno != EBUSY)
         fail("devtmpfs");
+#ifdef STORAGE_REQUIRE_PCI
+    if (mount("sysfs", "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0 && errno != EBUSY)
+        fail("sysfs");
+#endif
 
     int disk = -1;
     for (int i = 0; i < 120; ++i) {
@@ -51,6 +89,9 @@ int main(void)
     }
     if (disk < 0)
         fail("disk-not-found");
+#ifdef STORAGE_REQUIRE_PCI
+    require_pci_disk();
+#endif
 
     struct stat st;
     int ro = 0;

@@ -19,7 +19,9 @@ Android Agent native VMM (Linux x86-64)
   aosp-init-smoke --kernel BZIMAGE --initramfs NEWC
           Observe the trusted AOSP /init first-stage startup line on guest COM1.
   storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW
-          Prove guest reads from a bounded read-only VirtIO block fixture.
+          Prove guest reads from a bounded read-only VirtIO MMIO block fixture.
+  pci-storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW
+          Prove guest reads through modern VirtIO PCI from a bounded read-only file.
 
 No complete Android boot, writable disk, network, or third-party emulator runtime.";
 
@@ -67,6 +69,17 @@ fn storage_worker(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr) -> Result<(),
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn storage_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr) -> Result<(), String> {
+    doctor()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn pci_storage_worker(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr) -> Result<(), String> {
+    linux_kvm::arm_deadline(64);
+    linux_kvm::boot_pci_storage_fixture(Path::new(kernel), Path::new(initramfs), Path::new(disk))
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn pci_storage_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr) -> Result<(), String> {
     doctor()
 }
 
@@ -119,12 +132,19 @@ fn storage_bounded(kernel:&OsStr,initramfs:&OsStr,disk:&OsStr)->Result<(),String
     Ok(())
 }
 
+fn pci_storage_bounded(kernel:&OsStr,initramfs:&OsStr,disk:&OsStr)->Result<(),String> {
+    bounded("--internal-pci-storage-smoke-worker", &[kernel, initramfs, disk], 66)?;
+    println!("GUEST_VIRTIO_PCI_BLOCK_READ=PASS");
+    println!("PCI_STORAGE_SMOKE=PASS");
+    Ok(())
+}
+
 fn storage_args(values: &[OsString])->Result<(&OsStr,&OsStr,&OsStr),String>{
     let [kf,kernel,rf,initramfs,df,disk]=values else {
-        return Err("expected storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
+        return Err("expected --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
     };
     if kf!="--kernel" || rf!="--initramfs" || df!="--disk" {
-        return Err("expected storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
+        return Err("expected --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
     }
     Ok((kernel,initramfs,disk))
 }
@@ -151,7 +171,10 @@ fn main() -> process::ExitCode {
         [p,k,i] if p=="--internal-linux-smoke-worker"=>linux_worker(k,i),
         [p,tail @ ..] if p=="storage-smoke"=>storage_args(tail).and_then(|(k,i,d)|storage_bounded(k,i,d)),
         [p,k,i,d] if p=="--internal-storage-smoke-worker"=>storage_worker(k,i,d),
-        _=>Err("expected doctor, smoke, linux-smoke, aosp-init-smoke, or storage-smoke; run --help".into()),
+        [p,tail @ ..] if p=="pci-storage-smoke"=>
+            storage_args(tail).and_then(|(k,i,d)|pci_storage_bounded(k,i,d)),
+        [p,k,i,d] if p=="--internal-pci-storage-smoke-worker"=>pci_storage_worker(k,i,d),
+        _=>Err("expected doctor, smoke, linux-smoke, aosp-init-smoke, storage-smoke, or pci-storage-smoke; run --help".into()),
     };
     match answer{
         Ok(())=>process::ExitCode::SUCCESS,
