@@ -1,4 +1,4 @@
-name: Android boot evidence
+name: Android stable boot evidence
 
 on:
   workflow_dispatch:
@@ -15,10 +15,8 @@ jobs:
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Prepare a clean Android Open Source Project AVD
+      - name: Prepare the latest stable Android x86_64 AVD available
         shell: bash
-        env:
-          IMAGE: system-images;android-30;default;x86_64
         run: |
           if [[ ! -c /dev/kvm ]]; then echo 'Runner did not expose KVM.' >&2; exit 1; fi
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
@@ -29,11 +27,20 @@ jobs:
           mkdir -p "$ANDROID_AVD_HOME"
           printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          mkdir -p evidence
+          "$tools/sdkmanager" --list --channel=0 > "$RUNNER_TEMP/android-stable-catalog"
+          IMAGE=$(awk -F'|' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); if ($1 ~ /^system-images;android-[0-9]+([.][0-9]+)?;(default|google_apis);x86_64$/) print $1}' "$RUNNER_TEMP/android-stable-catalog" | sort -u | awk -F';' '{print $2, ($3=="default" ? 1 : 0), $0}' | sort -k1,1V -k2,2n | tail -1 | cut -d' ' -f3)
+          [[ -n "$IMAGE" ]] || { echo "No stable x86_64 Android image found."; exit 1; }
+          printf "%s\n" "$IMAGE" | tee evidence/image.txt
           # Use the runner's existing SDK license state, not a blanket acceptance.
           "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" </dev/null
-          image_dir="$ANDROID_HOME/system-images/android-30/default/x86_64"
+          image_dir="$ANDROID_HOME/${IMAGE//;/\/}"
           test -f "$image_dir/system.img"
           "$tools/avdmanager" create avd --name AndroidAgentEvidence --path "$ANDROID_AVD_HOME/AndroidAgentEvidence.avd" --package "$IMAGE" <<< no
+          config="$ANDROID_AVD_HOME/AndroidAgentEvidence.avd/config.ini"
+          test -f "$config"
+          sed -i -E '/^(hw\.lcd\.(width|height|density)|skin\.(name|path))=/d' "$config"
+          printf 'hw.lcd.width=720\nhw.lcd.height=1600\nhw.lcd.density=320\nskin.name=720x1600\nskin.path=_no_skin\n' >> "$config"
           "$tools/avdmanager" list avd
           "$ANDROID_HOME/emulator/emulator" -list-avds | tee "$RUNNER_TEMP/agent-avd-names"
           grep -Fxq AndroidAgentEvidence "$RUNNER_TEMP/agent-avd-names"
@@ -56,6 +63,9 @@ jobs:
             sleep 4
           done
           [[ "$boot" == 1 ]] || { tail -60 evidence/boot.log; exit 1; }
+          "$adb" -s "$serial" shell getprop ro.build.version.release >evidence/android-version.txt
+          "$adb" -s "$serial" shell getprop ro.build.version.sdk >>evidence/android-version.txt
+          cat evidence/android-version.txt
           "$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
           "$adb" -s "$serial" shell input keyevent KEYCODE_HOME
           sleep 5
