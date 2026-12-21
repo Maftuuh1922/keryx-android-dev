@@ -20,6 +20,7 @@ const BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115
 const AOSP_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 androidboot.hardware=android_agent_native androidboot.force_normal_boot=1\0";
 const STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5 virtio_mmio.device=4K@0xd0000000:5\0";
 const STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_BLOCK_READ=1\n";
+const STORAGE_WRONG_SECTOR: &[u8] = b"NATIVE_VIRTIO_WRONG_SECTOR=1\n";
 const AOSP_FIRST_STAGE_LOG: &str = "init: init first stage started!";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,6 +382,8 @@ struct Devices {
     aosp: Option<AospLog>,
     storage_goal: bool,
     storage_failure: Option<String>,
+    storage_wrong_len: usize,
+    storage_wrong_sector: bool,
 }
 impl Devices {
     fn remember(&mut self,byte:u8) {
@@ -425,6 +428,14 @@ impl Devices {
         match port {
             DEBUG_PORT if self.aosp.is_none()=>{
                 // Dedicated proof port. Do not accept a matching byte sequence from printk/COM1.
+                if self.storage_goal {
+                    if STORAGE_WRONG_SECTOR.get(self.storage_wrong_len).copied() == Some(value) {
+                        self.storage_wrong_len += 1;
+                        self.storage_wrong_sector |= self.storage_wrong_len == STORAGE_WRONG_SECTOR.len();
+                    } else {
+                        self.storage_wrong_len = usize::from(value == STORAGE_WRONG_SECTOR[0]);
+                    }
+                }
                 let expected = if self.storage_goal { STORAGE_PROOF } else { PROOF };
                 if expected.get(self.marker_len).copied()==Some(value){
                     self.marker_len+=1;
@@ -573,6 +584,12 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                 KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, &vm, disk.as_mut(), &mut block_irq)?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
+            }
+            if devices.storage_wrong_sector {
+                if disk.as_ref().map_or(0, virtio_block::Device::reads) == 0 {
+                    return Err(invalid("guest wrong-sector marker preceded a successful VirtIO read"));
+                }
+                return Err(invalid("guest storage fixture reported STORAGE_FIXTURE_FAIL=payload-checksum (PIO after VirtIO read)"));
             }
             if let Some(reason) = &devices.storage_failure {
                 return Err(invalid(format!("guest storage fixture reported {reason}")));
@@ -733,6 +750,18 @@ mod tests {
         assert!(a.contains("androidboot.hardware=android_agent_native") && !l.contains("androidboot"));
         assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospFirstStage).is_ok());
     }
+    #[test]
+    fn storage_holdout_never_marks_success() {
+        let mut d = Devices { storage_goal: true, ..Devices::default() };
+        for &c in STORAGE_WRONG_SECTOR { d.write(COM1, c); }
+        assert!(!d.storage_wrong_sector && !d.proof);
+        for &c in STORAGE_WRONG_SECTOR { d.write(DEBUG_PORT, c); }
+        assert!(d.storage_wrong_sector && !d.proof);
+        let mut other = Devices::default();
+        for &c in STORAGE_WRONG_SECTOR { other.write(DEBUG_PORT, c); }
+        assert!(!other.storage_wrong_sector && !other.proof);
+    }
+
     #[test]
     fn storage_failure_line_is_reported_early_and_stays_scoped() {
         let mut d = Devices {storage_goal:true, ..Devices::default()};

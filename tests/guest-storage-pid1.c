@@ -69,13 +69,13 @@ int main(void)
     uint64_t check = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < sizeof sector; ++i)
         check = (check ^ sector[i]) * UINT64_C(1099511628211);
-    if (check != EXPECTED_CHALLENGE_FNV64)
-        fail("payload-checksum");
-
     if (ioperm(0xe9, 1, 1) != 0)
         fail("proof-port");
-    static const char proof[] = "NATIVE_VIRTIO_BLOCK_READ=1\n";
-    for (size_t i = 0; i < sizeof proof - 1; ++i)
+    /* Use the dedicated PIO port for both outcomes; tty stderr is not proof. */
+    static const char good[] = "NATIVE_VIRTIO_BLOCK_READ=1\n";
+    static const char wrong[] = "NATIVE_VIRTIO_WRONG_SECTOR=1\n";
+    const char *proof = check == EXPECTED_CHALLENGE_FNV64 ? good : wrong;
+    for (size_t i = 0; proof[i]; ++i)
         outb((unsigned char)proof[i], 0xe9);
     for (;;)
         pause();
