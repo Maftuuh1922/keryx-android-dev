@@ -692,6 +692,8 @@ struct Devices {
     dual_goal: bool,
     console_goal: bool,
     gpu_goal: bool,
+    gpu_failure: Option<String>,
+    gpu_trace_bytes: usize,
     storage_failure: Option<String>,
     storage_wrong_len: usize,
     storage_wrong_sector: bool,
@@ -702,6 +704,27 @@ impl Devices {
         if self.trace.len()==MAX_TRACE{self.trace.pop_front();}
         self.trace.push_back(byte);
         if let Some(log) = &mut self.aosp { log.receive(byte); }
+        if self.gpu_goal && byte == b'\n' {
+            let mut tail: Vec<_> = self.trace.iter().rev().skip(1).take(384)
+                .take_while(|b| **b != b'\n').copied().collect();
+            tail.reverse();
+            if let Ok(line) = std::str::from_utf8(&tail) {
+                let line = line.trim_end_matches('\r');
+                if line.bytes().all(|b| (b' '..=b'~').contains(&b))
+                    && self.gpu_trace_bytes + line.len() + 32 <= 32*1024 {
+                    eprintln!("GPU fixture COM1: {line}");
+                    self.gpu_trace_bytes += line.len() + 32;
+                }
+                if let Some(payload)=line.strip_prefix("DRM_FIXTURE_FAIL=") {
+                    if let Some((label,errno))=payload.split_once(" errno=") {
+                        if !label.is_empty() && label.len()<=64 && errno.parse::<i32>().is_ok() &&
+                            label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+                            self.gpu_failure=Some(line.to_owned());
+                        }
+                    }
+                }
+            }
+        }
         if (self.storage_goal || self.dual_goal) && byte == b'\n' && self.storage_failure.is_none() {
             // Preserve a bounded guest failure even if the guest panics and
             // KVM_RUN would otherwise remain in the kernel until the watchdog.
@@ -1107,6 +1130,9 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
             }
             if let Some(reason) = &devices.storage_failure {
                 return Err(invalid(format!("guest storage fixture reported {reason}")));
+            }
+            if let Some(reason) = &devices.gpu_failure {
+                return Err(invalid(format!("guest DRM fixture reported {reason}")));
             }
             if let Some(console)=&mut console {
                 let new=console.pci.intx(console.device.asserted());
