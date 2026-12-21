@@ -20,7 +20,7 @@ Uji endpoint Linux tunggal pada **06.0** membuktikan I/O pada satu fungsi PCI, b
 
 ## Pemeriksaan lokal tanpa mount
 
-`python3 tests/inspect-aosp-disk.py /path/to/system.img` memeriksa protective MBR, CRC kedua header/tabel GPT, batas partisi dan label, lalu magic `vbmeta`/geometri `super`. Hanya menerima file biasa dan membaca potongan kecil secara positional; tidak membuka device blok, tidak mount, dan tidak menulis. Tes sintetis menguji file valid serta penolakan CRC rusak, MBR hybrid, file terpotong, dan symlink. Script ini belum dijalankan pada disk stok lengkap dalam audit ini; temuan byte r8 sebelumnya dicatat di [kontrak storage](aosp-storage-contract.md). Bukti kelulusan Android tetap berupa enumerasi guest atas disk yang tepat, pemetaan logical partitions dan mount normal dengan pemeriksaan AVB yang sah pada VM itu.
+`python3 tests/inspect-aosp-disk.py /path/to/system.img` memeriksa protective MBR, CRC kedua header/tabel GPT, batas partisi dan label, lalu magic `vbmeta`/geometri `super`. Hanya menerima file biasa dan membaca potongan kecil secara positional; tidak membuka device blok, tidak mount, dan tidak menulis. Tes sintetis menguji file valid serta penolakan CRC rusak, MBR hybrid, file terpotong, dan symlink. Pemeriksaan pada disk stok utuh berukuran 2.737.831.936 byte lulus CRC GPT primer dan cadangan, label `vbmeta` dan `super`, serta marker geometri. SHA-256 disk stok: `9ff93858f8162f25ba9b087ccd867a9332763ae9c6ac189eebc0068eec76e759`. Ini bukan verifikasi signature AVB. Lihat juga [kontrak storage](aosp-storage-contract.md). Bukti kelulusan Android tetap berupa enumerasi guest atas disk yang tepat, pemetaan logical partitions dan mount normal dengan pemeriksaan AVB yang sah pada VM itu.
 
 ## Hasil uji PCI pada Linux guest
 

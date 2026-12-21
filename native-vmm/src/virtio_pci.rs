@@ -6,7 +6,8 @@ use std::io;
 pub const BASE: u64 = 0xd100_0000;
 pub const SIZE: u64 = 4096;
 pub const IRQ: u32 = 5;
-const ENDPOINT: u32 = 6;
+pub const LINUX_SLOT: u32 = 6;
+pub const AOSP_SYSTEM_SLOT: u32 = 3;
 const HOST: u32 = 0;
 const ADDRESS: u16 = 0xcf8;
 const DATA: u16 = 0xcfc;
@@ -29,13 +30,16 @@ fn put32(cfg: &mut [u8;256], index: usize, value: u32) {
 }
 #[derive(Default)]
 pub struct Pci {
+    slot: u32,
     address: u32,
     command: u16,
     bar_probe: bool,
     bar_assigned: bool,
 }
 impl Pci {
-    pub fn new() -> Self { Self { bar_assigned: true, ..Self::default() } }
+    pub fn linux() -> Self { Self::new(LINUX_SLOT) }
+    pub fn aosp_system() -> Self { Self::new(AOSP_SYSTEM_SLOT) }
+    fn new(slot: u32) -> Self { Self { slot, bar_assigned: true, ..Self::default() } }
     pub fn mmio_enabled(&self) -> bool { self.bar_assigned && self.command&COMMAND_MEMORY!=0 }
     pub fn asserted(&self, block: &Block) -> bool {
         self.command&COMMAND_INTX_DISABLE==0 && block.asserted()
@@ -61,7 +65,7 @@ impl Pci {
             cfg[0x0b]=0x06;
             return cfg;
         }
-        if slot!=ENDPOINT {return [0xff;256];}
+        if slot!=self.slot {return [0xff;256];}
         put16(&mut cfg,0,0x1af4);
         put16(&mut cfg,2,0x1042);
         put16(&mut cfg,4,self.command);
@@ -115,7 +119,7 @@ impl Pci {
             if !out {
                 let cfg=self.config(slot,block);
                 word.copy_from_slice(&cfg[offset..offset+width]);
-            } else if slot==ENDPOINT {
+            } else if slot==self.slot {
                 self.config_write(offset,word);
             }
         }
@@ -253,7 +257,7 @@ mod tests {
     }
     #[test]
     fn mechanism_one_discovers_only_bridge_and_modern_endpoint(){
-        let mut p=Pci::new();
+        let mut p=Pci::linux();
         let b=Block::new(vec![0;512]);
         assert_eq!(cfg(&mut p,&b,0,0,None),0x1237_8086);
         assert_eq!(cfg(&mut p,&b,6,0,None),0x1042_1af4);
@@ -268,8 +272,21 @@ mod tests {
         assert_eq!(cfg(&mut p,&b,6,0x3c,None)&0xffff,0x0105);
     }
     #[test]
+    fn aosp_exposes_system_endpoint_only_at_slot_three() {
+        let mut p = Pci::aosp_system();
+        let b = Block::new(vec![0;512]);
+        assert_eq!(cfg(&mut p,&b,0,0,None), 0x1237_8086);
+        assert_eq!(cfg(&mut p,&b,3,0,None), 0x1042_1af4);
+        assert_eq!(cfg(&mut p,&b,6,0,None), u32::MAX);
+        cfg(&mut p,&b,6,4,Some(6));
+        assert!(!p.mmio_enabled());
+        cfg(&mut p,&b,3,4,Some(6));
+        assert!(p.mmio_enabled());
+    }
+
+    #[test]
     fn bar_probe_reports_4k_but_decodes_only_fixed_safe_address(){
-        let mut p=Pci::new();
+        let mut p=Pci::linux();
         let b=Block::new(vec![0;512]);
         assert_eq!(cfg(&mut p,&b,6,0x10,None),BASE as u32);
         cfg(&mut p,&b,6,0x10,Some(u32::MAX));
@@ -311,7 +328,7 @@ mod tests {
     }
     #[test]
     fn modern_pci_queue_notifies_and_isr_read_acknowledges_intx(){
-        let mut p=Pci::new();
+        let mut p=Pci::linux();
         let mut disk=vec![0;2*512];
         disk[512..517].copy_from_slice(b"KERYX");
         let mut b=Block::new(disk);

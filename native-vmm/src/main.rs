@@ -22,6 +22,8 @@ Android Agent native VMM (Linux x86-64)
           Prove guest reads from a bounded read-only VirtIO MMIO block fixture.
   pci-storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW
           Prove guest reads through modern VirtIO PCI from a bounded read-only file.
+  aosp-pci-probe --kernel BZIMAGE --initramfs NEWC --disk RAW
+          Observe AOSP /init and a genuine read of the system disk GPT over VirtIO PCI.
 
 No complete Android boot, writable disk, network, or third-party emulator runtime.";
 
@@ -83,6 +85,17 @@ fn pci_storage_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr) -> Res
     doctor()
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn aosp_pci_worker(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr) -> Result<(), String> {
+    linux_kvm::arm_deadline(64);
+    linux_kvm::boot_aosp_pci_probe(Path::new(kernel), Path::new(initramfs), Path::new(disk))
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn aosp_pci_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr) -> Result<(), String> {
+    doctor()
+}
+
 fn bounded(worker:&str,args:&[&OsStr],seconds:u64)->Result<(),String>{
     // No external emulator executable: this binary's own worker invokes KVM_RUN.
     let exe=env::current_exe().map_err(|e|format!("cannot locate native VMM executable: {e}"))?;
@@ -139,6 +152,14 @@ fn pci_storage_bounded(kernel:&OsStr,initramfs:&OsStr,disk:&OsStr)->Result<(),St
     Ok(())
 }
 
+fn aosp_pci_bounded(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr) -> Result<(), String> {
+    bounded("--internal-aosp-pci-probe-worker", &[kernel, initramfs, disk], 66)?;
+    println!("AOSP_FIRST_STAGE_INIT=SEEN");
+    println!("AOSP_PCI_SYSTEM_GPT_READ=PASS");
+    println!("AOSP_PCI_PROBE=PASS");
+    Ok(())
+}
+
 fn storage_args(values: &[OsString])->Result<(&OsStr,&OsStr,&OsStr),String>{
     let [kf,kernel,rf,initramfs,df,disk]=values else {
         return Err("expected --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
@@ -174,7 +195,10 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="pci-storage-smoke"=>
             storage_args(tail).and_then(|(k,i,d)|pci_storage_bounded(k,i,d)),
         [p,k,i,d] if p=="--internal-pci-storage-smoke-worker"=>pci_storage_worker(k,i,d),
-        _=>Err("expected doctor, smoke, linux-smoke, aosp-init-smoke, storage-smoke, or pci-storage-smoke; run --help".into()),
+        [p,tail @ ..] if p=="aosp-pci-probe"=>
+            storage_args(tail).and_then(|(k,i,d)|aosp_pci_bounded(k,i,d)),
+        [p,k,i,d] if p=="--internal-aosp-pci-probe-worker"=>aosp_pci_worker(k,i,d),
+        _=>Err("expected doctor, smoke, linux-smoke, aosp-init-smoke, storage-smoke, pci-storage-smoke, or aosp-pci-probe; run --help".into()),
     };
     match answer{
         Ok(())=>process::ExitCode::SUCCESS,

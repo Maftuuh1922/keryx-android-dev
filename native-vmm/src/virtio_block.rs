@@ -47,6 +47,7 @@ pub const BASE: u64 = 0xd000_0000;
 pub const REGION: u64 = 4096;
 pub const IRQ: u32 = 5;
 const SECTOR: usize = 512;
+const PRIMARY_GPT_OFFSET: u64 = SECTOR as u64;
 const MAX_DISK: usize = 16 * 1024 * 1024;
 const MAX_REQUEST: usize = 512 * 1024;
 const MAX_QUEUE: usize = 128;
@@ -173,7 +174,47 @@ fn copy_out(mem:&mut impl Memory,buffers:&[Buffer],bytes:&[u8])->io::Result<()>{
     Ok(())
 }
 
-fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer])->io::Result<(u32,bool)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptRead {
+    pub first_lba: u64,
+    pub sector_count: usize,
+}
+
+struct GptProbe {
+    expected: [u8; SECTOR],
+    completed: Option<GptRead>,
+}
+impl GptProbe {
+    fn new(disk: &Backing) -> io::Result<Self> {
+        let mut expected = [0u8; SECTOR];
+        disk.read_at(PRIMARY_GPT_OFFSET, &mut expected)?;
+        // This is a narrowly scoped header spot-check, NOT a full GPT/AVB validator.
+        let le32 = |n| u32::from_le_bytes(expected[n..n+4].try_into().unwrap());
+        if &expected[..8] != b"EFI PART" || le32(8) != 0x0001_0000 ||
+            !(92..=SECTOR as u32).contains(&le32(12)) ||
+            u64::from_le_bytes(expected[24..32].try_into().unwrap()) != 1
+        {
+            return Err(invalid("AOSP system disk lacks a valid primary GPT header at LBA 1"));
+        }
+        Ok(Self { expected, completed: None })
+    }
+    fn check_read(&self, offset: u64, data: &[u8]) -> Option<GptRead> {
+        let start = usize::try_from(PRIMARY_GPT_OFFSET.checked_sub(offset)?).ok()?;
+        let actual = data.get(start..start.checked_add(SECTOR)?)?;
+        if actual != self.expected { return None; }
+        Some(GptRead { first_lba: offset / SECTOR as u64, sector_count: data.len() / SECTOR })
+    }
+}
+
+#[derive(Default)]
+struct Transfers {
+    read: bool,
+    gpt: Option<GptRead>,
+}
+
+fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer],gpt:Option<&GptProbe>)
+    ->io::Result<(u32,Transfers)> {
+
     let readonly_total:usize=buffers.iter().filter(|b|!b.writable).map(|b|b.range.len()).sum();
     let writable_total:usize=buffers.iter().filter(|b|b.writable).map(|b|b.range.len()).sum();
     let Some(status_addr)=buffers.iter().rev().find(|b|b.writable&&!b.range.is_empty()).map(|b|b.range.end-1) else {
@@ -181,7 +222,7 @@ fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer])->io::Result<(u32,
     };
     if readonly_total<16{
         mem.write(status_addr,&[S_IOERR])?;
-        return Ok((1,false));
+        return Ok((1,Transfers::default()));
     }
     let mut hdr=[0u8;16];
     let mut pos=0;
@@ -194,7 +235,7 @@ fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer])->io::Result<(u32,
     let kind=u32::from_le_bytes(hdr[0..4].try_into().unwrap());
     let sector=u64::from_le_bytes(hdr[8..16].try_into().unwrap());
     let payload=writable_total-1;
-    let mut read=false;
+    let mut transfers=Transfers::default();
     let mut wrote=0usize;
     let status=match kind {
         0 if readonly_total==16 && payload!=0 && payload%SECTOR==0=>{
@@ -202,7 +243,11 @@ fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer])->io::Result<(u32,
                 if offset.checked_add(payload as u64).is_some_and(|end|end<=disk.size()) {
                     let mut data=vec![0u8;payload];
                     if disk.read_at(offset,&mut data).is_ok() {
-                        copy_out(mem,buffers,&data)?;wrote=data.len();read=true;S_OK
+                        copy_out(mem,buffers,&data)?;
+                        wrote=data.len();
+                        transfers.read=true;
+                        transfers.gpt=gpt.and_then(|probe|probe.check_read(offset,&data));
+                        S_OK
                     } else {S_IOERR}
                 } else {S_IOERR}
             } else {S_IOERR}
@@ -215,7 +260,7 @@ fn serve(mem:&mut impl Memory,disk:&Backing,buffers:&[Buffer])->io::Result<(u32,
         _=>S_UNSUPP,
     };
     mem.write(status_addr,&[status])?;
-    Ok(((wrote+1) as u32,read))
+    Ok(((wrote+1) as u32,transfers))
 }
 
 pub struct Device {
@@ -228,6 +273,7 @@ pub struct Device {
     interrupt:u32,
     queue:Queue,
     reads:u64,
+    gpt: Option<GptProbe>,
 }
 impl Device {
     pub fn new(disk:Vec<u8>)->Self{
@@ -236,8 +282,16 @@ impl Device {
     pub fn open_file(path: &Path) -> io::Result<Self> {
         Ok(Self::from_backing(Backing::File(file_disk::FileDisk::open(path)?)))
     }
+    pub fn open_system_gpt_file(path: &Path) -> io::Result<Self> {
+        let mut device = Self::open_file(path)?;
+        device.gpt = Some(GptProbe::new(&device.disk)?);
+        Ok(device)
+    }
+    pub fn completed_gpt_read(&self) -> Option<GptRead> {
+        self.gpt.as_ref().and_then(|probe| probe.completed)
+    }
     fn from_backing(disk: Backing) -> Self {
-        Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0}
+        Self{disk,device_sel:0,driver_sel:0,accepted:0,status:0,selected:0,interrupt:0,queue:Queue::default(),reads:0,gpt:None}
     }
     pub fn reads(&self)->u64 {self.reads}
     pub fn asserted(&self)->bool {self.interrupt!=0}
@@ -353,23 +407,29 @@ impl Device {
         let pending=next.wrapping_sub(self.queue.seen) as usize;
         if pending>self.queue.n{return Err(invalid("VirtIO available index exceeds queue capacity"));}
         fence(Ordering::Acquire);
+        let mut completed_gpt = None;
         for _ in 0..pending{
             let avail_slot=self.queue.seen as usize&(self.queue.n-1);
             let head=u16::from_le_bytes(mem.read(rings.avail.start+4+2*avail_slot)?);
             let chain=read_chain(mem,&self.queue,&rings,head)?;
-            let (len,read)=serve(mem,&self.disk,&chain)?;
+            let (len,transfer)=serve(mem,&self.disk,&chain,self.gpt.as_ref())?;
             let used_slot=self.queue.tail as usize&(self.queue.n-1);
             let entry=rings.used.start+4+8*used_slot;
             mem.write(entry,&u32::from(head).to_le_bytes())?;
             mem.write(entry+4,&len.to_le_bytes())?;
             self.queue.seen=self.queue.seen.wrapping_add(1);
             self.queue.tail=self.queue.tail.wrapping_add(1);
-            if read{self.reads=self.reads.saturating_add(1);}
+            if transfer.read{self.reads=self.reads.saturating_add(1);}
+            completed_gpt = completed_gpt.or(transfer.gpt);
         }
         if pending!=0{
             fence(Ordering::Release);
             mem.write(rings.used.start+2,&self.queue.tail.to_le_bytes())?;
             fence(Ordering::SeqCst);
+            // Observe only transfers published as completed in the guest's used ring.
+            if let Some(probe) = &mut self.gpt {
+                probe.completed = probe.completed.or(completed_gpt);
+            }
             let flags=u16::from_le_bytes(mem.read(rings.avail.start)?);
             if flags&1==0{self.interrupt|=1;}
         }
@@ -501,6 +561,57 @@ mod tests {
         desc(&mut m,1,0x2000,SECTOR as u32,3,2);
         assert!(d.write(&mut m,0x50,&0u32.to_le_bytes()).is_err());
     }
+    fn gpt_header() -> [u8; SECTOR] {
+        let mut header = [0u8; SECTOR];
+        header[..8].copy_from_slice(b"EFI PART");
+        header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        header[24..32].copy_from_slice(&1u64.to_le_bytes());
+        header
+    }
+
+    #[test]
+    fn aosp_gpt_probe_requires_shape_and_exact_full_sector() {
+        let mut disk = vec![0; SECTOR * 4];
+        let header = gpt_header();
+        disk[SECTOR..SECTOR*2].copy_from_slice(&header);
+        let probe = GptProbe::new(&Backing::Memory(disk.clone())).unwrap();
+        assert_eq!(probe.check_read(0, &disk[..SECTOR*2]),
+            Some(GptRead { first_lba: 0, sector_count: 2 }));
+        assert_eq!(probe.check_read(SECTOR as u64, &header),
+            Some(GptRead { first_lba: 1, sector_count: 1 }));
+        assert_eq!(probe.check_read(0, &disk[..SECTOR*2-1]), None);
+        assert_eq!(probe.check_read((SECTOR*2) as u64, &header), None);
+        disk[SECTOR*2-1] = 1;
+        assert_eq!(probe.check_read(0, &disk[..SECTOR*2]), None);
+        disk[SECTOR+24] = 2;
+        assert!(GptProbe::new(&Backing::Memory(disk)).is_err());
+    }
+
+    #[test]
+    fn aosp_gpt_proof_follows_actual_successful_used_ring_completion() {
+        let (mut d, mut m) = ready();
+        let header = gpt_header();
+        let mut disk = vec![0; SECTOR * 4];
+        disk[SECTOR..SECTOR*2].copy_from_slice(&header);
+        d.disk = Backing::Memory(disk.clone());
+        d.gpt = Some(GptProbe::new(&d.disk).unwrap());
+        assert_eq!(d.completed_gpt_read(), None); // opening the backing is not a guest read
+        request(&mut m, 0, 0);
+        reg(&mut d, &mut m, 0x50, 0);
+        assert_eq!(d.reads(), 1);
+        assert_eq!(d.completed_gpt_read(), None); // valid read of protective MBR only
+        request(&mut m, 0, 0);
+        desc(&mut m, 1, 0x5000, (SECTOR*2) as u32, 3, 2);
+        m.write(0x2004, &0u16.to_le_bytes()).unwrap();
+        m.write(0x2002, &2u16.to_le_bytes()).unwrap();
+        reg(&mut d, &mut m, 0x50, 0);
+        assert_eq!(m.read::<SECTOR>(0x5200).unwrap(), header);
+        assert_eq!(m.read::<1>(0x6000).unwrap(), [S_OK]);
+        assert_eq!(u16::from_le_bytes(m.read(0x3002).unwrap()), 2);
+        assert_eq!(d.completed_gpt_read(), Some(GptRead { first_lba: 0, sector_count: 2 }));
+    }
+
     #[test]
     fn layout_allows_scattered_headers_and_combined_input_plus_status() {
         let (mut d,mut m)=ready();

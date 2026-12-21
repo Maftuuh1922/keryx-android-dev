@@ -22,6 +22,7 @@ const BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115
 const AOSP_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 androidboot.hardware=android_agent_native androidboot.force_normal_boot=1\0";
 const STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5 virtio_mmio.device=4K@0xd0000000:5\0";
 const PCI_STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
+const AOSP_PCI_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 8250.nr_uarts=1 clocksource=pit androidboot.hardware=ranchu androidboot.force_normal_boot=1\0";
 const STORAGE_PROOF: &[u8] = b"NATIVE_VIRTIO_BLOCK_READ=1\n";
 const STORAGE_WRONG_SECTOR: &[u8] = b"NATIVE_VIRTIO_WRONG_SECTOR=1\n";
 const AOSP_FIRST_STAGE_LOG: &str = "init: init first stage started!";
@@ -32,6 +33,7 @@ enum Goal {
     AospFirstStage,
     VirtioStorage,
     PciStorage,
+    AospPciGpt,
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
@@ -40,6 +42,7 @@ impl Goal {
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
+            Self::AospPciGpt => AOSP_PCI_BOOT_ARGS,
         }
     }
     fn description(self) -> &'static str {
@@ -48,6 +51,7 @@ impl Goal {
             Self::AospFirstStage => "AOSP first-stage init log",
             Self::VirtioStorage => "guest VirtIO MMIO block proof",
             Self::PciStorage => "guest VirtIO PCI block proof",
+            Self::AospPciGpt => "AOSP first-stage COM1 and stock PCI system GPT read proofs",
         }
     }
 }
@@ -343,6 +347,8 @@ struct AospLog {
     overflow: bool,
     proof: Option<String>,
     diagnostics: usize,
+    pci_probe: bool,
+    panic: bool,
 }
 impl AospLog {
     fn receive(&mut self, byte: u8) {
@@ -358,14 +364,19 @@ impl AospLog {
         }
         if !self.overflow {
             if let Some(body) = kernel_log_body(&self.line) {
+                self.panic |= body.starts_with("Kernel panic");
                 if body == AOSP_FIRST_STAGE_LOG {
-                    self.proof = std::str::from_utf8(&self.line).ok()
-                        .map(|s| s.trim_end_matches('\r').to_owned());
+                    if self.proof.is_none() {
+                        self.proof = std::str::from_utf8(&self.line).ok()
+                            .map(|s| s.trim_end_matches('\r').to_owned());
+                    }
                 } else if self.diagnostics < MAX_DIAGNOSTIC_LINES &&
                     (body.starts_with("Run /init as init process") ||
                      body.starts_with("Failed to execute /init") ||
                      body.starts_with("Kernel panic") ||
-                     body.starts_with("init: ")) {
+                     body.starts_with("init: ") ||
+                     (self.pci_probe && (body.starts_with("pci 0000:00:03.0:") ||
+                      body.starts_with("virtio_blk ") || body.starts_with("vda: ")))) {
                     // Selected guest diagnostics are bounded and never treated as proof.
                     let safe: String = body.chars().filter(|c| !c.is_control()).collect();
                     eprintln!("AOSP guest COM1: {safe}");
@@ -557,6 +568,12 @@ pub fn boot_pci_storage_fixture(image_path:&Path, initrd_path:&Path, disk_path:&
     run_linux_fixture(image_path,initrd_path,Goal::PciStorage,Some(device))
 }
 
+pub fn boot_aosp_pci_probe(image_path: &Path, initrd_path: &Path, disk_path: &Path) -> Result<()> {
+    let device = virtio_block::Device::open_system_gpt_file(disk_path)
+        .map_err(|e| at("open read-only AOSP PCI system disk fixture", e))?;
+    run_linux_fixture(image_path, initrd_path, Goal::AospPciGpt, Some(device))
+}
+
 fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
     mut disk: Option<virtio_block::Device>,
 )->Result<()> {
@@ -586,12 +603,21 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
     setup_protected_cpu(&kvm,&vcpu,layout.load)?;
 
     let mut devices=Devices {
-        aosp: (goal == Goal::AospFirstStage).then(AospLog::default),
+        aosp: matches!(goal, Goal::AospFirstStage | Goal::AospPciGpt).then(|| AospLog {
+            pci_probe: goal == Goal::AospPciGpt,
+            ..AospLog::default()
+        }),
         storage_goal: matches!(goal, Goal::VirtioStorage | Goal::PciStorage),
         ..Devices::default()
     };
     let mut block_irq = false;
-    let mut pci = (goal == Goal::PciStorage).then(virtio_pci::Pci::new);
+    let mut pci = match goal {
+        Goal::PciStorage => Some(virtio_pci::Pci::linux()),
+        Goal::AospPciGpt => Some(virtio_pci::Pci::aosp_system()),
+        _ => None,
+    };
+    let mut aosp_reported = false;
+    let mut gpt_reported = false;
     let result=(||{
         for _ in 0..1_000_000 {
             match scalar(&vcpu,KVM_RUN,0) {
@@ -636,9 +662,35 @@ fn run_linux_fixture(image_path:&Path, initrd_path:&Path, goal: Goal,
                 }
                 return Ok(());
             }
-            if let Some(line) = devices.aosp.as_ref().and_then(|log| log.proof.as_ref()) {
-                eprintln!("AOSP guest COM1 first-stage evidence: {line}");
-                return Ok(());
+            if let Some(log) = &devices.aosp {
+                if let Some(line) = &log.proof {
+                    if !aosp_reported {
+                        eprintln!("AOSP guest COM1 first-stage evidence: {line}");
+                        aosp_reported = true;
+                    }
+                    if goal == Goal::AospFirstStage {
+                        return Ok(());
+                    }
+                }
+                if let Some(read) = disk.as_ref().and_then(virtio_block::Device::completed_gpt_read) {
+                    if !gpt_reported {
+                        eprintln!(
+                            "AOSP PCI block evidence: 0000:00:{:02x}.0 completed read at LBA {} ({} sectors) includes exact GPT LBA 1 from read-only backing",
+                            virtio_pci::AOSP_SYSTEM_SLOT, read.first_lba, read.sector_count
+                        );
+                        gpt_reported = true;
+                    }
+                }
+                // A built-in driver can read the partition table before PID 1.
+                // Neither event proves a mount; require both regardless of order.
+                if goal == Goal::AospPciGpt && aosp_reported && gpt_reported {
+                    return Ok(());
+                }
+                if goal == Goal::AospPciGpt && log.panic {
+                    return Err(invalid(format!(
+                        "guest kernel panicked before both AOSP PCI proofs (init={aosp_reported}, GPT={gpt_reported})"
+                    )));
+                }
             }
         }
         Err(invalid(format!("KVM exit budget exhausted before {}", goal.description())))
@@ -782,6 +834,16 @@ mod tests {
         assert!(a.contains("androidboot.hardware=android_agent_native") && !l.contains("androidboot"));
         assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospFirstStage).is_ok());
     }
+    #[test]
+    fn stock_aosp_has_pci_ranchu_arguments_without_security_overrides() {
+        let cmd = std::str::from_utf8(Goal::AospPciGpt.cmdline()).unwrap();
+        assert!(cmd.contains("pci=conf1,nomsi") && cmd.contains("androidboot.hardware=ranchu"));
+        assert!(cmd.contains("8250.nr_uarts=1") && cmd.contains("clocksource=pit"));
+        assert!(!cmd.contains("virtio_mmio") && !cmd.contains("pci=off"));
+        assert!(!cmd.contains("verity") && !cmd.contains("vbmeta") && !cmd.contains("selinux"));
+        assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospPciGpt).is_ok());
+    }
+
     #[test]
     fn storage_holdout_never_marks_success() {
         let mut d = Devices { storage_goal: true, ..Devices::default() };
