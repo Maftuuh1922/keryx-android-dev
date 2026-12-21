@@ -19,3 +19,13 @@ Target uji ini **AOSP Android 17 x86-64**, bukan AOSPA. Kernel dan ramdisk resmi
 [Sumber AOSP `FirstStageMain`](https://android.googlesource.com/platform/system/core/+/refs/heads/main/init/first_stage_init.cpp) menyiapkan logging kernel lalu mengeluarkan `init first stage started!` dari proses Android, sebelum upaya mount sistem tahap pertama. [Protokol boot Linux x86](https://docs.kernel.org/arch/x86/boot.html) menentukan cara pemuat menyerahkan kernel dan initramfs. Bukti lulus adalah **pesan asli tersebut pada log serial guest dari mesin Rust/KVM**, dengan identitas fixture dan hasil uji tercatat. Keberadaan teks di file ELF atau keluaran host yang dibuat sendiri bukan bukti eksekusi guest.
 
 Uji ini sengaja tidak menyediakan disk sistem/vendor. Setelah titik bukti, tahap mount dan tahap lanjut bisa gagal atau berhenti karena partisi guest tidak ada. Jangan melewati SELinux atau Verified Boot untuk mengubah hasil. Marker belum membuktikan Android selesai boot, muncul Home/GPU, APK berjalan, atau kompatibilitas AOSPA. Arsip SDK dan komponennya tetap tunduk pada lisensi Google; jangan membundelkannya dengan kode proyek.
+
+## Hasil terverifikasi
+
+[GitHub Actions run 50759552928](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50759552928) lulus pada Linux x86-64 dengan KVM. UART guest mencatat:
+
+```text
+[    0.781389] init: init first stage started!
+```
+
+Angka tersebut adalah timestamp kernel guest pada checkpoint, bukan waktu boot Android sampai siap digunakan. Mount sistem/vendor, second-stage init, framework, Home, input, APK, dan performa Android belum diuji. Tidak ada paket Android baru yang dirilis dari uji ini.
