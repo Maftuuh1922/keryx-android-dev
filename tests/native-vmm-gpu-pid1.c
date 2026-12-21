@@ -2,6 +2,7 @@
 #include <drm.h>
 #include <drm_fourcc.h>
 #include <drm_mode.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -62,14 +63,29 @@ static int drm_card(void) {
     char pci[PATH_MAX];
     if (!sysfs_eq(PCI_SYSFS "/vendor", "0x1af4\n") || !sysfs_eq(PCI_SYSFS "/device", "0x1050\n") ||
         !driver_is(PCI_SYSFS "/driver", "virtio-pci") || !realpath(PCI_SYSFS, pci)) return -1;
-    const size_t prefix = strlen(pci);
+    /* Linux 6.18.69 virtgpu_drv.c uses drm_dev_alloc(..., vdev->dev.parent)
+     * for DMA, so cardN/device is the PCI function, not its VirtIO child.
+     * Verify the child driver independently, then the DRM UAPI and parent. */
+    DIR *children = opendir(PCI_SYSFS);
+    if (!children) return -1;
+    int bound = 0;
+    for (struct dirent *ent; (ent = readdir(children)); ) {
+        const char *name = ent->d_name;
+        if (strncmp(name, "virtio", 6) || !name[6] ||
+            strspn(name + 6, "0123456789") != strlen(name + 6)) continue;
+        char link[PATH_MAX];
+        int count = snprintf(link, sizeof(link), PCI_SYSFS "/%s/driver", name);
+        if (count > 0 && (size_t)count < sizeof(link) && driver_is(link, "virtio_gpu")) {
+            bound = 1;
+            break;
+        }
+    }
+    closedir(children);
+    if (!bound) return -1;
     for (unsigned i = 0; i != 8; ++i) {
         char sysfs[128], device[PATH_MAX];
         snprintf(sysfs, sizeof(sysfs), "/sys/class/drm/card%u/device", i);
-        if (!realpath(sysfs, device) || strncmp(device, pci, prefix) || device[prefix] != '/' ||
-            strncmp(device + prefix + 1, "virtio", 6)) continue;
-        snprintf(sysfs, sizeof(sysfs), "/sys/class/drm/card%u/device/driver", i);
-        if (!driver_is(sysfs, "virtio_gpu")) continue;
+        if (!realpath(sysfs, device) || strcmp(device, pci)) continue;
         char node[40], name[64] = {0};
         snprintf(node, sizeof(node), "/dev/dri/card%u", i);
         int fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
