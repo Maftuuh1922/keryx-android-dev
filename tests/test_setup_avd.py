@@ -209,6 +209,25 @@ Available packages:
         ])
         self.assertEqual(self.writes(), [])
 
+    def test_minor_api_is_ranked_and_used_in_exact_avd_package(self):
+        self.env['PACKAGES'] += '''
+  system-images;android-37.0;default;x86_64 | 1 | AOSP
+  system-images/android-37.2/default/x86_64  1  Android QPR2
+  system-images/android-38.0-ext2/default/x86_64  1  Not a stable API ID
+  system-images/android-39.1-preview/default/x86_64  1  Preview
+'''
+        p = self.cli('', '--plan', '--profile', 'latest', '--image', 'aosp')
+        pkg = 'system-images;android-37.2;default;x86_64'
+        name = 'Keryx_Latest_API37.2_AOSP'
+        self.assertIn('API\t37.2', p.stdout.splitlines())
+        self.assertIn(f'PACKAGE\t{pkg}', p.stdout.splitlines())
+        self.assertIn(f'NAME\t{name}', p.stdout.splitlines())
+        self.accept_in_fixture()
+        p = self.cli('', *self.create_args(package=pkg, name=name), '--confirm')
+        self.assertEqual(p.stdout, f'AVD\t{name}\n')
+        self.assertTrue((self.sdk / 'system-images/android-37.2/default/x86_64/system.img').is_file())
+        self.assertEqual(self.existing.read_text(), f'{name}\n')
+
     def test_interactive_can_create_aosp_lite(self):
         p = self.cli('1\n2\n\nya\n')
         self.assertIn('system-images;android-32;default;x86_64', p.stdout)

@@ -49,10 +49,11 @@ if [[ $action == plan || $action == create ]]; then
   [[ $profile == lite || $profile == latest ]] || fail 'Gunakan --profile lite atau latest.'
   [[ $image_choice == play || $image_choice == aosp ]] || fail 'Gunakan --image play atau aosp.'
 fi
+stable_level='([1-9][0-9]{0,2}(\.(0|[1-9][0-9]{0,2}))?)'
 if [[ $action == create ]]; then
   [[ $confirmed == 1 ]] || fail 'Pembuatan AVD memerlukan konfirmasi eksplisit (--confirm).'
   name_valid "$name"
-  [[ $expected =~ ^system-images\;android-[1-9][0-9]{0,2}\;(default|google_apis_playstore)\;x86_64$ ]] ||
+  [[ $expected =~ ^system-images\;android-$stable_level\;(default|google_apis_playstore)\;x86_64$ ]] ||
     fail 'Gunakan ID --package persis dari hasil --plan.'
 fi
 
@@ -118,25 +119,28 @@ if [[ $image_choice == play ]]; then tag=google_apis_playstore; else tag=default
 packages=$(NO_COLOR=1 TERM=dumb "$sdkmanager" "--sdk_root=$sdk_root" --list --channel=0) ||
   fail 'Gagal membaca katalog SDK. Pastikan Java dan koneksi ke Google tersedia; Command-line Tools baru bisa memerlukan unduhan Android CLI. Lihat https://developer.android.com/tools/sdkmanager'
 
-lowest=0 highest=0 has30=0 in_available=0
-old_row="^[[:space:]]*system-images;android-([1-9][0-9]{0,2});$tag;x86_64[[:space:]]*\\|"
-new_row="^[[:space:]]*system-images/android-([1-9][0-9]{0,2})/$tag/x86_64[[:space:]]+"
+lowest= highest= lite30= lowest_key=0 highest_key=0 lite30_key=0 in_available=0
+old_row="^[[:space:]]*system-images;android-$stable_level;$tag;x86_64[[:space:]]*\\|"
+new_row="^[[:space:]]*system-images/android-$stable_level/$tag/x86_64[[:space:]]+"
 while IFS= read -r line; do
   if [[ ${line,,} =~ ^[[:space:]]*available[[:space:]]+packages: ]]; then in_available=1; continue; fi
   if [[ ${line,,} =~ ^[[:space:]]*(installed[[:space:]]+packages|available[[:space:]]+updates): ]]; then in_available=0; continue; fi
   (( in_available )) || continue
   if [[ $line =~ $old_row || $line =~ $new_row ]]; then
     api=${BASH_REMATCH[1]}
-    if (( api < 28 )); then continue; fi
-    if (( lowest == 0 || api < lowest )); then lowest=$api; fi
-    if (( api > highest )); then highest=$api; fi
-    if (( api == 30 )); then has30=1; fi
+    major=${api%%.*}
+    if (( major < 28 )); then continue; fi
+    key=$((major * 2000))
+    # Sort major, minor, then prefer exact major.0 over major in Latest.
+    if [[ $api == *.* ]]; then key=$((key + ${api#*.} * 2 + 1)); fi
+    if (( lowest_key == 0 || key < lowest_key )); then lowest=$api; lowest_key=$key; fi
+    if (( key > highest_key )); then highest=$api; highest_key=$key; fi
+    if (( major == 30 && (lite30_key == 0 || key < lite30_key) )); then lite30=$api; lite30_key=$key; fi
   fi
 done <<< "$packages"
-(( highest > 0 )) || fail "Tidak ada image $image_choice x86_64 yang cocok di katalog stabil SDK (minimal API 28)."
+[[ -n $highest ]] || fail "Tidak ada image $image_choice x86_64 yang cocok di katalog stabil SDK (minimal API 28)."
 if [[ $profile == lite ]]; then
-  api=$lowest
-  if (( has30 )); then api=30; fi
+  api=${lite30:-$lowest}
   mode=Lite
 else
   api=$highest

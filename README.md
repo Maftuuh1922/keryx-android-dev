@@ -8,25 +8,27 @@
 
 Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Linux. Buka dari menu aplikasi, buat perangkat Lite atau Android versi stabil terbaru, kemudian jalankan. Android tampil di **jendela emulator tersendiri** yang bisa diklik dan dikendalikan seperti ponsel; jendela pengelola bukan tiruan tampilan Android. Mesin emulator dan image Android tetap dari SDK Google, dan Android Studio tidak perlu dibuka setelah SDK siap.
 
-**Kode Rust:** [aplikasi desktop GTK](desktop-app/) · [launcher CLI](rust-cli/). Aplikasi desktop, peluncur, pengelola perangkat, pemasang desktop, dan server MCP menggunakan Rust. Skrip Bash dan MCP Python lama dipertahankan sebagai kompatibilitas, bukan syarat jalur native.
+**Kode native Rust:** [desktop GTK](desktop-app/src/main.rs) · [launcher](rust-cli/src/main.rs) · [provisioning AVD](rust-cli/src/bin/android-agent-provision.rs) · [server MCP](mcp-rust/src/main.rs). Aplikasi desktop, peluncur, pengelola perangkat, pemasang desktop, dan server MCP menggunakan Rust. Skrip Bash dan MCP Python lama dipertahankan sebagai kompatibilitas, bukan syarat jalur native.
 
-## Tampilan asli
+## Tampilan desktop
+
+[![Pengelola perangkat Android Agent for Linux, tampilan desktop native](docs/screenshots/linux-device-manager-v2.png)](docs/screenshots/linux-device-manager-v2.png)
+
+**Mulai dari satu jendela:** jalankan AVD yang sudah ada atau tinjau versi Android dan image sebelum membuat perangkat baru. Informasi SDK/KVM tersedia ketika dibutuhkan. Screenshot di atas adalah kondisi awal sebelum SDK dipasang; pada jendela sempit panel [tersusun satu kolom](docs/screenshots/linux-device-manager-narrow.png).
+
+## Tampilan Android 17
 
 <div align="center">
-  <a href="docs/screenshots/android-home.png"><img src="docs/screenshots/android-home.png" width="225" alt="Layar utama Android 11 AOSP yang benar-benar boot"></a>
-  <a href="docs/screenshots/android-app-drawer.png"><img src="docs/screenshots/android-app-drawer.png" width="225" alt="Daftar aplikasi Android 11 AOSP yang berjalan di emulator"></a>
+  <a href="docs/screenshots/android-17-home.jpg"><img src="docs/screenshots/android-17-home.jpg" width="255" alt="Layar utama Android 17 AOSP di emulator resmi"></a>
+  <a href="docs/screenshots/android-17-app-drawer.jpg"><img src="docs/screenshots/android-17-app-drawer.jpg" width="255" alt="Daftar aplikasi dari Android 17 AOSP yang berjalan di emulator"></a>
 </div>
 
-**Kiri: layar utama Android. Kanan: daftar aplikasi.** Keduanya adalah tangkapan langsung Android 11 AOSP yang berhasil boot dengan KVM pada [uji GitHub Actions](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50745731339). Screenshot ini bukan dari image Google Play, sehingga tidak menampilkan Play Store.
-
-[![Jendela pengelola perangkat Android Agent for Linux](docs/screenshots/linux-device-manager.png)](docs/screenshots/linux-device-manager.png)
-
-**Pengelola perangkat Rust/GTK di Linux:** pilih AVD, tinjau paket, lalu klik **Mulai Android**. Screenshot ini berasal dari uji GUI Linux terpisah; status KVM mengacu pada mesin uji itu.
+**Kiri: Home. Kanan: daftar aplikasi.** Ditangkap dari Android 17 AOSP resmi (image SDK API 37.2) pada [uji GitHub Actions dengan KVM](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50748361177). AOSP tidak menyertakan Play Store. Gunakan image **Google Play** bila butuh GApps; perangkat virtual ini menggunakan Android standar, bukan MIUI atau HyperOS.
 
 <details>
-<summary>Hasil uji terdahulu pada mesin tanpa KVM</summary>
+<summary>Bukti pengujian terdahulu</summary>
 
-Mode normal mengenali image Google Play API 28 tetapi berhenti tanpa KVM. Percobaan perangkat lunak terpisah hanya mencapai layar pembuka, belum Home. [Log uji](docs/cloud-kvm-test.txt) · [Layar pembuka](docs/screenshots/google-play-boot-splash.png).
+[Android 11 AOSP: Home](docs/screenshots/android-home.png) · [Daftar aplikasi](docs/screenshots/android-app-drawer.png) · [Uji Android 11 dengan KVM](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50745731339). Uji Google Play API 28 pada mesin tanpa KVM tidak sampai Home: [log uji](docs/cloud-kvm-test.txt).
 
 </details>
 
@@ -148,7 +150,7 @@ Gunakan serial emulator dengan status `device`. Perintah `install` dan `logs` me
 
 ## Status pengujian
 
-Tes otomatis menggunakan SDK, ADB dan Zenity tiruan untuk menguji peluncur asli, termasuk pilihan profil, filter log, penargetan emulator, dan APK dengan spasi pada nama berkas. Uji KVM dengan AOSP mencapai Home Android dan daftar aplikasi. Login Play Store belum diuji. Screenshot pengelola perangkat menunjukkan aplikasi GTK yang berbeda dari jendela Android.
+Tes otomatis menggunakan SDK, ADB dan Zenity tiruan untuk menguji peluncur asli, termasuk pilihan profil, filter log, penargetan emulator, dan APK dengan spasi pada nama berkas. Uji KVM dengan Android 17 AOSP mencapai Home dan daftar aplikasi. Screenshot di atas memakai image SDK API 37.2. Login Play Store belum diuji. Screenshot pengelola perangkat menunjukkan aplikasi GTK yang berbeda dari jendela Android.
 
 ```bash
 bash -n keryx-android && bash -n setup-avd.sh && bash -n setup-desktop.sh

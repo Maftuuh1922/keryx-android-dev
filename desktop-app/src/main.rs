@@ -11,27 +11,56 @@ use std::{
 };
 
 const CSS: &str = r#"
-window, scrolledwindow, viewport { background:#10151d; color:#ecf2fa; }
-.android-root { background:#10151d; color:#ecf2fa; }
-.eyebrow { color:#9deed1; font-size:11px; font-weight:700; letter-spacing:2px; }
-.title { color:#f4f7fb; font-size:30px; font-weight:800; }
-.subtitle { color:#a4b1c2; font-size:13px; }
-.card { background:#1a222f; border:1px solid #293648; border-radius:15px; padding:16px; }
-.section { color:#ecf2fa; font-size:17px; font-weight:700; }
-.small { color:#aebbd0; font-size:12px; }
-.logline { color:#c5d3e7; font-family:monospace; font-size:11px; }
-button { background-image:none; background-color:#283547; color:#edf3fc; border:none; border-radius:8px; padding:6px 12px; font-weight:700; }
-button:hover { background-color:#334660; }
-button:disabled { background-color:#202a39; color:#7e91a9; }
-button.primary { background-color:#9deed1; color:#142c29; }
-button.primary:hover { background-color:#b8f6df; }
-button.primary:disabled { background-color:#284046; color:#90acae; }
-entry { background:#101a26; border:1px solid #33485e; border-radius:7px; color:#ecf2fa; padding:4px 9px; }
-entry:focus { border-color:#9deed1; }
-checkbutton { color:#dfe8f8; }
-check { background:#182333; border-radius:4px; color:#142721; border:1px solid #5c7087; }
-check:checked { background:#9deed1; }
-button:link, button:visited { color:#9deed1; background:none; padding:4px 8px; }
+window, scrolledwindow, viewport { background:#0d1620; color:#e8f0f4; }
+.AppShell { background:#0d1620; color:#e8f0f4; }
+.BrandMark {
+    background:#8de7c0; color:#102b25; border-radius:10px; min-width:37px; min-height:37px;
+    font-size:12px; font-weight:800; letter-spacing:1px;
+}
+.BrandName { color:#eff9f6; font-size:14px; font-weight:700; }
+.BrandSub { color:#92a7b1; font-size:11px; }
+.HeaderPill {
+    background:#13242d; color:#acd9c8; border:1px solid #253e44;
+    border-radius:14px; padding:4px 10px; font-size:10px; font-weight:700; letter-spacing:1px;
+}
+.HeroKicker { color:#8de7c0; font-size:10px; font-weight:800; letter-spacing:2px; }
+.HeroTitle { color:#f0f8f6; font-size:32px; font-weight:800; }
+.HeroSub { color:#9bb0ba; font-size:13px; }
+.Card {
+    background:#15222c; border:1px solid #263744; border-radius:15px; padding:17px;
+}
+.CardPrimary { background:#15262e; border-color:#2b4248; }
+.CardIndex { color:#8de7c0; font-size:10px; font-weight:800; letter-spacing:1.5px; }
+.CardTitle { color:#eff9f6; font-size:19px; font-weight:800; }
+.CardHint { color:#9bb0ba; font-size:12px; }
+.FieldLabel { color:#bacbd3; font-size:10px; font-weight:700; letter-spacing:1px; }
+.DevicePane { background:#101c26; border:1px solid #29404a; border-radius:10px; padding:13px; }
+.NoteBox { background:#101c26; border:1px solid #2a3d47; border-radius:8px; padding:9px 10px; }
+.Status { color:#cbddd9; font-size:12px; }
+.StatusBox { background:#13212b; border:1px solid #263744; border-radius:10px; padding:10px 12px; }
+.DetailExpander { color:#a1b4bf; font-size:12px; }
+button, combobox button {
+    background-image:none; background-color:#20323e; color:#eaf5f2; border:1px solid #35505a;
+    text-shadow:none; box-shadow:none; border-radius:8px; padding:6px 11px; font-weight:700; min-height:24px;
+}
+button:hover, combobox button:hover { background-color:#29434e; border-color:#456772; }
+button:disabled, combobox button:disabled { background-color:#182932; color:#899fa9; border-color:#283b45; }
+button.Primary { background-color:#8be4bf; color:#122a25; border-color:#8be4bf; }
+button.Primary:hover { background-color:#a4efd0; border-color:#a4efd0; }
+button.Primary:disabled { background-color:#243e43; color:#94aeb0; border-color:#34545a; }
+button.Ghost { background-color:transparent; }
+button.Ghost:hover { background-color:#253b46; }
+combobox arrow { color:#b8d0d2; }
+entry {
+    background:#101c26; color:#eaf5f2; border:1px solid #36505a; border-radius:8px;
+    box-shadow:none; padding:6px 9px; min-height:22px;
+}
+entry:focus { border-color:#8de7c0; }
+checkbutton { color:#d6e5e8; }
+check { background:#14242e; border-radius:4px; color:#112821; border:1px solid #53707a; box-shadow:none; }
+check:checked { background:#8de7c0; }
+button.link, button:link, button:visited { background:transparent; color:#95d9c0; border-color:transparent; }
+button.link label, button:link label, button:visited label { color:#95d9c0;  }
 "#;
 
 struct Ui {
@@ -156,15 +185,19 @@ impl Ui {
                     info.sdk.clone()
                 };
                 text(self.sdk_note, &sdk);
+                let blocked = matches!(info.kvm.as_str(), "missing" | "denied");
+                let sdk_missing = !info.can_create;
                 self.overview.replace(Some(info));
                 if let Some(name) = created {
                     self.status(&format!(
                         "AVD {name} siap. Klik Mulai Android untuk membuka emulator."
                     ));
+                } else if sdk_missing {
+                    self.status("Android SDK belum siap. Lihat bantuan pemasangan di bawah.");
+                } else if blocked {
+                    self.status("KVM belum tersedia. Perangkat boleh dibuat, tetapi emulator belum bisa boot.");
                 } else {
-                    self.status(
-                        "Pemeriksaan selesai. Pilih perangkat atau tinjau pembuatan AVD baru.",
-                    );
+                    self.status("Siap. Pilih perangkat atau tinjau paket untuk membuat AVD baru.");
                 }
                 self.set_mode(Work::Idle);
             }
@@ -343,99 +376,171 @@ unsafe fn row(parent: Widget) -> Widget {
     add(parent, r, false);
     r
 }
-unsafe fn box_card(parent: Widget) -> Widget {
-    let card = gtk_box_new(VERTICAL, 9);
-    style(card, "card");
-    add(parent, card, false);
-    card
+unsafe fn group(outer: Widget, eyebrow: &str, title: &str, hint: &str) {
+    let p = gtk_box_new(VERTICAL, 3);
+    add(outer, p, false);
+    add(p, label(eyebrow, "CardIndex"), false);
+    add(p, label(title, "CardTitle"), false);
+    add(p, label(hint, "CardHint"), false);
 }
+
+unsafe extern "C" fn adapt_columns(_: Widget, allocation: *const Allocation, panels: Widget) {
+    let wide = (*allocation).width >= 780;
+    let direction = if wide { HORIZONTAL } else { VERTICAL };
+    if gtk_orientable_get_orientation(panels) != direction {
+        gtk_orientable_set_orientation(panels, direction);
+        gtk_box_set_homogeneous(panels, wide as Bool);
+    }
+}
+
 unsafe fn run_ui() {
     let w = gtk_window_new(0);
     gtk_window_set_title(w, c("Android Agent for Linux").as_ptr());
     gtk_window_set_icon_name(w, c("io.github.Maftuuh1922.AndroidAgentLinux").as_ptr());
-    gtk_window_set_default_size(w, 780, 708);
+    gtk_window_set_default_size(w, 960, 680);
     gtk_window_set_position(w, 1);
     css(CSS);
+
     let scrolled = gtk_scrolled_window_new(null_mut(), null_mut());
     gtk_scrolled_window_set_policy(scrolled, 2, 1);
     gtk_container_add(w, scrolled);
-    let app = gtk_box_new(VERTICAL, 13);
+    let app = gtk_box_new(VERTICAL, 15);
     gtk_container_add(scrolled, app);
-    style(app, "android-root");
-    margin(app, 22);
+    style(app, "AppShell");
+    margin(app, 24);
+
+    let top = row(app);
+    let mark = gtk_label_new(c("AA").as_ptr());
+    style(mark, "BrandMark");
+    add(top, mark, false);
+    let brand = gtk_box_new(VERTICAL, 1);
+    add(top, brand, true);
+    add(brand, label("Android Agent for Linux", "BrandName"), false);
+    add(brand, label("Pengelola Android SDK", "BrandSub"), false);
+    let tag = label("AVD LOKAL", "HeaderPill");
+    gtk_widget_set_valign(tag, CENTER);
+    gtk_label_set_line_wrap(tag, 0);
+    add(top, tag, false);
+
     let header = gtk_box_new(VERTICAL, 3);
+    gtk_widget_set_margin_top(header, 7);
+    gtk_widget_set_margin_bottom(header, 2);
     add(app, header, false);
-    add(header, label("ANDROID AGENT  •  LINUX", "eyebrow"), false);
-    add(header, label("Pengelola perangkat Android", "title"), false);
+    add(header, label("WORKSPACE", "HeroKicker"), false);
+    add(header, label("Perangkat virtual", "HeroTitle"), false);
     add(
         header,
         label(
-            "Siapkan AVD dan buka Android dari desktop, tanpa menjalankan Android Studio.",
-            "subtitle",
+            "Buat perangkat uji dan buka emulator Android, langsung dari desktop.",
+            "HeroSub",
         ),
         false,
     );
 
-    let device = box_card(app);
-    add(device, label("01  Perangkat virtual", "section"), false);
-    let dev_note = label("Mencari AVD dari Android SDK …", "small");
-    add(device, dev_note, false);
-    let dev_row = row(device);
+    let panels = gtk_box_new(HORIZONTAL, 14);
+    gtk_box_set_homogeneous(panels, 1);
+    connect_responsive(w, adapt_columns, panels);
+    add(app, panels, false);
+
+    let device = gtk_box_new(VERTICAL, 12);
+    gtk_widget_set_size_request(device, 290, -1);
+    style(device, "Card");
+    style(device, "CardPrimary");
+    add(panels, device, true);
+    group(
+        device,
+        "01  •  EMULATOR",
+        "Jalankan Android",
+        "Pilih perangkat yang sudah ada di Android SDK.",
+    );
+    let device_pane = gtk_box_new(VERTICAL, 7);
+    style(device_pane, "DevicePane");
+    add(device, device_pane, false);
+    add(device_pane, label("PILIH PERANGKAT", "FieldLabel"), false);
     let dev = combo(&[]);
     gtk_widget_set_hexpand(dev, 1);
-    add(dev_row, dev, true);
-    let refresh_btn = button("Segarkan");
-    add(dev_row, refresh_btn, false);
-    let actions = row(device);
-    let start_btn = button("Mulai Android");
-    style(start_btn, "primary");
-    add(actions, start_btn, false);
-    let stop_btn = button("Hentikan");
-    add(actions, stop_btn, false);
-    let lite = gtk_check_button_new_with_label(c("Alokasi Lite saat menjalankan").as_ptr());
-    add(actions, lite, false);
+    add(device_pane, dev, false);
+    let dev_note = label("Mencari AVD dari Android SDK …", "CardHint");
+    add(device, dev_note, false);
 
-    let setup = box_card(app);
-    add(setup, label("02  Buat perangkat", "section"), false);
+    let lite = gtk_check_button_new_with_label(c("Alokasi Lite saat menjalankan").as_ptr());
+    add(device, lite, false);
     add(
-        setup,
-        label(
-            "Pilih versi dan image. Paket hanya diunduh setelah dikonfirmasi.",
-            "small",
-        ),
+        device,
+        label("Batasi emulator ke 2 CPU virtual dan RAM 2 GB.", "CardHint"),
         false,
     );
-    let fields = row(setup);
-    let profile = combo(&["Lite · perangkat ringan", "Terbaru · API stabil"]);
-    add(fields, profile, true);
+
+    let spacer = gtk_box_new(VERTICAL, 0);
+    add(device, spacer, true);
+    let actions = row(device);
+    let start_btn = button("Mulai Android");
+    style(start_btn, "Primary");
+    add(actions, start_btn, true);
+    let stop_btn = button("Hentikan");
+    style(stop_btn, "Ghost");
+    add(actions, stop_btn, false);
+    let refresh_btn = button("Segarkan");
+    style(refresh_btn, "Ghost");
+    add(actions, refresh_btn, false);
+
+    let setup = gtk_box_new(VERTICAL, 9);
+    gtk_widget_set_size_request(setup, 290, -1);
+    style(setup, "Card");
+    add(panels, setup, true);
+    group(
+        setup,
+        "02  •  KONFIGURASI",
+        "Buat perangkat baru",
+        "Tinjau versi Android sebelum mengunduh paket SDK.",
+    );
+    let fields = gtk_box_new(VERTICAL, 4);
+    add(setup, fields, false);
+    add(fields, label("PROFIL ANDROID", "FieldLabel"), false);
+    let profile = combo(&["Lite · untuk laptop spek rendah", "Terbaru · API stabil"]);
+    add(fields, profile, false);
+    let services = label("LAYANAN GOOGLE", "FieldLabel");
+    gtk_widget_set_margin_top(services, 4);
+    add(fields, services, false);
     let image = combo(&["Google Play · dengan GApps", "AOSP · tanpa layanan Google"]);
-    add(fields, image, true);
+    add(fields, image, false);
+    let nl = label("NAMA PERANGKAT", "FieldLabel");
+    gtk_widget_set_margin_top(nl, 4);
+    add(fields, nl, false);
     let name = gtk_entry_new();
-    gtk_entry_set_placeholder_text(name, c("Nama AVD akan diisi setelah ditinjau").as_ptr());
+    gtk_entry_set_placeholder_text(name, c("Otomatis setelah paket ditinjau").as_ptr());
     gtk_entry_set_max_length(name, 64);
-    add(setup, name, false);
+    add(fields, name, false);
     let plan_note = label(
         "Belum ada unduhan. Tinjau versi Android dan paket sebelum membuat AVD.",
-        "small",
+        "CardHint",
     );
+    style(plan_note, "NoteBox");
     add(setup, plan_note, false);
     let choices = row(setup);
-    let review_btn = button("Tinjau versi & paket");
-    add(choices, review_btn, false);
+    let review_btn = button("Tinjau paket");
+    add(choices, review_btn, true);
     let create_btn = button("Buat perangkat");
-    style(create_btn, "primary");
+    style(create_btn, "Primary");
     add(choices, create_btn, false);
 
-    let footer = box_card(app);
-    let sdk_note = label("Memeriksa Android SDK …", "small");
-    add(footer, sdk_note, false);
-    let status_row = row(footer);
+    let status_row = row(app);
+    style(status_row, "StatusBox");
     let spinner = gtk_spinner_new();
-    gtk_widget_set_size_request(spinner, 18, 18);
+    gtk_widget_set_size_request(spinner, 14, 14);
     add(status_row, spinner, false);
-    let status = label("Siap.", "logline");
+    let status = label("Siap.", "Status");
     gtk_label_set_selectable(status, 1);
     add(status_row, status, true);
+
+    let details = gtk_expander_new(c("SDK, akselerasi & bantuan").as_ptr());
+    style(details, "DetailExpander");
+    add(app, details, false);
+    let footer = gtk_box_new(VERTICAL, 2);
+    gtk_widget_set_margin_top(footer, 5);
+    gtk_container_add(details, footer);
+    let sdk_note = label("Memeriksa Android SDK …", "CardHint");
+    add(footer, sdk_note, false);
     let lk = row(footer);
     for (url, title) in [
         (SDK_GUIDE, "Pasang SDK"),
@@ -493,6 +598,7 @@ unsafe fn run_ui() {
     gtk_main();
     g_source_remove(ticker);
 }
+
 fn main() {
     unsafe {
         if gtk_init_check(null_mut(), null_mut()) == 0 {

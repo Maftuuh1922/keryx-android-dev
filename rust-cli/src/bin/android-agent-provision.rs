@@ -2,6 +2,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{CString, OsString};
+use std::fmt::{self, Display};
 use std::fs;
 use std::io::{self, Write};
 use std::os::raw::{c_char, c_int, c_uint};
@@ -176,26 +177,67 @@ fn validate_name(name: &str) -> AppResult<()> {
     }
 }
 
-fn package_api(id: &str, delimiter: char, image: Image) -> Option<u16> {
+/// The SDK may spell the base level as either a major only or `major.0`.
+/// Keep that distinction for the exact package ID, but order it after the
+/// major-only form and before any positive minor release.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ApiLevel {
+    major: u16,
+    minor: Option<u16>,
+}
+
+impl ApiLevel {
+    fn parse(spelling: &str) -> Option<Self> {
+        fn component(digits: &str) -> Option<u16> {
+            if digits.is_empty()
+                || digits.len() > 3
+                || (digits.len() > 1 && digits.starts_with('0'))
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            digits.parse().ok()
+        }
+        let (major, minor) = spelling
+            .split_once('.')
+            .map_or((spelling, None), |(major, minor)| (major, Some(minor)));
+        let major = component(major)?;
+        if major == 0 {
+            return None;
+        }
+        let minor = match minor {
+            Some(value) => Some(component(value)?),
+            None => None,
+        };
+        Some(Self { major, minor })
+    }
+}
+
+impl Display for ApiLevel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.minor {
+            Some(minor) => write!(formatter, "{}.{minor}", self.major),
+            None => write!(formatter, "{}", self.major),
+        }
+    }
+}
+
+fn package_api(id: &str, delimiter: char, image: Image) -> Option<ApiLevel> {
     let mut fields = id.split(delimiter);
     if fields.next()? != "system-images" {
         return None;
     }
-    let digits = fields.next()?.strip_prefix("android-")?;
-    if digits.is_empty()
-        || digits.len() > 3
-        || digits.starts_with('0')
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || fields.next()? != image.tag()
+    let api = ApiLevel::parse(fields.next()?.strip_prefix("android-")?)?;
+    if fields.next()? != image.tag()
         || fields.next()? != "x86_64"
         || fields.next().is_some()
     {
         return None;
     }
-    digits.parse().ok()
+    Some(api)
 }
 
-fn catalogue_apis(catalogue: &str, image: Image) -> BTreeSet<u16> {
+fn catalogue_apis(catalogue: &str, image: Image) -> BTreeSet<ApiLevel> {
     let mut available = false;
     let mut apis = BTreeSet::new();
     for line in catalogue.lines() {
@@ -222,18 +264,17 @@ fn catalogue_apis(catalogue: &str, image: Image) -> BTreeSet<u16> {
         } else {
             None
         };
-        if let Some(api) = api.filter(|api| *api >= 28) {
+        if let Some(api) = api.filter(|api| api.major >= 28) {
             apis.insert(api);
         }
     }
     apis
 }
 
-fn select_api(catalogue: &str, profile: Profile, image: Image) -> AppResult<u16> {
+fn select_api(catalogue: &str, profile: Profile, image: Image) -> AppResult<ApiLevel> {
     let apis = catalogue_apis(catalogue, image);
     let selected = match profile {
-        Profile::Lite if apis.contains(&30) => Some(&30),
-        Profile::Lite => apis.first(),
+        Profile::Lite => apis.iter().find(|api| api.major == 30).or_else(|| apis.first()),
         Profile::Latest => apis.last(),
     };
     selected.copied().ok_or_else(|| {
@@ -477,7 +518,7 @@ fn run_tool(
 }
 
 struct Plan {
-    api: u16,
+    api: ApiLevel,
     package: String,
     image_dir: PathBuf,
     default_name: String,
@@ -704,24 +745,50 @@ Available Updates:
         assert_eq!(
             catalogue_apis(LIST, Image::Play)
                 .into_iter()
+                .map(|api| api.to_string())
                 .collect::<Vec<_>>(),
-            [28, 30, 36]
+            ["28", "30", "36"]
         );
         assert_eq!(
             catalogue_apis(LIST, Image::Aosp)
                 .into_iter()
+                .map(|api| api.to_string())
                 .collect::<Vec<_>>(),
-            [35]
+            ["35"]
         );
     }
 
     #[test]
     fn lite_prefers_30_and_falls_back_to_lowest() {
-        assert_eq!(select_api(LIST, Profile::Lite, Image::Play), Ok(30));
+        assert_eq!(select_api(LIST, Profile::Lite, Image::Play).unwrap().to_string(), "30");
         let without_30 = LIST.replace("android-30;", "android-27;");
-        assert_eq!(select_api(&without_30, Profile::Lite, Image::Play), Ok(28));
-        assert_eq!(select_api(LIST, Profile::Latest, Image::Play), Ok(36));
+        assert_eq!(select_api(&without_30, Profile::Lite, Image::Play).unwrap().to_string(), "28");
+        assert_eq!(select_api(LIST, Profile::Latest, Image::Play).unwrap().to_string(), "36");
         assert!(select_api("no rows", Profile::Latest, Image::Play).is_err());
+    }
+
+    #[test]
+    fn parses_and_ranks_stable_minor_releases_numerically() {
+        let catalogue = "\
+Available Packages:
+ system-images;android-37;default;x86_64 | 1 | AOSP
+ system-images;android-37.0;default;x86_64 | 1 | AOSP
+ system-images/android-37.2/default/x86_64  1  AOSP
+ system-images/android-37.10/default/x86_64  1  AOSP
+ system-images/android-38.1-preview/default/x86_64  1  Preview
+ system-images/android-38.0-ext2/default/x86_64  1  Ext";
+        let got: Vec<_> = catalogue_apis(catalogue, Image::Aosp)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(got, ["37", "37.0", "37.2", "37.10"]);
+        assert_eq!(
+            select_api(catalogue, Profile::Latest, Image::Aosp).unwrap().to_string(),
+            "37.10",
+        );
+        for bad in ["0.1", "037.2", "37.02", "37.", "37.2.0", "37.2-beta", ".2", "38.0-ext2"] {
+            assert_eq!(ApiLevel::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

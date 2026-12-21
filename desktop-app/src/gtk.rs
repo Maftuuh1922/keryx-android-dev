@@ -7,12 +7,18 @@ pub type Bool = c_int;
 pub const VERTICAL: c_int = 1;
 pub const HORIZONTAL: c_int = 0;
 pub const START: c_int = 1;
+pub const CENTER: c_int = 3;
 
 #[link(name = "libgtk-3.so.0", kind = "dylib", modifiers = "+verbatim")]
 extern "C" {
     pub fn gtk_init_check(argc: *mut c_int, argv: *mut *mut *mut c_char) -> Bool;
     pub fn gtk_main();
     pub fn gtk_main_quit();
+    pub fn gtk_widget_set_valign(widget: Widget, align: c_int);
+    pub fn gtk_expander_new(label: *const c_char) -> Widget;
+    pub fn gtk_orientable_get_orientation(widget: Widget) -> c_int;
+    pub fn gtk_orientable_set_orientation(widget: Widget, orientation: c_int);
+    pub fn gtk_box_set_homogeneous(box_widget: Widget, homogeneous: Bool);
     pub fn gtk_window_new(window_type: c_int) -> Widget;
     pub fn gtk_window_set_default_size(window: Widget, width: c_int, height: c_int);
     pub fn gtk_window_set_title(window: Widget, title: *const c_char);
@@ -194,6 +200,32 @@ pub unsafe fn connect_delete(
         c("delete-event").as_ptr(),
         Some(std::mem::transmute::<
             unsafe extern "C" fn(Widget, Widget, Widget) -> Bool,
+            unsafe extern "C" fn(),
+        >(handler)),
+        data,
+        null_mut(),
+        0,
+    );
+}
+
+#[repr(C)]
+pub struct Allocation {
+    pub x: c_int,
+    pub y: c_int,
+    pub width: c_int,
+    pub height: c_int,
+}
+
+pub unsafe fn connect_responsive(
+    w: Widget,
+    handler: unsafe extern "C" fn(Widget, *const Allocation, Widget),
+    data: Widget,
+) {
+    g_signal_connect_data(
+        w,
+        c("size-allocate").as_ptr(),
+        Some(std::mem::transmute::<
+            unsafe extern "C" fn(Widget, *const Allocation, Widget),
             unsafe extern "C" fn(),
         >(handler)),
         data,

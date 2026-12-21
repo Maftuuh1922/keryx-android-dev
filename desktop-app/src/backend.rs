@@ -19,7 +19,7 @@ type Result<T> = std::result::Result<T, String>;
 pub struct Plan {
     pub profile: &'static str,
     pub image: &'static str,
-    pub api: u16,
+    pub api: String,
     pub package: String,
     pub name: String,
     pub downloads: usize,
@@ -134,11 +134,28 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         .filter_map(|s| s.split_once('\t'))
         .find_map(|(k, v)| if k == key { Some(v) } else { None })
 }
+// Preserve exact stable SDK package spelling, including a dotted minor such as 37.2.
+fn valid_sdk_api(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 3
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    let major = parts.next().unwrap_or_default();
+    valid_part(major)
+        && major != "0"
+        && parts.next().map_or(true, valid_part)
+        && parts.next().is_none()
+}
 fn parse_plan(text: &str, profile: &'static str, image: &'static str) -> Result<Plan> {
     let get = |key| field(text, key).ok_or("Respons perencana tidak lengkap.");
-    let api = get("API")?
-        .parse::<u16>()
-        .map_err(|_| "Versi API tidak valid.")?;
+    let api = get("API")?;
+    if !valid_sdk_api(api) {
+        return Err("Versi API tidak valid.".into());
+    }
+    let api = api.to_owned();
     let package = get("PACKAGE")?.to_owned();
     let variant = match image {
         "play" => "google_apis_playstore",
@@ -380,6 +397,31 @@ impl Drop for Cleanup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accepts_exact_stable_minor_and_rejects_api_injection() {
+        let text = "API\t37.2\nPACKAGE\tsystem-images;android-37.2;google_apis_playstore;x86_64\nNAME\tAndroid_Latest_API37.2";
+        let plan = parse_plan(text, "latest", "play").unwrap();
+        assert_eq!(plan.api, "37.2");
+        assert!(parse_plan(
+            &text.replace("android-37.2", "android-37"),
+            "latest",
+            "play"
+        )
+        .is_err());
+        for bad in [
+            "37.",
+            "37.2.0",
+            "0",
+            "037",
+            "37.02",
+            "37-preview",
+            "../37",
+            "x",
+        ] {
+            assert!(!valid_sdk_api(bad));
+        }
+        assert!(valid_sdk_api("37.0"));
+    }
     #[test]
     fn verifies_aosp_exactly() {
         let base="API\t35\nPACKAGE\tsystem-images;android-35;default;x86_64\nNAME\tKeryx_Latest_API35\nDOWNLOAD\temulator";
