@@ -60,7 +60,7 @@ mkdir -p "$work/gen" "$work/classes" "$work/dex" "$root/build"
   --min-sdk-version 29 --target-sdk-version 35 --version-code 1 --version-name 0.1.0 \
   --java "$work/gen" -o "$work/unsigned.apk" "$work/res.zip"
 mapfile -d '' -t sources < <(find "$root/src" "$work/gen" -type f -name '*.java' -print0 | sort -z)
-javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar" -d "$work/classes" "${sources[@]}"
+javac -encoding UTF-8 --release 8 -classpath "$android_jar" -d "$work/classes" "${sources[@]}"
 jar cf "$work/bytecode.jar" -C "$work/classes" .
 "$bin/d8" --release --min-api 29 --lib "$android_jar" --output "$work/dex" "$work/bytecode.jar"
 (cd -- "$work/dex"; touch -t 200001010000 classes.dex; zip -q -X "$work/unsigned.apk" classes.dex)
