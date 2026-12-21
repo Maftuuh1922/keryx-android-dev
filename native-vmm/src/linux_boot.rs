@@ -617,7 +617,14 @@ impl ConsoleRun {
 impl virtio_gpu_2d::GuestMemory for Mapping {
     fn size(&self)->usize {self.length}
     fn read(&self,addr:usize,out:&mut [u8])->Result<()> {
-        out.copy_from_slice(&self.read_dynamic(addr,out.len())?);
+        if addr.checked_add(out.len()).is_none_or(|end|end>self.length) {
+            return Err(invalid("GPU DMA transfer exceeds registered guest RAM"));
+        }
+        // The generic variable read helper caps each piece at a PIO page.
+        // A valid 2D DMA backing span can cover multiple such pages.
+        for (i,chunk) in out.chunks_mut(MAX_PIO_BYTES).enumerate() {
+            chunk.copy_from_slice(&self.read_dynamic(addr + i*MAX_PIO_BYTES,chunk.len())?);
+        }
         Ok(())
     }
 }
