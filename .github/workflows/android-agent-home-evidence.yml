@@ -1,0 +1,105 @@
+name: Android Agent Home Android 17 evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/android-agent-home-evidence.yml"
+      - ".github/workflows/publish-version.yml"
+      - "release/**"
+      - "desktop-app/**"
+      - "guest-home/**"
+      - "rust-cli/**"
+      - "mcp-rust/**"
+      - "tests/check_guest_home.py"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      AVD_NAME: AndroidAgentHomeEvidence
+      IMAGE: "system-images;android-37.2;default;x86_64"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare isolated Android 17 AOSP AVD with KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-agent-guest-home"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" --list --channel=0 > "$RUNNER_TEMP/android-agent-stable-catalog"
+          awk -v image="$IMAGE" '{ id=$1; sub(/\|$/, "", id); gsub("/", ";", id); if (id==image) found=1 } END { exit !found }' "$RUNNER_TEMP/android-agent-stable-catalog"
+          printf '%s\n' "$IMAGE" | tee evidence/image.txt
+          # Only use the runner's pre-existing Android SDK licence state.
+          "$tools/sdkmanager" --install emulator platform-tools 'platforms;android-35' 'build-tools;35.0.0' "$IMAGE" </dev/null
+          image_directory="$ANDROID_HOME/${IMAGE//;/\/}"
+          test -f "$image_directory/system.img"
+          "$tools/avdmanager" create avd --name "$AVD_NAME" --path "$ANDROID_AVD_HOME/$AVD_NAME.avd" --package "$IMAGE" <<< no
+          config="$ANDROID_AVD_HOME/$AVD_NAME.avd/config.ini"
+          test -f "$config"
+          sed -i -E '/^(hw\.lcd\.(width|height|density)|skin\.(name|path))=/d' "$config"
+          printf 'hw.lcd.width=720\nhw.lcd.height=1600\nhw.lcd.density=320\nskin.name=720x1600\nskin.path=_no_skin\n' >> "$config"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx "$AVD_NAME"
+          "$ANDROID_HOME/emulator/emulator" -accel-check | tee evidence/acceleration.txt
+      - name: Build guest APK and Rust CLI
+        shell: bash
+        env:
+          AGENT_HOME_COMPILE_API: "35"
+          AGENT_HOME_BUILD_TOOLS: "35.0.0"
+        run: |
+          set -euo pipefail
+          bash guest-home/build.sh
+          test -s guest-home/build/android-agent-home.apk
+          cargo build --release --locked --manifest-path rust-cli/Cargo.toml --target-dir rust-cli/target --bin android-agent --bin android-agent-home
+      - name: Verify the new guest Home, drawer, Settings and stock restore on Android 17
+        shell: bash
+        run: |
+          set -euo pipefail
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" start-server
+          ./rust-cli/target/release/android-agent run "$AVD_NAME" --lite --headless --cold --software > evidence/boot.log 2>&1 &
+          emu=$!
+          trap 'kill "$emu" 2>/dev/null || true' EXIT
+          python3 tests/check_guest_home.py "$adb" "$AVD_NAME" ./rust-cli/target/release/android-agent-home guest-home/build/android-agent-home.apk evidence
+      - name: Save Android screenshots and verification log
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-agent-home-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-agent-home-failure-logs
+          path: |
+            evidence/*.txt
+            evidence/*.xml
+            evidence/*.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Save CI-verified APK
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-agent-home-verified-apk
+          path: guest-home/build/android-agent-home.apk
+          if-no-files-found: error
+          retention-days: 7

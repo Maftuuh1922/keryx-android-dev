@@ -3,7 +3,7 @@
   <h1>Android Agent for Linux</h1>
   <p><strong>Buat dan jalankan HP virtual dari aplikasi desktop Linux.</strong></p>
   <p>Rust • Linux x86-64 • Google Play opsional • MCP lokal • MIT</p>
-  <p><a href="#instalasi">Instalasi</a> · <a href="#pakai-untuk-development">Development</a> · <a href="#jika-ada-masalah">Bantuan</a></p>
+  <p><a href="https://github.com/Maftuuh1922/keryx-android-dev/releases">Unduhan</a> · <a href="#instalasi">Instalasi</a> · <a href="#pakai-untuk-development">Development</a> · <a href="#jika-ada-masalah">Bantuan</a></p>
 </div>
 
 Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Linux. Buka dari menu aplikasi, buat perangkat Lite atau Android versi stabil terbaru, kemudian jalankan. Android tampil di **jendela emulator tersendiri** yang bisa diklik dan dikendalikan seperti ponsel; jendela pengelola bukan tiruan tampilan Android. Mesin emulator dan image Android tetap dari SDK Google, dan Android Studio tidak perlu dibuka setelah SDK siap.
@@ -17,6 +17,18 @@ Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Lin
 **Mulai dari satu jendela:** jalankan AVD yang sudah ada atau tinjau versi Android dan image sebelum membuat perangkat baru. Informasi SDK/KVM tersedia ketika dibutuhkan. Screenshot di atas adalah kondisi awal sebelum SDK dipasang; pada jendela sempit panel [tersusun satu kolom](docs/screenshots/linux-device-manager-narrow.png).
 
 ## Tampilan Android 17
+
+### Android Agent Home
+
+Launcher opsional **di dalam emulator**. Mengganti tampilan layar utama, dock, dan daftar aplikasi yang bisa dicari. Aplikasi bawaan yang didukung mendapat ikon baru; aplikasi lain memakai ikon aslinya dalam bingkai yang seragam. Tampilan di dalam Settings dan aplikasi lain tidak diubah.
+
+1. Unduh `android-agent-home.apk` dari [GitHub Releases](https://github.com/Maftuuh1922/keryx-android-dev/releases).
+2. Buka aplikasi desktop, pilih AVD, lalu klik **Mulai Android**. Setelah Android menyala, buka **Tampilan Android opsional → Pilih dan pasang APK…**.
+3. Di jendela Android, pilih **Android Agent Home** sebagai aplikasi layar utama. Untuk kembali, buka **Setelan → Aplikasi → Aplikasi default → Aplikasi layar utama** dan pilih launcher bawaan.
+
+Untuk build sendiri, jalankan `bash guest-home/build.sh` dengan Android SDK Build Tools, SDK Platform dan JDK terpasang. Instal lewat tombol di atas atau gunakan `android-agent-home install --avd NAMA_AVD --apk /path/ke/android-agent-home.apk --confirm --open-settings` dari direktori binari Rust. Pemasangan menargetkan AVD yang cocok, bukan HP fisik, dan tidak mengganti launcher tanpa pilihanmu di Android.
+
+### Android standar (AOSP)
 
 <div align="center">
   <a href="docs/screenshots/android-17-home.jpg"><img src="docs/screenshots/android-17-home.jpg" width="255" alt="Layar utama Android 17 AOSP di emulator resmi"></a>
@@ -36,6 +48,17 @@ Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Lin
 
 ### 1. Pasang aplikasi desktop
 
+Unduh `Android-Agent-for-Linux-Desktop-x86_64.tar.gz` dari [GitHub Releases](https://github.com/Maftuuh1922/keryx-android-dev/releases). Paket prebuilt Linux x86-64 memerlukan GTK 3 dan glibc 2.39 atau lebih baru. Ekstrak paket, masuk ke direktorinya, lalu jalankan sekali:
+
+```bash
+./desktop-app/target/release/android-agent-install install
+```
+
+Kalau versi sebelumnya masih terpasang, jalankan perintah yang sama dengan `uninstall` sebelum memasang versi baru. SDK dan data AVD tetap tersimpan.
+
+<details>
+<summary>Build dari kode sumber</summary>
+
 Gunakan **Linux x86-64** dengan sesi desktop, Rust/Cargo untuk build, dan runtime GTK 3 serta linker sistem. Contoh paket GTK 3: Debian/Ubuntu **libgtk-3-0** atau **libgtk-3-0t64**, Fedora **gtk3**, Arch **gtk3**.
 
 ```bash
@@ -47,6 +70,8 @@ cargo build --release --locked --manifest-path desktop-app/Cargo.toml --target-d
 ```
 
 Setelah instalasi satu kali, cari **Android Agent for Linux** di menu aplikasi. Program terbuka sebagai jendela biasa, bukan terminal. Pemasangan ini untuk akun pengguna saat ini dan tidak memakai sudo. Untuk mencopot aplikasi, jalankan `./desktop-app/target/release/android-agent-install uninstall`; SDK dan semua HP virtual tetap tersimpan.
+
+</details>
 
 ### 2. Siapkan SDK, lalu buat HP virtual
 

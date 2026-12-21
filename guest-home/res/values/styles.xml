@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Android Agent Home</string>
+    <style name="AgentTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">#091218</item>
+        <item name="android:colorAccent">#A7E8D6</item>
+        <item name="android:statusBarColor">#091218</item>
+        <item name="android:navigationBarColor">#091218</item>
+    </style>
+</resources>

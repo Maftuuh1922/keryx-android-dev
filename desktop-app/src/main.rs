@@ -6,6 +6,9 @@ use backend::{Overview, Paths, Plan, Update, ACCEL_GUIDE, CLI_GUIDE, SDK_GUIDE};
 use gtk::*;
 use std::{
     cell::{Cell, RefCell},
+    ffi::{CStr, OsStr},
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
     ptr::null_mut,
     sync::mpsc::{self, Receiver, Sender},
 };
@@ -64,6 +67,9 @@ button.link label, button:link label, button:visited label { color:#95d9c0;  }
 "#;
 
 struct Ui {
+    window: Widget,
+    home: Widget,
+    active_avd: RefCell<Option<String>>,
     dev: Widget,
     dev_note: Widget,
     refresh: Widget,
@@ -96,6 +102,7 @@ enum Work {
     Create,
     Launch,
     Stopping,
+    InstallingHome,
 }
 
 impl Ui {
@@ -114,6 +121,10 @@ impl Ui {
             (idle && selected && self.emulator.borrow().is_none()) as i32,
         );
         gtk_widget_set_sensitive(self.stop, (idle && self.emulator.borrow().is_some()) as i32);
+        gtk_widget_set_sensitive(
+            self.home, (idle && self.active_avd.borrow().is_some()
+                && self.paths.as_ref().is_ok_and(Paths::has_home)) as i32,
+        );
         gtk_widget_set_sensitive(self.review, (idle && can_create) as i32);
         gtk_widget_set_sensitive(self.create, (idle && self.plan.borrow().is_some()) as i32);
         for w in [self.profile, self.image, self.name, self.dev, self.lite] {
@@ -229,6 +240,10 @@ impl Ui {
                 self.inspect();
             }
             Update::Status(s) => self.status(&s),
+            Update::HomeInstalled(message) => {
+                self.set_mode(Work::Idle);
+                self.status(&message);
+            }
             Update::Error(err) => {
                 self.set_mode(Work::Idle);
                 self.status(&err);
@@ -241,6 +256,7 @@ impl Ui {
             }
             Update::EmulatorExited(note) => {
                 self.emulator.replace(None);
+                self.active_avd.replace(None);
                 if matches!(self.mode.get(), Work::Launch | Work::Stopping | Work::Idle) {
                     self.set_mode(Work::Idle);
                     self.status(&note);
@@ -322,6 +338,7 @@ unsafe extern "C" fn start(_: Widget, data: Widget) {
         }
         let (tx, rx) = mpsc::channel();
         u.emulator.replace(Some(tx));
+        u.active_avd.replace(Some(name.clone()));
         u.set_mode(Work::Launch);
         u.status("Menyiapkan jendela Android …");
         backend::launch(
@@ -332,6 +349,37 @@ unsafe extern "C" fn start(_: Widget, data: Widget) {
             rx,
         );
     }
+}
+unsafe extern "C" fn install_home(_: Widget, data: Widget) {
+    let u = ui(data);
+    let Some(avd) = u.active_avd.borrow().clone() else { return; };
+    let Ok(paths) = &u.paths else { return; };
+    let dialog = gtk_file_chooser_native_new(
+        c(&format!("Pasang Android Agent Home pada {avd}")).as_ptr(),
+        u.window, 0, c("Pasang APK").as_ptr(), c("Batal").as_ptr(),
+    );
+    let filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, c("Paket Android (*.apk)").as_ptr());
+    gtk_file_filter_add_pattern(filter, c("*.apk").as_ptr());
+    gtk_file_chooser_add_filter(dialog, filter);
+    let path = if gtk_native_dialog_run(dialog) == -3 {
+        let p = gtk_file_chooser_get_filename(dialog);
+        if p.is_null() { None } else {
+            let path = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(p).to_bytes()));
+            g_free(p.cast());
+            Some(path)
+        }
+    } else { None };
+    gtk_native_dialog_destroy(dialog);
+    g_object_unref(dialog);
+    let Some(path) = path else { return; };
+    if u.mode.get() != Work::Idle || u.active_avd.borrow().as_deref() != Some(avd.as_str()) {
+        u.status("Emulator sudah berhenti atau berubah. Jalankan kembali sebelum memasang APK.");
+        return;
+    }
+    u.set_mode(Work::InstallingHome);
+    u.status(&format!("Memeriksa dan memasang Android Agent Home pada {avd} …"));
+    backend::install_home(paths.clone(), u.channels.0.clone(), avd, path);
 }
 unsafe extern "C" fn stop(_: Widget, data: Widget) {
     let u = ui(data);
@@ -360,8 +408,8 @@ unsafe extern "C" fn tick(data: Widget) -> Bool {
 }
 unsafe extern "C" fn delete_event(_: Widget, _: Widget, data: Widget) -> Bool {
     let u = ui(data);
-    if u.mode.get() == Work::Create {
-        u.status("Pembuatan AVD sedang berjalan. Tunggu sebelum menutup aplikasi.");
+    if matches!(u.mode.get(), Work::Create | Work::InstallingHome) {
+        u.status("Pemasangan sedang berjalan. Tunggu sebelum menutup aplikasi.");
         1
     } else {
         0
@@ -483,6 +531,14 @@ unsafe fn run_ui() {
     let refresh_btn = button("Segarkan");
     style(refresh_btn, "Ghost");
     add(actions, refresh_btn, false);
+    let home_group = gtk_expander_new(c("Tampilan Android opsional").as_ptr());
+    let home_body = gtk_box_new(VERTICAL, 6);
+    gtk_widget_set_margin_top(home_body, 6);
+    gtk_container_add(home_group, home_body);
+    add(device, home_group, false);
+    add(home_body, label("Setelah Android menyala, pilih APK Android Agent Home untuk ikon, dock, dan daftar aplikasi baru.", "CardHint"), false);
+    let home_btn = button("Pilih dan pasang APK…");
+    add(home_body, home_btn, false);
 
     let setup = gtk_box_new(VERTICAL, 9);
     gtk_widget_set_size_request(setup, 290, -1);
@@ -552,6 +608,9 @@ unsafe fn run_ui() {
     }
 
     let state = Box::new(Ui {
+        window: w,
+        home: home_btn,
+        active_avd: RefCell::new(None),
         dev,
         dev_note,
         refresh: refresh_btn,
@@ -585,6 +644,7 @@ unsafe fn run_ui() {
         (create_btn, create),
         (start_btn, start),
         (stop_btn, stop),
+        (home_btn, install_home),
     ] {
         connect(widget, "clicked", handler, data);
     }

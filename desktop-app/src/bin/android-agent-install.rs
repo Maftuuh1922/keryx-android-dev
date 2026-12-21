@@ -6,7 +6,8 @@ use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const ID: &str = "io.github.Maftuuh1922.AndroidAgentLinux";
-const NAMES: [&str; 5] = ["android-agent-desktop", "android-agent", "android-agent-provision", "icon.svg", "launcher.desktop"];
+const LEGACY_NAMES: [&str; 5] = ["android-agent-desktop", "android-agent", "android-agent-provision", "icon.svg", "launcher.desktop"];
+const NAMES: [&str; 6] = ["android-agent-desktop", "android-agent", "android-agent-provision", "icon.svg", "android-agent-home", "launcher.desktop"];
 const MANIFEST: &str = "native-install.manifest";
 
 extern "C" { fn geteuid() -> u32; }
@@ -37,9 +38,9 @@ fn digest(path: &Path) -> io::Result<(u64, u64)> {
     Ok((size, hash))
 }
 
-fn fingerprint(dir: &Path) -> io::Result<String> {
-    let mut record = String::from("Android Agent for Linux/native-1\n");
-    for name in NAMES {
+fn fingerprint(dir: &Path, names: &[&str], version: u8) -> io::Result<String> {
+    let mut record = format!("Android Agent for Linux/native-{version}\n");
+    for name in names {
         let path = dir.join(name);
         if !regular(&path) { return Err(io::Error::new(io::ErrorKind::InvalidData, "Berkas instalasi telah berubah.")); }
         let (count, hash) = digest(&path)?;
@@ -68,6 +69,7 @@ impl Paths {
             "rust-cli/target/release/android-agent",
             "rust-cli/target/release/android-agent-provision",
             "assets/android-agent-linux.svg",
+            "rust-cli/target/release/android-agent-home",
         ];
         for (i, rel) in rels.iter().enumerate() {
             let path = source.join(rel);
@@ -86,9 +88,9 @@ impl Paths {
             }
             let exec = self.dir.join(NAMES[0]);
             let text = format!("[Desktop Entry]\nType=Application\nName=Android Agent for Linux\nComment=Kelola perangkat Android virtual\nExec=\"{}\"\nIcon={ID}\nTerminal=false\nCategories=Development;\nStartupNotify=false\n", exec.display());
-            fs::write(self.dir.join(NAMES[4]), text)?;
-            fs::write(self.dir.join(MANIFEST), fingerprint(&self.dir)?)?;
-            for (target, entry) in [(NAMES[3], &self.icon),(NAMES[4], &self.desktop)] {
+            fs::write(self.dir.join(NAMES[5]), text)?;
+            fs::write(self.dir.join(MANIFEST), fingerprint(&self.dir, &NAMES, 2)?)?;
+            for (target, entry) in [(NAMES[3], &self.icon),(NAMES[5], &self.desktop)] {
                 symlink(self.dir.join(target), entry)?;
                 links.push((target, entry));
             }
@@ -108,15 +110,21 @@ impl Paths {
     fn uninstall(&self) -> Result<(), String> {
         let manifest = self.dir.join(MANIFEST);
         if !fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir()) || !regular(&manifest)
-            || !owned_link(&self.desktop, &self.dir.join(NAMES[4])) || !owned_link(&self.icon, &self.dir.join(NAMES[3])) {
+            || !owned_link(&self.desktop, &self.dir.join(NAMES[5])) || !owned_link(&self.icon, &self.dir.join(NAMES[3])) {
             return Err("Instalasi Rust tidak dikenali. Tidak ada berkas yang dihapus.".into());
         }
-        let current = fingerprint(&self.dir).map_err(|e| e.to_string())?;
-        if fs::read_to_string(&manifest).map_err(|e| e.to_string())? != current {
+        let expected = fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
+        let (names, version) = if expected.starts_with("Android Agent for Linux/native-1\n") {
+            (&LEGACY_NAMES[..], 1)
+        } else {
+            (&NAMES[..], 2)
+        };
+        let current = fingerprint(&self.dir, names, version).map_err(|e| e.to_string())?;
+        if expected != current {
             return Err("Berkas instalasi telah diubah. Tidak ada berkas yang dihapus.".into());
         }
         for path in [&self.desktop,&self.icon] { fs::remove_file(path).map_err(|e| e.to_string())?; }
-        for name in NAMES.into_iter().chain([MANIFEST]) { fs::remove_file(self.dir.join(name)).map_err(|e| e.to_string())?; }
+        for name in names.iter().copied().chain([MANIFEST]) { fs::remove_file(self.dir.join(name)).map_err(|e| e.to_string())?; }
         // Preserve files not created by the installer.
         let _ = fs::remove_dir(&self.dir);
         Ok(())
@@ -166,6 +174,30 @@ mod tests {
         assert!(Paths::from_base(Path::new("/tmp/home with spaces")).is_ok());
         assert!(Paths::from_base(Path::new("/tmp/%f")).is_err());
         assert!(Paths::from_base(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn uninstall_recognizes_both_manifest_versions() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = env::temp_dir().join(format!("android-agent-manifest-{}-{id}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let paths = Paths::from_base(&base).unwrap();
+        fs::create_dir_all(paths.desktop.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.icon.parent().unwrap()).unwrap();
+        for (version, names) in [(1, &LEGACY_NAMES[..]), (2, &NAMES[..])] {
+            fs::create_dir(&paths.dir).unwrap();
+            for name in names {
+                fs::write(paths.dir.join(name), name).unwrap();
+            }
+            fs::write(paths.dir.join(MANIFEST), fingerprint(&paths.dir, names, version).unwrap()).unwrap();
+            symlink(paths.dir.join("launcher.desktop"), &paths.desktop).unwrap();
+            symlink(paths.dir.join("icon.svg"), &paths.icon).unwrap();
+            paths.uninstall().unwrap();
+            assert!(!paths.dir.exists());
+            assert!(absent(&paths.desktop) && absent(&paths.icon));
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

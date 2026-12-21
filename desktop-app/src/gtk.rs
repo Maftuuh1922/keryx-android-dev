@@ -20,6 +20,15 @@ extern "C" {
     pub fn gtk_orientable_set_orientation(widget: Widget, orientation: c_int);
     pub fn gtk_box_set_homogeneous(box_widget: Widget, homogeneous: Bool);
     pub fn gtk_window_new(window_type: c_int) -> Widget;
+    pub fn gtk_file_chooser_native_new(title: *const c_char, parent: Widget, action: c_int,
+        accept: *const c_char, cancel: *const c_char) -> Widget;
+    pub fn gtk_file_chooser_get_filename(chooser: Widget) -> *mut c_char;
+    pub fn gtk_native_dialog_run(dialog: Widget) -> c_int;
+    pub fn gtk_native_dialog_destroy(dialog: Widget);
+    pub fn gtk_file_filter_new() -> Widget;
+    pub fn gtk_file_filter_set_name(filter: Widget, name: *const c_char);
+    pub fn gtk_file_filter_add_pattern(filter: Widget, pattern: *const c_char);
+    pub fn gtk_file_chooser_add_filter(chooser: Widget, filter: Widget);
     pub fn gtk_window_set_default_size(window: Widget, width: c_int, height: c_int);
     pub fn gtk_window_set_title(window: Widget, title: *const c_char);
     pub fn gtk_window_set_icon_name(window: Widget, name: *const c_char);

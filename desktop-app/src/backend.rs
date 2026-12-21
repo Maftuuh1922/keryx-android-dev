@@ -42,6 +42,7 @@ pub enum Update {
     EmulatorExited(String),
     StopRequested,
     StopFailed,
+    HomeInstalled(String),
 }
 #[derive(Clone)]
 pub struct Paths {
@@ -91,6 +92,12 @@ impl Paths {
             }
         }
         Err("Backend Rust belum ditemukan. Pasang paket desktop lengkap, atau letakkan android-agent dan android-agent-provision di sebelah aplikasi ini.".into())
+    }
+    fn home_binary(&self) -> PathBuf {
+        self.emulator_cli.with_file_name("android-agent-home")
+    }
+    pub fn has_home(&self) -> bool {
+        is_executable(&self.home_binary())
     }
     fn setup(&self) -> Command {
         Command::new(&self.provision)
@@ -435,4 +442,20 @@ mod tests {
         }
         assert!(valid_name("Dev_Pixel-35.1"));
     }
+}
+
+pub fn install_home(paths: Paths, sender: Sender<Update>, avd: String, apk: PathBuf) {
+    thread::spawn(move || {
+        let result = output(Command::new(paths.home_binary())
+            .args(["install", "--avd", &avd, "--apk"])
+            .arg(apk)
+            .args(["--confirm", "--open-settings"]));
+        let event = match result {
+            Ok(out) if out.lines().any(|line| line == "SETTINGS" || line.starts_with("SETTINGS\t")) =>
+                Update::HomeInstalled("APK terpasang. Di jendela Android, pilih Android Agent Home sebagai aplikasi layar utama.".into()),
+            Ok(_) => Update::HomeInstalled("APK terpasang. Di Android, buka Setelan → Aplikasi → Aplikasi default → Aplikasi layar utama, lalu pilih Android Agent Home.".into()),
+            Err(error) => Update::Error(error),
+        };
+        let _ = sender.send(event);
+    });
 }
