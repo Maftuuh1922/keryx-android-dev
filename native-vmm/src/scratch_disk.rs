@@ -9,12 +9,14 @@ use std::{
 const SECTOR: u64 = 512;
 const MIN_SCRATCH: u64 = 16 * 1024 * 1024;
 const MAX_SCRATCH: u64 = 512 * 1024 * 1024;
+const MAX_USERDATA: u64 = 8 * 1024 * 1024 * 1024;
 const O_NOFOLLOW: i32 = 0x20_000;
 const O_PATH: i32 = 0x20_0000;
 
 pub struct ScratchDisk {
     file: File,
     size: u64,
+    identity: (u64, u64),
 }
 
 fn bad(message: &'static str) -> io::Error {
@@ -23,14 +25,22 @@ fn bad(message: &'static str) -> io::Error {
 
 impl ScratchDisk {
     pub fn open(path: &Path, stock_identity: (u64, u64)) -> io::Result<Self> {
+        Self::open_bounded(path, stock_identity, MAX_SCRATCH)
+    }
+
+    pub fn open_userdata(path: &Path, stock_identity: (u64, u64)) -> io::Result<Self> {
+        Self::open_bounded(path, stock_identity, MAX_USERDATA)
+    }
+
+    fn open_bounded(path: &Path, stock_identity: (u64, u64), max_size: u64) -> io::Result<Self> {
         // O_PATH pins the candidate without opening any driver's data interface.
         // A final symlink or nonregular object is refused before opening writable.
         let handle = OpenOptions::new()
             .read(true).custom_flags(O_PATH | O_NOFOLLOW).open(path)?;
         let meta = handle.metadata()?;
         let size = meta.len();
-        if !meta.is_file() || size % SECTOR != 0 || !(MIN_SCRATCH..=MAX_SCRATCH).contains(&size) {
-            return Err(bad("scratch must be a sector-aligned regular file of 16 to 512 MiB"));
+        if !meta.is_file() || size % SECTOR != 0 || !(MIN_SCRATCH..=max_size).contains(&size) {
+            return Err(bad("scratch must be a sector-aligned regular file within its role's capacity"));
         }
         if (meta.dev(), meta.ino()) == stock_identity {
             return Err(bad("scratch and stock disk must be different files"));
@@ -41,13 +51,17 @@ impl ScratchDisk {
         let file = OpenOptions::new().read(true).write(true)
             .open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
         let reopened = file.metadata()?;
-        if reopened.len() != size || (reopened.dev(), reopened.ino()) != (meta.dev(), meta.ino()) {
+        let identity = (meta.dev(), meta.ino());
+        if reopened.len() != size || (reopened.dev(), reopened.ino()) != identity
+            || reopened.nlink() != 1 || reopened.mode() & 0o022 != 0 {
             return Err(bad("scratch backing changed while opening"));
         }
-        Ok(Self { file, size })
+        Ok(Self { file, size, identity })
     }
 
     pub fn size(&self) -> u64 { self.size }
+
+    pub fn identity(&self) -> (u64, u64) { self.identity }
 
     fn check(&self, offset: u64, length: usize) -> io::Result<()> {
         let length = u64::try_from(length).map_err(|_| bad("scratch request length overflow"))?;
@@ -138,5 +152,24 @@ mod tests {
         symlink(&path, &symlink_path).unwrap();
         assert!(ScratchDisk::open(&symlink_path, id(&stock)).is_err());
         assert!(ScratchDisk::open(Path::new("/dev/null"), id(&stock)).is_err());
+    }
+
+    #[test]
+    fn userdata_larger_sparse_capacity_is_explicit_and_bounded() {
+        let tmp = Fixture::new();
+        let stock = image(&tmp.0.join("stock.raw"));
+        let path = tmp.0.join("userdata.raw");
+        let backing = image(&path);
+        backing.set_len(MAX_USERDATA).unwrap();
+        assert!(ScratchDisk::open(&path, id(&stock)).is_err());
+        let userdata = ScratchDisk::open_userdata(&path, id(&stock)).unwrap();
+        assert_eq!(userdata.identity(), id(&backing));
+        assert_eq!(userdata.size(), MAX_USERDATA);
+        userdata.write_all_at(MAX_USERDATA - SECTOR, b"userdata").unwrap();
+        let mut check = [0; 8];
+        userdata.read_exact_at(MAX_USERDATA - SECTOR, &mut check).unwrap();
+        assert_eq!(&check, b"userdata");
+        backing.set_len(MAX_USERDATA + SECTOR).unwrap();
+        assert!(ScratchDisk::open_userdata(&path, id(&stock)).is_err());
     }
 }

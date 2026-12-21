@@ -31,6 +31,8 @@ Android Agent native VMM (Linux x86-64)
           Observe stock first-stage AOSP metadata, system, and vendor filesystem mount logs.
   aosp-second-stage-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH
           Observe stock AOSP init reach its second stage, independently of exact mount logs.
+  aosp-data-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
+          Continue stock boot and look for a successful late /data mount via device mapper.
 
 Only the explicit regular scratch image is writable. No complete Android boot,
 network, hardware passthrough, or third-party emulator runtime.";
@@ -116,6 +118,17 @@ fn dual_worker(kernel: &OsStr, initramfs: &OsStr, disk: &OsStr, scratch: &OsStr,
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn dual_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr, _scratch: &OsStr, _mode: &str) -> Result<(), String> {
+    doctor()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr)->Result<(),String> {
+    linux_kvm::arm_deadline(194);
+    linux_kvm::boot_aosp_data_probe(Path::new(k),Path::new(i),Path::new(d),Path::new(m),Path::new(u),Path::new(c))
+        .map_err(|e|e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn data_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr)->Result<(),String> {
     doctor()
 }
 
@@ -217,6 +230,22 @@ fn dual_args(values: &[OsString]) -> Result<(&OsStr,&OsStr,&OsStr,&OsStr), Strin
     Ok((kernel,initramfs,disk,scratch))
 }
 
+fn data_bounded(values: &[OsString]) -> Result<(), String> {
+    let err = || "expected --kernel BZIMAGE --initramfs NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH".to_owned();
+    let [fixed @ .., userdata_flag, userdata, cache_flag, cache] = values else { return Err(err()); };
+    if userdata_flag != "--userdata" || cache_flag != "--cache" { return Err(err()); }
+    let (k,i,d,m) = dual_args(fixed).map_err(|_|err())?;
+    bounded("--internal-aosp-data-probe-worker", &[k,i,d,m,userdata,cache], 196)?;
+    println!("AOSP_FIRST_STAGE_INIT=SEEN");
+    println!("AOSP_PCI_SYSTEM_GPT_READ=PASS");
+    println!("AOSP_PCI_METADATA_IO=SEEN");
+    println!("AOSP_SECOND_STAGE_INIT=SEEN");
+    println!("AOSP_PCI_USERDATA_IO=SEEN");
+    println!("AOSP_DATA_MOUNT=SEEN");
+    println!("AOSP_DATA_PROBE=PASS");
+    Ok(())
+}
+
 fn storage_args(values: &[OsString])->Result<(&OsStr,&OsStr,&OsStr),String>{
     let [kf,kernel,rf,initramfs,df,disk]=values else {
         return Err("expected --kernel BZIMAGE --initramfs NEWC --disk RAW".into());
@@ -260,6 +289,8 @@ fn main() -> process::ExitCode {
         [p,k,i,d,s] if p=="--internal-pci-dual-storage-worker" => dual_worker(k,i,d,s,"linux"),
         [p,k,i,d,s] if p=="--internal-aosp-mount-probe-worker" => dual_worker(k,i,d,s,"mount"),
         [p,k,i,d,s] if p=="--internal-aosp-second-stage-probe-worker" => dual_worker(k,i,d,s,"second"),
+        [p,tail @ ..] if p=="aosp-data-probe" => data_bounded(tail),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" => data_worker(k,i,d,m,u,c),
         _=>Err("unknown command; run --help".into()),
     };
     match answer{

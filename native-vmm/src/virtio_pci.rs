@@ -7,6 +7,10 @@ pub const BASE: u64 = 0xd100_0000;
 pub const SIZE: u64 = 4096;
 pub const METADATA_BASE: u64 = 0xd200_0000;
 pub const METADATA_SLOT: u32 = 6;
+const CACHE_BASE: u64 = 0xd300_0000;
+const CACHE_SLOT: u32 = 4;
+const USERDATA_BASE: u64 = 0xd400_0000;
+pub const USERDATA_SLOT: u32 = 5;
 pub const IRQ: u32 = 5;
 pub const LINUX_SLOT: u32 = 6;
 pub const AOSP_SYSTEM_SLOT: u32 = 3;
@@ -43,6 +47,9 @@ impl Pci {
     pub fn linux() -> Self { Self::new(LINUX_SLOT, BASE) }
     pub fn aosp_system() -> Self { Self::new(AOSP_SYSTEM_SLOT, BASE) }
     pub fn metadata() -> Self { Self::new(METADATA_SLOT, METADATA_BASE) }
+    pub fn cache() -> Self { Self::new(CACHE_SLOT, CACHE_BASE) }
+    pub fn userdata() -> Self { Self::new(USERDATA_SLOT, USERDATA_BASE) }
+    pub fn slot(&self) -> u32 { self.slot }
     fn new(slot: u32, base: u64) -> Self { Self { slot, base, bar_assigned: true, ..Self::default() } }
     pub fn base(&self) -> u64 { self.base }
     pub fn mmio_enabled(&self) -> bool { self.bar_assigned && self.command&COMMAND_MEMORY!=0 }
@@ -105,8 +112,15 @@ impl Pci {
     pub fn ports(&mut self, port: u16, width: usize, out: bool, data: &mut [u8], block: &Block) -> io::Result<bool> {
         self.ports_pair(port,width,out,data,block,None)
     }
+    #[cfg(test)]
     pub fn ports_pair(&mut self, port: u16, width: usize, out: bool, data: &mut [u8],
-        block: &Block, mut other: Option<(&mut Self,&Block)>) -> io::Result<bool>
+        block: &Block, other: Option<(&mut Self,&Block)>) -> io::Result<bool>
+    {
+        let mut items: Vec<_> = other.into_iter().collect();
+        self.ports_many(port,width,out,data,block,&mut items)
+    }
+    pub fn ports_many(&mut self, port: u16, width: usize, out: bool, data: &mut [u8],
+        block: &Block, others: &mut [(&mut Self,&Block)]) -> io::Result<bool>
     {
         if !((ADDRESS..ADDRESS+4).contains(&port) || (DATA..DATA+4).contains(&port)) {return Ok(false);}
         if !matches!(width,1|2|4) || data.len()%width!=0 {
@@ -127,7 +141,7 @@ impl Pci {
                 if !out {word.fill(0xff);}
                 continue;
             };
-            if let Some((scratch, storage)) = other.as_mut().filter(|(endpoint,_)| endpoint.slot == slot) {
+            if let Some((scratch, storage)) = others.iter_mut().find(|(endpoint,_)| endpoint.slot == slot) {
                 if !out {
                     let cfg=scratch.config(slot,storage);
                     word.copy_from_slice(&cfg[offset..offset+width]);
@@ -300,6 +314,29 @@ mod tests {
         assert!(!p.mmio_enabled());
         cfg(&mut p,&b,3,4,Some(6));
         assert!(p.mmio_enabled());
+    }
+
+    #[test]
+    fn android_has_four_independent_pci_storage_slots() {
+        let mut system = Pci::aosp_system();
+        let (mut cache,mut data,mut meta) = (Pci::cache(),Pci::userdata(),Pci::metadata());
+        let disk = Block::new(vec![0;512]);
+        let mut others = [(&mut cache,&disk),(&mut data,&disk),(&mut meta,&disk)];
+        let mut cfg = |slot:u32, off:u32, write:Option<u32>| {
+            let mut addr=(0x8000_0000|(slot<<11)|off).to_le_bytes();
+            system.ports_many(0xcf8,4,true,&mut addr,&disk,&mut others).unwrap();
+            let mut v=write.unwrap_or(0).to_le_bytes();
+            system.ports_many(0xcfc,4,write.is_some(),&mut v,&disk,&mut others).unwrap();
+            u32::from_le_bytes(v)
+        };
+        for (slot,base) in [(3,BASE),(4,CACHE_BASE),(5,USERDATA_BASE),(6,METADATA_BASE)] {
+            assert_eq!(cfg(slot,0,None),0x1042_1af4);
+            assert_eq!(cfg(slot,0x10,None),base as u32);
+        }
+        assert_eq!(cfg(7,0,None),u32::MAX);
+        cfg(5,4,Some(6)); // bus mastering and memory decoding for userdata only
+        assert!(!system.mmio_enabled() && !cache.mmio_enabled() && !meta.mmio_enabled());
+        assert!(data.mmio_enabled());
     }
 
     #[test]

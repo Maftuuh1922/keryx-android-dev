@@ -370,6 +370,21 @@ impl Device {
         };
         Ok(Self::from_backing(Backing::Scratch(scratch_disk::ScratchDisk::open(path, file.identity())?)))
     }
+    pub fn open_userdata(path: &Path, stock: &Self) -> io::Result<Self> {
+        let Backing::File(file) = &stock.disk else {
+            return Err(invalid("userdata requires a pinned read-only stock file"));
+        };
+        let mut device = Self::from_backing(Backing::Scratch(
+            scratch_disk::ScratchDisk::open_userdata(path, file.identity())?));
+        device.mount_limits = true; // advertise the same bounded larger requests on userdata
+        Ok(device)
+    }
+    pub fn pinned_scratch_identity(&self) -> Option<(u64,u64)> {
+        match &self.disk {
+            Backing::Scratch(file) => Some(file.identity()),
+            _ => None,
+        }
+    }
     fn features(&self) -> u64 {
         let mut value = VERSION_1 |
             if matches!(&self.disk, Backing::Scratch(_)) { FEATURE_FLUSH } else { FEATURE_RO };
