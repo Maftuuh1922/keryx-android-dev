@@ -44,7 +44,8 @@ jobs:
           mkdir -p evidence
           adb="$ANDROID_HOME/platform-tools/adb"
           "$adb" start-server
-          bash ./keryx-android run AndroidAgentEvidence --lite --headless --cold --software >evidence/boot.log 2>&1 &
+          cargo build --release --locked --manifest-path rust-cli/Cargo.toml --target-dir rust-cli/target --bin android-agent
+          ./rust-cli/target/release/android-agent run AndroidAgentEvidence --lite --headless --cold --software >evidence/boot.log 2>&1 &
           emu=$!
           trap 'kill "$emu" 2>/dev/null || true' EXIT
           serial=emulator-5554

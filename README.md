@@ -8,7 +8,7 @@
 
 Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Linux. Buka dari menu aplikasi, buat perangkat Lite atau Android versi stabil terbaru, kemudian jalankan. Android tampil di **jendela emulator tersendiri** yang bisa diklik dan dikendalikan seperti ponsel; jendela pengelola bukan tiruan tampilan Android. Mesin emulator dan image Android tetap dari SDK Google, dan Android Studio tidak perlu dibuka setelah SDK siap.
 
-**Kode Rust:** [aplikasi desktop GTK](desktop-app/) · [launcher CLI](rust-cli/). Aplikasi desktop, peluncur, pengelola perangkat, dan pemasang desktop menggunakan Rust. Skrip Bash lama dipertahankan sebagai kompatibilitas, bukan syarat jalur native.
+**Kode Rust:** [aplikasi desktop GTK](desktop-app/) · [launcher CLI](rust-cli/). Aplikasi desktop, peluncur, pengelola perangkat, pemasang desktop, dan server MCP menggunakan Rust. Skrip Bash dan MCP Python lama dipertahankan sebagai kompatibilitas, bukan syarat jalur native.
 
 ## Tampilan asli
 
@@ -136,7 +136,7 @@ Gunakan serial emulator dengan status `device`. Perintah `install` dan `logs` me
 
 ## Uji aplikasi dengan agen (opsional)
 
-[MCP lokal](mcp/README.md) memberi agen alat untuk mencoba UI aplikasi debug pada satu AVD lokal. Alur singkat: buat APK → jalankan AVD dan pasang APK → ambil screenshot → tap atau swipe untuk mencoba skenario → ambil screenshot lagi dan cek Logcat. Pakai AVD tes tanpa akun pribadi dan aktifkan screenshot hanya jika dibutuhkan. Launcher juga tetap berfungsi tanpa MCP.
+[MCP lokal berbasis Rust](mcp-rust/README.md) memberi agen alat untuk mencoba UI aplikasi debug pada satu AVD lokal. Alur singkat: buat APK → jalankan AVD dan pasang APK → ambil screenshot → tap atau swipe untuk mencoba skenario → ambil screenshot lagi dan cek Logcat. Pakai AVD tes tanpa akun pribadi dan aktifkan screenshot hanya jika dibutuhkan. Launcher tetap berfungsi tanpa MCP. Biner MCP berbicara lewat stdio, tidak membuka server web, dan tidak membutuhkan Python.
 
 ## Jika ada masalah
 
@@ -155,6 +155,7 @@ bash -n keryx-android && bash -n setup-avd.sh && bash -n setup-desktop.sh
 python3 -m unittest discover -s tests -v
 cargo test --locked --manifest-path rust-cli/Cargo.toml
 cargo test --locked --manifest-path desktop-app/Cargo.toml
+cargo test --locked --manifest-path mcp-rust/Cargo.toml
 python3 rust-cli/test_contract.py
 ```
 

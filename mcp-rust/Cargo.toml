@@ -1,0 +1,12 @@
+[package]
+name = "android-agent-mcp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+
+[dependencies]
+base64 = "0.23.1"
+rmcp = { version = "=3.13.0", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "process", "io-util", "time", "sync"] }
