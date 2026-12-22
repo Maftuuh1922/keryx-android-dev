@@ -1,0 +1,181 @@
+name: Native Rust VMM Linux Goldfish textured alpha composition
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-goldfish-texture.yml"
+      - "tests/native-vmm-goldfish-fixture.py"
+      - "tests/native-vmm-goldfish-pid1.c"
+      - "tests/native-vmm-goldfish-texture-*"
+      - "tests/extract-goldfish-stock-module.py"
+      - "tests/build-storage-fixture.py"
+      - "render-rust/**"
+      - "native-vmm/Cargo.toml"
+      - "native-vmm/Cargo.lock"
+      - "native-vmm/src/linux_kvm.rs"
+      - "tests/extract-aosp-init-fixture.py"
+      - "tests/inspect-aosp-disk.py"
+      - "native-vmm/src/*acpi*.rs"
+      - "native-vmm/src/*goldfish*.rs"
+      - "native-vmm/src/linux_boot.rs"
+      - "native-vmm/src/main.rs"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-linux-goldfish-texture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [pattern-a, pattern-b, holdout]
+    env:
+      CARGO_NET_OFFLINE: "true"
+      GOLDFISH_TEXTURE_SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build native Rust VMM and a minimal Linux fixture with the matching stock driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$PWD/evidence-goldfish-texture"
+          mkdir "$evidence"
+          test -c /dev/kvm
+          cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture=$(mktemp -d "$RUNNER_TEMP/native-goldfish-texture.XXXXXXXX")
+          printf 'GOLDFISH_TEXTURE_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          if ! command -v debugfs || ! python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends e2fsprogs liblz4-1
+          fi
+          base=https://dl.google.com/android/repository/sys-img/android
+          get() {
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+              --location --retry 2 --connect-timeout 15 --max-time 360 --max-filesize "$3" \
+              --output "$2" "$base/$1"
+          }
+          exec 3>&2
+          trap 'echo "Pinned kernel/module extraction or stock ABI verification failed." >&3' ERR
+          {
+            get sys-img2-3.xml "$fixture/repository.xml" 8388608
+            get x86_64-37.2_r08.zip "$fixture/aosp.zip" 1122332599
+            timeout --kill-after=5s 175s python3 tests/extract-aosp-init-fixture.py \
+              "$fixture/repository.xml" "$fixture/aosp.zip" "$fixture"
+            timeout --kill-after=5s 175s python3 tests/extract-goldfish-stock-module.py \
+              "$fixture/aosp.zip" "$fixture/goldfish_pipe.ko" > "$evidence/stock-module-receipt.json"
+            python3 tests/native-vmm-goldfish-fixture.py "$fixture" > "$evidence/linux-fixture-receipt.json"
+          } > "$fixture/fixture-build.private.log" 2>&1
+          trap - ERR
+          exec 3>&-
+
+          # Each fresh runner builds only its selected first-party PID 1 and
+          # packages it with the same stock driver whose ABI was verified above.
+          python3 -I - "$fixture" "$PWD/tests" "$GOLDFISH_TEXTURE_SCENARIO" <<'PY' > "$evidence/texture-fixture.json"
+          import hashlib
+          import json
+          from pathlib import Path
+          import runpy
+          import stat
+          import subprocess
+          import sys
+
+          fixture, tests = map(Path, sys.argv[1:3])
+          name = sys.argv[3]
+          number = {"pattern-a": 0, "pattern-b": 1, "holdout": 2}[name]
+          stock = runpy.run_path(str(tests / "native-vmm-goldfish-fixture.py"))
+          driver = stock["official"](fixture / "goldfish_pipe.ko", stock["MODULE_BYTES"], stock["MODULE_SHA"])
+          cpio = runpy.run_path(str(tests / "build-storage-fixture.py"))["cpio_file"]
+          exe = fixture / f"{name}-init"
+          archive = fixture / f"{name}-initramfs.cpio"
+          subprocess.run([
+              "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-static", "-Os", "-s",
+              "-Wl,--build-id=none", f"-DGOLDFISH_TEXTURE_VARIANT={number}", "-o", str(exe),
+              str(tests / "native-vmm-goldfish-texture-pid1.c"),
+          ], check=True, timeout=60)
+          with exe.open("rb") as pid1:
+              init = pid1.read((2 << 20) + 1)
+          assert len(init) <= (2 << 20) and init[:6] == b"\x7fELF\x02\x01" and init[18:20] == b"\x3e\x00"
+          body = b"".join((
+              cpio(1, "dev", stat.S_IFDIR | 0o755),
+              cpio(2, "dev/console", stat.S_IFCHR | 0o600, major=5, minor=1),
+              cpio(3, "dev/null", stat.S_IFCHR | 0o666, major=1, minor=3),
+              cpio(4, "sys", stat.S_IFDIR | 0o755),
+              cpio(5, "modules", stat.S_IFDIR | 0o755),
+              cpio(6, "init", stat.S_IFREG | 0o755, init),
+              cpio(7, "modules/goldfish_pipe.ko", stat.S_IFREG | 0o644, driver),
+              cpio(8, "TRAILER!!!", 0),
+          ))
+          with archive.open("xb") as output:
+              output.write(body)
+          print(json.dumps({"name": name, "variant": number,
+                            "init_sha256": hashlib.sha256(init).hexdigest(),
+                            "initramfs_sha256": hashlib.sha256(body).hexdigest(),
+                            "initramfs_bytes": len(body)}, indent=2))
+          PY
+      - name: Verify the selected texture composition case on a fresh Linux KVM runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$GOLDFISH_TEXTURE_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-goldfish-texture"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          logs=$(mktemp -d "$RUNNER_TEMP/native-goldfish-texture-logs.XXXXXXXX")
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
+          cd "$fixture"
+          variant="$GOLDFISH_TEXTURE_SCENARIO"
+          [[ "$variant" == pattern-a || "$variant" == pattern-b || "$variant" == holdout ]]
+          sha256sum aosp-bzImage goldfish_pipe.ko "$variant-initramfs.cpio" > "$evidence/guest-inputs.sha256"
+          run_guest() (
+            local variant="$1" isolated
+            isolated=$(mktemp -d "$RUNNER_TEMP/native-goldfish-texture-guest.XXXXXXXX") || exit 125
+            cd "$isolated" || exit 125
+            ulimit -f 4096 || exit 125
+            env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 90s \
+              "$binary" goldfish-texture-smoke --kernel "$fixture/aosp-bzImage" \
+              --initramfs "$fixture/$variant-initramfs.cpio" "--$variant" > "$logs/$variant.private.log" 2>&1
+          )
+          guest_status=0
+          run_guest "$variant" || guest_status=$?
+          sha256sum --check --strict "$evidence/guest-inputs.sha256" | tee "$evidence/guest-inputs-unchanged.txt"
+          status=0
+          python3 "$GITHUB_WORKSPACE/tests/native-vmm-goldfish-texture-evidence.py" \
+            --role "$variant" --log "$logs/$variant.private.log" --status "$guest_status" \
+            --output "$evidence/verified-texture-checkpoints.json" || status=$?
+          if [[ -f "$evidence/verified-texture-checkpoints.json" ]]; then
+            sed 's/^/typed proof | /' "$evidence/verified-texture-checkpoints.json"
+          fi
+          if (( status != 0 )); then
+            echo "Linux KVM texture composition or wrong-pixel rejection was not verified. Only typed diagnostics are retained." >&2
+            exit 1
+          fi
+          {
+            echo '### Native Rust renderer independently composed the selected texture pattern'
+            echo "Scenario: $variant; a fresh KVM runner used the matched Goldfish kernel and driver and required two compiled shaders, a linked program, one 2x2 texture upload, an alpha-blended textured draw, all 192 composed RGBA bytes, and the exact role-specific result. The matrix succeeds only when all three independent guest cases pass verification."
+            echo 'Scope: a bounded offscreen Linux fixture. The guest uploaded source texels only; the native Rust renderer generated the larger output from interpolated UVs and alpha blending. No final-frame upload, general EGL/GLES support, Android boot, Android Home, or displayed frame was demonstrated.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save typed texture results
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-linux-goldfish-texture-evidence-${{ matrix.scenario }}
+          path: evidence-goldfish-texture/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save typed texture diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-linux-goldfish-texture-failure-${{ matrix.scenario }}
+          path: evidence-goldfish-texture/
+          if-no-files-found: ignore
+          retention-days: 7

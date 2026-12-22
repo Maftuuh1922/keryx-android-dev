@@ -24,6 +24,7 @@ Android Agent native VMM (Linux x86-64)
           Prove guest reads through modern VirtIO PCI from a bounded read-only file.
   pci-gpu-smoke --kernel BZIMAGE --initramfs NEWC [--output NEW_RGBA]
           Verify a real Linux DRM page flip and exact VirtIO GPU scanout.
+  goldfish-texture-smoke --kernel BZIMAGE --initramfs NEWC --pattern-a|--pattern-b|--holdout
   goldfish-triangle-smoke --kernel BZIMAGE --initramfs NEWC --pattern-a|--pattern-b|--holdout
   goldfish-render-smoke --kernel BZIMAGE --initramfs NEWC --pattern-a|--pattern-b|--holdout
   goldfish-pipe-smoke --kernel BZIMAGE --initramfs NEWC [--holdout]
@@ -262,6 +263,25 @@ fn goldfish_triangle_bounded(values:&[OsString])->Result<(),String> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn goldfish_texture_worker(kernel:&OsStr,initramfs:&OsStr,flag:&OsStr)->Result<(),String> {
+    let pattern=if flag=="--pattern-a" {0} else if flag=="--pattern-b" {1} else if flag=="--holdout" {2} else {return Err("invalid texture fixture pattern".into());};
+    linux_kvm::arm_deadline(64);
+    linux_kvm::boot_goldfish_texture_smoke(Path::new(kernel),Path::new(initramfs),pattern).map_err(|e|e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn goldfish_texture_worker(_kernel:&OsStr,_initramfs:&OsStr,_flag:&OsStr)->Result<(),String> {doctor()}
+
+fn goldfish_texture_bounded(values:&[OsString])->Result<(),String> {
+    let [base @ ..,flag]=values else {return Err("select an explicit texture fixture pattern".into());};
+    if flag!="--pattern-a" && flag!="--pattern-b" && flag!="--holdout" {return Err("invalid texture fixture pattern".into());}
+    let (k,i)=fixture_args(base)?;
+    bounded("--internal-goldfish-texture-smoke-worker",&[k,i,flag.as_os_str()],66)?;
+    if flag=="--holdout" {return Err("Goldfish texture holdout unexpectedly passed".into());}
+    println!("GOLDFISH_TEXTURE_SMOKE=PASS");
+    Ok(())
+}
+
 fn goldfish_bounded(values:&[OsString])->Result<(),String> {
     let (base,holdout)=match values {
         [base @ ..,flag] if flag=="--holdout" => (base,Some(flag.as_os_str())),
@@ -479,6 +499,8 @@ fn main() -> process::ExitCode {
         [p,k,i,d,m,u,c] if p=="--internal-aosp-gpu-probe-worker" =>data_worker(k,i,d,m,u,c,"gpu"),
         [p,tail @ ..] if p=="pci-console-smoke"=>fixture_args(tail).and_then(|(k,i)|console_bounded(k,i)),
         [p,k,i] if p=="--internal-pci-console-smoke-worker"=>console_worker(k,i),
+        [p,tail @ ..] if p=="goldfish-texture-smoke" => goldfish_texture_bounded(tail),
+        [p,k,i,flag] if p=="--internal-goldfish-texture-smoke-worker" => goldfish_texture_worker(k,i,flag),
         [p,tail @ ..] if p=="goldfish-triangle-smoke" => goldfish_triangle_bounded(tail),
         [p,k,i,flag] if p=="--internal-goldfish-triangle-smoke-worker" => goldfish_triangle_worker(k,i,flag),
         [p,tail @ ..] if p=="goldfish-render-smoke" => goldfish_render_bounded(tail),

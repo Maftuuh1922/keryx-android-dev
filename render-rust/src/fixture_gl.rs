@@ -3,7 +3,7 @@
 //! Config 0 is only the fixture's declared RGBA8 offscreen profile. It is not
 //! advertised by the stock host configuration query, which remains unsupported.
 //! Packet reference: https://github.com/google/gfxstream/tree/main/guest
-use crate::{bootstrap, wire, invalid, fixture_triangle as tri};
+use crate::{bootstrap, wire, invalid, fixture_triangle as tri, fixture_texture as tex};
 use std::{collections::BTreeMap, io::{self, Result}};
 
 pub use bootstrap::{OwnerId, PipeId};
@@ -27,6 +27,9 @@ pub struct Progress {
     pub compiled_shaders:u32,
     pub linked_programs:u32,
     pub draws:u32,
+    pub texture_uploads:u32,
+    pub texture_upload_bytes:u32,
+    pub textured_draws:u32,
 }
 
 struct Image { w:usize, h:usize, pixels:Vec<u8> }
@@ -100,13 +103,28 @@ impl Cpu {
         let id=self.binding()?[0];
         self.contexts.get_mut(&id).ok_or_else(||invalid("missing fixture context"))
     }
-    fn triangle(&mut self,op:u32,p:&[u8])->Result<Vec<u8>> {
+    fn triangle(&mut self,op:u32,p:&[u8],textures:bool)->Result<Vec<u8>> {
         use tri::Effect;
-        let (reply,effect)=self.state()?.pipeline.execute(op,p)?;
+        let (reply,effect)=self.state()?.pipeline.execute(op,p,textures)?;
         match effect {
             Effect::None=>{},
             Effect::Compile=>self.progress.compiled_shaders+=1,
             Effect::Link=>self.progress.linked_programs+=1,
+            Effect::Upload(n)=>{
+                self.progress.texture_uploads+=1;
+                self.progress.texture_upload_bytes+=n as u32;
+            }
+            Effect::TexturedDraw(draw)=>{
+                let [context,surface,_]=self.binding()?;
+                let state=&self.contexts[&context];
+                let target=self.surfaces.get_mut(&surface).ok_or_else(||invalid("missing fixture textured draw surface"))?;
+                let img=&mut target.image;
+                if draw.rasterize(&mut img.pixels,img.w,img.h,if state.scissor {state.box_px}else{None})>0 {
+                    target.dirty=true;
+                    self.progress.draws+=1;
+                    self.progress.textured_draws+=1;
+                }
+            }
             Effect::Draw(draw)=>{
                 let [context,surface,_]=self.binding()?;
                 let state=&self.contexts[&context];
@@ -234,7 +252,7 @@ enum Stage { Name, Process, Flags(u8), Render }
 struct Channel {
     owner:OwnerId,
     stage:Stage,
-    buf:[u8;tri::MAX_PACKET],
+    buf:Box<[u8]>,
     triangle_packet:bool,
     used:usize,
     packet_len:usize,
@@ -243,8 +261,11 @@ struct Channel {
     cpu:Cpu,
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Mode { Clear, Triangles, Textures }
+
 pub struct Session {
-    triangles:bool,
+    mode:Mode,
     bootstrap:bootstrap::Session,
     channels:BTreeMap<PipeId,Channel>,
 }
@@ -253,15 +274,19 @@ impl Default for Session {
 }
 impl Session {
     pub fn new()->Self{
-        Self {triangles:false,bootstrap:bootstrap::Session::with_mode(bootstrap::BootstrapMode::ControlDiagnostics),channels:BTreeMap::new()}
+        Self {mode:Mode::Clear,bootstrap:bootstrap::Session::with_mode(bootstrap::BootstrapMode::ControlDiagnostics),channels:BTreeMap::new()}
     }
     pub fn with_triangles()->Self {
-        Self {triangles:true,..Self::new()}
+        Self {mode:Mode::Triangles,..Self::new()}
+    }
+    pub fn with_textures()->Self {
+        Self {mode:Mode::Textures,..Self::new()}
     }
     pub fn create_owner(&mut self)->Result<OwnerId>{self.bootstrap.create_owner().map_err(wire_fault)}
     pub fn open_pipe(&mut self,owner:OwnerId)->Result<PipeId>{
         let id=self.bootstrap.open_pipe(owner).map_err(wire_fault)?;
-        self.channels.insert(id,Channel {owner,stage:Stage::Name,buf:[0;tri::MAX_PACKET],triangle_packet:false,used:0,packet_len:0,ops:0,scope:None,cpu:Cpu::default()});
+        let capacity=if self.mode==Mode::Textures {tex::MAX_PACKET}else{tri::MAX_PACKET};
+        self.channels.insert(id,Channel {owner,stage:Stage::Name,buf:vec![0;capacity].into_boxed_slice(),triangle_packet:false,used:0,packet_len:0,ops:0,scope:None,cpu:Cpu::default()});
         Ok(id)
     }
     pub fn close_owner(&mut self,owner:OwnerId)->bool{
@@ -315,13 +340,15 @@ impl Session {
                             10008|10010|10012|10017=>20,
                             10009|10011|10014|10016|2063|2086|2090=>12,
                             2064|2144=>24, 10023=>40,
-                            _ if self.triangles=>{
+                            _ if self.mode!=Mode::Clear=>{
                                 c.triangle_packet=true;
-                                tri::packet_size(op,n).ok_or_else(||invalid("unsupported triangle fixture opcode or length"))?
+                                let size=tri::packet_size(op,n,self.mode==Mode::Textures);
+                                let size=if self.mode==Mode::Textures {size.or_else(||tex::packet_size(op,n))}else{size};
+                                size.ok_or_else(||invalid("unsupported fixture graphics opcode or length"))?
                             }
                             _=>return Err(invalid("unknown fixture opcode; no pixel upload or EGL support")),
                         };
-                        if n!=c.packet_len{return Err(invalid("invalid fixture packet length"));}
+                        if n!=c.packet_len||n>c.buf.len(){return Err(invalid("invalid fixture packet length"));}
                     }
                     if c.used<8||c.used!=c.packet_len {continue;}
                     if c.ops==MAX_COMMANDS{return Err(invalid("fixture opcode budget exhausted"));}
@@ -334,8 +361,10 @@ impl Session {
                         out
                     }else{
                         if c.scope.is_none(){return Err(invalid("fixture render resource requires a live process binding"));}
-                        if c.triangle_packet {c.cpu.triangle(op,&packet[8..])?}
-                        else {c.cpu.execute(op,&packet[8..])?}
+                        let textures=self.mode==Mode::Textures;
+                        if c.triangle_packet||textures&&matches!(op,2086|2090)&&word(packet,2)==tex::BLEND {
+                            c.cpu.triangle(op,&packet[8..],textures)?
+                        }else {c.cpu.execute(op,&packet[8..])?}
                     };
                     c.used=0;
                     out
@@ -518,7 +547,7 @@ mod tests {
                 else if x<7&&e>84 {[0,255,0,255]}else{[0,0,0,255]}
             })).collect();
             assert_eq!(bytes,expected);
-            assert_eq!(s.diagnostics(id),Some(Progress{clears:1,flushes:1,readbacks:1,compiled_shaders:2,linked_programs:1,draws:1}));
+            assert_eq!(s.diagnostics(id),Some(Progress{clears:1,flushes:1,readbacks:1,compiled_shaders:2,linked_programs:1,draws:1,..Progress::default()}));
             command(&mut s,id,2178,&[0]);
             command(&mut s,id,2078,&[prog]);
             command(&mut s,id,2080,&[v]);
@@ -546,6 +575,137 @@ mod tests {
         let (_,id)=open(&mut old);
         setup(&mut old,id);
         assert!(old.feed(id,&frame(2074,&[0x8b31])).is_err());
+    }
+
+    const TEX_VS:&[u8]=b"attribute vec2 a_pos; attribute vec2 a_uv; varying vec2 v_uv; void main(){gl_Position=vec4(a_pos,0.0,1.0);v_uv=a_uv;}\0";
+    const TEX_FS:&[u8]=b"precision mediump float; varying vec2 v_uv; uniform sampler2D u_tex; void main(){gl_FragColor=texture2D(u_tex,v_uv);}\0";
+    const TEXELS:[u8;16]=[240,40,100,255,40,220,180,128,110,70,250,64,255,160,10,0];
+
+    fn upload(w:u32,h:u32,data:&[u8])->Vec<u8>{
+        let mut p=Vec::new();
+        for arg in [0x0de1u32,0,RGBA,w,h,0,RGBA,UNSIGNED_BYTE,data.len() as u32]{p.extend(arg.to_le_bytes());}
+        p.extend(data);
+        raw(2153,&p)
+    }
+    fn attribute(index:u32,vertices:&[[f32;2]])->Vec<u8>{
+        let mut p=Vec::new();
+        for arg in [index,2,0x1406u32]{p.extend(arg.to_le_bytes());}
+        p.push(0);
+        p.extend(0u32.to_le_bytes());
+        let bytes=(8*vertices.len()) as u32;
+        p.extend(bytes.to_le_bytes());
+        for v in vertices {for x in v {p.extend(x.to_le_bytes());}}
+        p.extend(bytes.to_le_bytes());
+        raw(2249,&p)
+    }
+    fn str_arg(prefix:&[u32],name:&[u8])->Vec<u8>{
+        let mut p=Vec::new();
+        for arg in prefix {p.extend(arg.to_le_bytes());}
+        p.extend((name.len() as u32).to_le_bytes());
+        p.extend(name);
+        p
+    }
+
+    #[test]
+    fn guest_texture_wire_composites_two_actual_frames_from_uv_and_alpha(){
+        for scene in 0..2 {
+            let mut s=Session::with_textures();
+            let (_,id)=open(&mut s);
+            let ctx=val(command(&mut s,id,10008,&[0,0,2]));
+            let surf=val(command(&mut s,id,10010,&[0,8,6]));
+            let out=val(command(&mut s,id,10012,&[8,6,RGBA]));
+            command(&mut s,id,10015,&[surf,out]);
+            assert_eq!(val(command(&mut s,id,10017,&[ctx,surf,surf])),1);
+            let (v,f)=(shader(&mut s,id,0x8b31,TEX_VS,true),shader(&mut s,id,0x8b30,TEX_FS,true));
+            let prog=val(command(&mut s,id,2073,&[]));
+            command(&mut s,id,2049,&[prog,v]);
+            command(&mut s,id,2049,&[prog,f]);
+            for (n,name) in [(0,b"a_pos\0".as_slice()),(1,b"a_uv\0".as_slice())]{
+                s.feed(id,&raw(2050,&str_arg(&[prog,n],name))).unwrap();
+            }
+            command(&mut s,id,2137,&[prog]);
+            assert_eq!(val(command(&mut s,id,2112,&[prog,0x8b82,4])),1);
+            for (n,name) in [(0,b"a_pos\0".as_slice()),(1,b"a_uv\0".as_slice())]{
+                assert_eq!(val(s.feed(id,&raw(2105,&str_arg(&[prog],name))).unwrap()),n);
+            }
+            assert_eq!(val(s.feed(id,&raw(2124,&str_arg(&[prog],b"u_tex\0"))).unwrap()),0);
+            assert_eq!(val(s.feed(id,&raw(2124,&str_arg(&[prog],b"bogus\0"))).unwrap()),u32::MAX);
+            command(&mut s,id,2178,&[prog]);
+            command(&mut s,id,2161,&[0,0]);
+            command(&mut s,id,2048,&[0x84c0]);
+            let texture=val(command(&mut s,id,2101,&[1,4]));
+            command(&mut s,id,2054,&[0x0de1,texture]);
+            for (p,v) in [(0x2800,0x2600),(0x2801,0x2600),(0x2802,0x812f),(0x2803,0x812f)]{
+                command(&mut s,id,2156,&[0x0de1,p,v]);
+            }
+            for bytes in upload(2,2,&TEXELS).chunks(3){assert!(s.feed(id,bytes).unwrap().is_empty());}
+            command(&mut s,id,2090,&[tex::BLEND]);
+            command(&mut s,id,2059,&[0x0302,0x0303,1,0x0303]);
+            let w=1f32.to_bits();
+            let white=if scene==0 {0}else{w};
+            command(&mut s,id,2064,&[white,white,w,w]);
+            command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+            command(&mut s,id,2189,&[0,0,8,6]);
+            command(&mut s,id,2091,&[0]);
+            command(&mut s,id,2091,&[1]);
+            let mut vertices=[[-1.,-1.],[1.,-1.],[1.,1.],[-1.,-1.],[1.,1.],[-1.,1.]];
+            if scene==1{vertices.swap(1,2);vertices.swap(4,5);} // exercise opposite winding, with paired UVs
+            let uv=vertices.map(|[x,y]|[if scene==0 {(x+1.)/2.}else{(1.-x)/2.},(y+1.)/2.]);
+            for (i,a) in [(0,&vertices),(1,&uv)] {
+                for bytes in attribute(i,a).chunks(5){assert!(s.feed(id,bytes).unwrap().is_empty());}
+            }
+            command(&mut s,id,2088,&[4,0,6]);
+            assert_eq!(val(command(&mut s,id,10016,&[surf])),0);
+            let rgba=command(&mut s,id,10023,&[out,0,0,8,6,RGBA,UNSIGNED_BYTE,192]);
+            let table=if scene==0 {
+                [[240,40,100,255],[20,110,217,255],[28,18,254,255],[0,0,255,255]]
+            }else{
+                [[240,40,100,255],[147,237,217,255],[219,209,254,255],[255,255,255,255]]
+            };
+            let expected:Vec<_>=(0..6).flat_map(|y|(0..8).flat_map(move|x|{
+                let tx=usize::from((x>=4)^(scene==1));
+                table[tx+2*usize::from(y>=3)]
+            })).collect();
+            assert_eq!(rgba,expected,"texture scene {scene}");
+            assert_eq!(s.diagnostics(id),Some(Progress {clears:1,flushes:1,readbacks:1,compiled_shaders:2,
+                linked_programs:1,draws:1,texture_uploads:1,texture_upload_bytes:16,textured_draws:1}));
+            command(&mut s,id,2054,&[0x0de1,0]);
+            command(&mut s,id,2081,&[1,4,texture]);
+            command(&mut s,id,2178,&[0]);
+            assert!(s.feed(id,&frame(2054,&[0x0de1,texture])).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_texture_and_cross_varying_fail_closed_without_legacy_changes(){
+        let mut s=Session::with_textures();
+        let (_,id)=open(&mut s);
+        setup(&mut s,id);
+        let v=shader(&mut s,id,0x8b31,TEX_VS,true);
+        let changed=b"precision mediump float; varying vec2 other_uv; uniform sampler2D u_tex; void main(){gl_FragColor=texture2D(u_tex,other_uv);}\0";
+        let f=shader(&mut s,id,0x8b30,changed,true);
+        let altered=b"precision mediump float; varying vec2 v_uv; uniform sampler2D u_tex; void main(){gl_FragColor=texture2D(u_tex,u_tex);}\0";
+        shader(&mut s,id,0x8b30,altered,false);
+        let p=val(command(&mut s,id,2073,&[]));
+        command(&mut s,id,2049,&[p,v]);
+        command(&mut s,id,2049,&[p,f]);
+        command(&mut s,id,2137,&[p]);
+        assert_eq!(val(command(&mut s,id,2112,&[p,0x8b82,4])),0);
+        let t=val(command(&mut s,id,2101,&[1,4]));
+        command(&mut s,id,2054,&[0x0de1,t]);
+        assert!(s.feed(id,&upload(65,2,&TEXELS)).is_err());
+        assert!(s.diagnostics(id).is_none());
+
+        let (_,id)=open(&mut s);
+        setup(&mut s,id);
+        let t=val(command(&mut s,id,2101,&[1,4]));
+        command(&mut s,id,2054,&[0x0de1,t]);
+        assert!(s.feed(id,&upload(3,2,&TEXELS)).is_err());
+
+        let mut legacy=Session::with_triangles();
+        let (_,id)=open(&mut legacy);
+        setup(&mut legacy,id);
+        assert!(legacy.feed(id,&frame(2101,&[1,4])).is_err());
     }
 
 }

@@ -12,6 +12,9 @@ const REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=1\n";
 const HOLDOUT_REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=0\n";
 const RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE=1";
 const HOLDOUT_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE_HOLDOUT=1";
+const TEXTURE_A:&[u8]=b"NATIVE_GOLDFISH_TEXTURE_A=1";
+const TEXTURE_B:&[u8]=b"NATIVE_GOLDFISH_TEXTURE_B=1";
+const TEXTURE_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_TEXTURE_HOLDOUT=1";
 const TRIANGLE_A:&[u8]=b"NATIVE_GOLDFISH_TRIANGLE_A=1";
 const TRIANGLE_B:&[u8]=b"NATIVE_GOLDFISH_TRIANGLE_B=1";
 const TRIANGLE_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_TRIANGLE_HOLDOUT=1";
@@ -77,11 +80,15 @@ impl Run {
     }
 
     pub fn render(pattern:u8)->Self {
-        Self {renderer:Some(RenderFixture::new(pattern,false)),..Self::new(false)}
+        Self {renderer:Some(RenderFixture::new(pattern,0)),..Self::new(false)}
     }
 
     pub fn triangle(pattern:u8)->Self {
-        Self {renderer:Some(RenderFixture::new(pattern,true)),..Self::new(false)}
+        Self {renderer:Some(RenderFixture::new(pattern,1)),..Self::new(false)}
+    }
+
+    pub fn texture(pattern:u8)->Self {
+        Self {renderer:Some(RenderFixture::new(pattern,2)),..Self::new(false)}
     }
 
     pub fn stock() -> Self {
@@ -124,7 +131,8 @@ impl Run {
         if !write && off==goldfish_pipe::REG_VERSION && data==goldfish_pipe::DEVICE_VERSION.to_le_bytes() {
             if let Some(render)=&self.renderer {
                 if !self.negotiated {
-                    if render.triangle {eprintln!("Goldfish triangle driver evidence: driver 4 -> device 2");}
+                    if render.mode==2 {eprintln!("Goldfish texture driver evidence: driver 4 -> device 2");}
+                    else if render.mode==1 {eprintln!("Goldfish triangle driver evidence: driver 4 -> device 2");}
                     else {eprintln!("Goldfish renderer driver evidence: driver 4 -> device 2");}
                 }
             }
@@ -155,7 +163,9 @@ impl Run {
                     return Ok(());
                 }
                 if let Some(render)=&self.renderer {
-                    let pattern=if render.triangle {
+                    let pattern=if render.mode==2 {
+                        match &self.proof[..n] {TEXTURE_A=>0,TEXTURE_B=>1,TEXTURE_HOLDOUT=>2,_=>return Ok(())}
+                    } else if render.mode==1 {
                         match &self.proof[..n] {TRIANGLE_A=>0,TRIANGLE_B=>1,TRIANGLE_HOLDOUT=>2,_=>return Ok(())}
                     } else {match &self.proof[..n] {RENDER_A=>0,RENDER_B=>1,RENDER_HOLDOUT=>2,_=>return Ok(())}};
                     if self.render_receipt.replace(pattern).is_some() {return Err(invalid("duplicate Goldfish renderer guest receipt"));}
@@ -260,7 +270,14 @@ impl Run {
                 return Err(invalid("Goldfish renderer receipt preceded complete real pixel read"));
             }
             if pattern!=render.pattern {return Err(invalid("Goldfish renderer guest receipt differs from selected fixture"));}
-            if render.triangle {
+            if render.mode==2 {
+                eprintln!("Goldfish texture evidence: live PUID, 2 compiled shaders, 1 linked program, 1 texture upload (16 bytes), 1 clear, 1 textured draw, 1 flush, 192 actual RGBA bytes read");
+                let line=match pattern {0=>TEXTURE_A,1=>TEXTURE_B,_=>TEXTURE_HOLDOUT};
+                eprintln!("Goldfish texture guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
+                if pattern==2 {return Err(invalid("Goldfish texture holdout reached guest, but expected pixels differ"));}
+                return Ok(true);
+            }
+            if render.mode==1 {
                 eprintln!("Goldfish triangle evidence: live PUID, 2 compiled shaders, 1 linked program, 1 clear, 1 draw, 1 flush, 192 actual RGBA bytes read");
                 let line=match pattern {0=>TRIANGLE_A,1=>TRIANGLE_B,_=>TRIANGLE_HOLDOUT};
                 eprintln!("Goldfish triangle guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
@@ -303,7 +320,7 @@ struct RenderFixture {
     session:fixture_gl::Session,
     owner:OwnerId,
     pattern:u8,
-    triangle:bool,
+    mode:u8,
     channels:BTreeMap<u32,RendererPipe>,
     complete:bool,
 }
@@ -336,19 +353,48 @@ fn expected_triangle(pattern:u8)->[u8;192] {
     bytes
 }
 
-fn matches_counts(triangle:bool,d:fixture_gl::Progress)->bool {
-    if triangle {
-        d.clears==1 && d.flushes==1 && d.readbacks==1 && d.draws==1 &&
-            d.compiled_shaders==2 && d.linked_programs==1
-    } else {
-        d.clears==2 && d.flushes==1 && d.readbacks==1 && d.draws==0
+// Independent integer oracle: the quad covers the entire 8x6 target.
+// The second pattern mirrors U; Y is bottom-origin for both. Raw source
+// contains just 16 bytes, and is not an uploaded expected output frame.
+fn expected_texture(pattern:u8)->[u8;192] {
+    let source=[[240u32,40,100,255],[40,220,180,128],[110,70,250,64],[255,160,10,0]];
+    let clear=if pattern==1 {[255u32,255,255]} else {[0,0,255]};
+    let mut bytes=[0;192];
+    for y in 0..6 {
+        for x in 0..8 {
+            let mut tx=usize::from(x>=4);
+            if pattern==1 {tx=1-tx;}
+            let ty=usize::from(y>=3);
+            let s=source[2*ty+tx];
+            let a=s[3];
+            let rgba=[((s[0]*a+clear[0]*(255-a)+127)/255) as u8,
+                      ((s[1]*a+clear[1]*(255-a)+127)/255) as u8,
+                      ((s[2]*a+clear[2]*(255-a)+127)/255) as u8,255];
+            bytes[(y*8+x)*4..(y*8+x+1)*4].copy_from_slice(&rgba);
+        }
+    }
+    bytes
+}
+
+fn matches_counts(mode:u8,d:fixture_gl::Progress)->bool {
+    match mode {
+        2=> d.clears==1 && d.flushes==1 && d.readbacks==1 && d.draws==1 &&
+            d.compiled_shaders==2 && d.linked_programs==1 && d.texture_uploads==1 &&
+            d.texture_upload_bytes==16 && d.textured_draws==1,
+        1=> d.clears==1 && d.flushes==1 && d.readbacks==1 && d.draws==1 &&
+            d.compiled_shaders==2 && d.linked_programs==1 && d.texture_uploads==0 && d.textured_draws==0,
+        _=> d.clears==2 && d.flushes==1 && d.readbacks==1 && d.draws==0,
     }
 }
 impl RenderFixture {
-    fn new(pattern:u8,triangle:bool)->Self {
-        let mut session=if triangle {fixture_gl::Session::with_triangles()} else {fixture_gl::Session::new()};
+    fn new(pattern:u8,mode:u8)->Self {
+        let mut session=match mode {
+            2=>fixture_gl::Session::with_textures(),
+            1=>fixture_gl::Session::with_triangles(),
+            _=>fixture_gl::Session::new(),
+        };
         let owner=session.create_owner().expect("new isolated renderer owner");
-        Self {session,owner,pattern,triangle,channels:BTreeMap::new(),complete:false}
+        Self {session,owner,pattern,mode,channels:BTreeMap::new(),complete:false}
     }
     fn receive(&mut self,device:&mut goldfish_pipe::Device,negotiated:bool)->Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -375,7 +421,7 @@ impl RenderFixture {
                 if progress.bytes_read>=end && registered.contains(&puid) &&
                     self.session.bound_puid(c.pipe)==Some(puid) {
                     let d=self.session.diagnostics(c.pipe).ok_or_else(||invalid("renderer fixture diagnostics missing"))?;
-                    if matches_counts(self.triangle,d) {self.complete=true;}
+                    if matches_counts(self.mode,d) {self.complete=true;}
                 }
             }
             // Feed actual guest stream input. Only a decoded real readback can
@@ -398,8 +444,8 @@ impl RenderFixture {
                     if let (Some(old),Some(new))=(before,after) {
                         if new.readbacks>old.readbacks {
                             let puid=self.session.bound_puid(c.pipe).filter(|id|registered.contains(id)).ok_or_else(||invalid("renderer read lacked a consumed live PUID"))?;
-                            let exact=if self.triangle {reply.as_slice()==expected_triangle(self.pattern)} else {reply.as_slice()==expected_scene(self.pattern)};
-                            if c.pixel_end.is_some() || !exact || !matches_counts(self.triangle,new) {
+                            let exact=match self.mode {2=>reply.as_slice()==expected_texture(self.pattern),1=>reply.as_slice()==expected_triangle(self.pattern),_=>reply.as_slice()==expected_scene(self.pattern)};
+                            if c.pixel_end.is_some() || !exact || !matches_counts(self.mode,new) {
                                 return Err(invalid("renderer fixture produced unexpected real pixels or operation counts"));
                             }
                             c.pixel_end=Some((c.written,puid));
@@ -464,6 +510,25 @@ mod tests {
         assert_eq!(a.chunks_exact(4).filter(|p|*p==[255,0,0,255]).count(),15);
         assert_eq!(b.chunks_exact(4).filter(|p|*p==[0,255,0,255]).count(),15);
         assert_eq!(&a[188..192],&[0,0,255,255]);
+    }
+
+    #[test]
+    fn texture_oracle_has_independent_quadrants_and_receipt_is_not_pixel_proof() {
+        let mut run=Run::texture(2);
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_DRIVER=1\n").unwrap();
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_TEXTURE_HOLDOUT=1\n").unwrap();
+        assert_eq!(run.render_receipt,Some(2));
+        assert!(!run.renderer.as_ref().unwrap().complete);
+        let a=expected_texture(0);
+        let b=expected_texture(1);
+        assert_eq!(a,expected_texture(2));
+        assert_ne!(a,b);
+        assert_eq!(&a[0..4],&[240,40,100,255]);
+        assert_eq!(&a[28..32],&[20,110,217,255]);
+        assert_eq!(&a[160..164],&[28,18,254,255]);
+        assert_eq!(&a[188..192],&[0,0,255,255]);
+        assert_eq!(&b[0..4],&[147,237,217,255]);
+        assert_eq!(&b[188..192],&[219,209,254,255]);
     }
 
     #[test]

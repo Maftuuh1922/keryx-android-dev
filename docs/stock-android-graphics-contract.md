@@ -292,3 +292,27 @@ same actual pattern and was rejected with the explicit mismatch.
 All three runners independently verified their exact PIO and exit status.
 The first-party Rust renderer has a genuine small shader IR and triangle
 path, not a general-purpose GLSL compiler or a stock Android EGL backend.
+
+### Positive Linux guest-driven texture and alpha composition
+
+The opt-in `goldfish-texture-smoke` extends the isolated shader fixture
+with a real bounded RGBA8 texture, explicit texture-unit binding, nearest
+sampling with edge clamp, position and UV arrays, and straight-alpha
+source-over. A supported vertex shader passes UVs as a varying; a supported
+fragment shader samples the actual uploaded texture. It uses real guest
+vertex coordinates for two triangles in one draw, not a fixed pixel image.
+
+Each 8×6 scene uploads **only 16 bytes** (a 2×2 RGBA source texture);
+the actual guest readback is 192 bytes. Pattern A uses normal UVs and
+an opaque blue clear; B mirrors U and uses opaque white. Texture alpha
+includes 255, 128, 64 and 0, requiring real blending of sampled colors
+and the previous target, including a fully transparent sample. Host and
+guest independently verify all output bytes. The wrong-byte holdout
+changes only the guest expectation, never the output. The gate also
+requires compiled/linked shader status, one correctly sized upload, one
+clear, one textured draw, one flush and a completed guest DMA read.
+No stock EGL success or general GLES compatibility is claimed.
+
+Texture, uniform, attribute and blend wire formats were checked against
+the [Android17-QPR2 GLES2 encoder](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_enc.cpp)
+and the [GLES 2.0 specification](https://registry.khronos.org/OpenGL/specs/es/2.0/es_full_spec_2.0.pdf).
