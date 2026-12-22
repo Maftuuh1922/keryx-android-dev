@@ -85,10 +85,15 @@ impl StockRequests {
         Ok(result)
     }
     pub fn host_colors()->io::Result<Self>{
-        let session=Session::with_host_color_buffers()?;
+        Self::host_colors_with_session(Session::with_host_color_buffers()?,None)
+    }
+    pub fn host_colors_for_display(profile:DisplayProfile)->io::Result<Self>{
+        Self::host_colors_with_session(Session::with_host_color_buffers_for_display(profile)?,Some(profile))
+    }
+    fn host_colors_with_session(session:Session,display:Option<DisplayProfile>)->io::Result<Self>{
         let es1=session.host_context_es1().expect("live host context mode");
         let es1_error=session.host_context_es1_egl_error().unwrap_or(0);
-        let mut b=Bootstrap::with_session(session,true);b.context_mode=true;b.gles_mode=true;b.color_mode=true;
+        let mut b=Bootstrap::with_session(session,true);b.context_mode=true;b.gles_mode=true;b.color_mode=true;b.display=display;
         eprintln!("AOSP stock EGL driver ES1 pbuffer: verified={es1}");
         eprintln!("AOSP stock EGL driver ES1 error: code={es1_error}");
         eprintln!("AOSP host EGL evidence: real surfaceless driver initialized and pbuffer readback verified");
@@ -117,6 +122,15 @@ impl StockRequests {
                 eprintln!("AOSP stock surface-color diagnostic: bind-requests={} binds={} bind-rejections={} flush-requests={} flushes={} flush-rejections={} flushed-bytes={}",
                     p.surface_bind_requests,p.surface_binds,p.surface_bind_rejections,p.surface_flush_requests,p.surface_flushes,p.surface_flush_rejections,p.driver_bytes);
             }}
+            if let Some(profile)=b.display {
+                let (width,height)=profile.dimensions();
+                let (xdpi,ydpi)=profile.density();
+                eprintln!("AOSP stock framebuffer diagnostic: width={} height={} xdpi={} ydpi={} guest-param-reads={} guest-param-mask={}",width,height,xdpi,ydpi,b.fb_param_reads,b.fb_param_mask);
+            }
+            if let Some(p)=b.session.primary_display_progress() {
+                eprintln!("AOSP stock primary display diagnostic: create-requests={} created-replies={} pose-requests={} pose-replies={} guest-create-reads={} guest-pose-reads={} created={} posed={}",
+                    p.create_requests,p.created_replies,p.pose_requests,p.pose_replies,b.display_create_reads,b.display_pose_reads,p.created,p.posed);
+            }
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }
     }
@@ -171,7 +185,7 @@ impl StockRequests {
 
 // This separate, explicit probe routes real guest writes into the first-party
 // Rust bootstrap state machine. The passive probe above remains reply-free.
-use keryx_render_rust::bootstrap::{BootstrapMode, Session, OwnerId, PipeId};
+use keryx_render_rust::bootstrap::{BootstrapMode, DisplayProfile, Session, OwnerId, PipeId};
 use std::collections::{BTreeSet,VecDeque};
 
 struct Live {
@@ -198,6 +212,8 @@ struct Live {
     gles_pending:VecDeque<(u64,GlesReceipt)>,
     gles_error_read:bool,
     color_pending:VecDeque<(u64,u32)>,
+    fb_param_pending:VecDeque<(u64,i32,i32)>,
+    display_pending:VecDeque<(u64,bool)>,
     ref_handle:Option<u32>,
 
 }
@@ -222,6 +238,11 @@ struct Bootstrap {
     context_mode:bool,
     gles_mode:bool,
     color_mode:bool,
+    display:Option<DisplayProfile>,
+    fb_param_reads:u32,
+    fb_param_mask:u32,
+    display_create_reads:u32,
+    display_pose_reads:u32,
     color_ids_read:BTreeSet<u32>,
     color_receipts:u32,
     color_bound:u32,
@@ -252,7 +273,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,display:None,fb_param_reads:0,fb_param_mask:0,display_create_reads:0,display_pose_reads:0,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -283,7 +304,7 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),gles_pending:VecDeque::new(),gles_error_read:false,color_pending:VecDeque::new(),ref_handle:None,
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),gles_pending:VecDeque::new(),gles_error_read:false,color_pending:VecDeque::new(),fb_param_pending:VecDeque::new(),display_pending:VecDeque::new(),ref_handle:None,
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
@@ -350,6 +371,21 @@ impl Bootstrap {
             // must be consumed on the same channel, not unrelated pipes.
             if self.context_mode && has_extension && has_version {
                 if let Some(puid)=c.verified_binding.filter(|id|consumed_processes.contains(id)) {
+                    // A queued reply is not evidence until all four bytes reach this bound guest.
+                    while c.fb_param_pending.front().is_some_and(|(end,_,_)|progress.bytes_read>=*end) {
+                        let (_,selector,value)=c.fb_param_pending.pop_front().unwrap();
+                        let mask=1u32<<(selector-1);
+                        if self.fb_param_mask&mask==0 {
+                            eprintln!("AOSP stock framebuffer param reply: selector={selector} value={value}");
+                        }
+                        self.fb_param_reads=self.fb_param_reads.saturating_add(1);
+                        self.fb_param_mask|=mask;
+                    }
+                    while c.display_pending.front().is_some_and(|(end,_)|progress.bytes_read>=*end) {
+                        let (_,posed)=c.display_pending.pop_front().unwrap();
+                        if posed {self.display_pose_reads=self.display_pose_reads.saturating_add(1);}
+                        else {self.display_create_reads=self.display_create_reads.saturating_add(1);}
+                    }
                     while c.host_string_pending.front().is_some_and(|(end,_,_,_)|progress.bytes_read>=*end) {
                         let (_,name,capacity,status)=c.host_string_pending.pop_front().unwrap();
                         self.host_string_receipts=self.host_string_receipts.saturating_add(1);
@@ -541,6 +577,27 @@ impl Bootstrap {
                     if self.host && c.kind==SelectorStatus::Opengles && has_extension && has_version &&
                         c.verified_binding.is_some() && c.verified_binding==binding {
                         if let (Some(old),Some(new))=(host_before,host_after) {
+                            if let Some(profile)=self.display {
+                                let selector=new.last_fb_param;
+                                let expected=match selector {
+                                    1=>Some(profile.dimensions().0),2=>Some(profile.dimensions().1),
+                                    3=>Some(profile.density().0),4=>Some(profile.density().1),_=>None,
+                                };
+                                if new.fb_param_replies>old.fb_param_replies &&
+                                    expected.is_some_and(|v|i32::try_from(v)==Ok(new.last_fb_value)) &&
+                                    reply==new.last_fb_value.to_le_bytes() {
+                                    if c.fb_param_pending.len()>=32 {refused=true;break;}
+                                    c.fb_param_pending.push_back((c.queued,selector,new.last_fb_value));
+                                }
+                            }
+                            if self.display.is_some() && reply==[0;4] {
+                                let create=new.display_create_replies>old.display_create_replies;
+                                let pose=new.display_pose_replies>old.display_pose_replies;
+                                if create || pose {
+                                    if create==pose || c.display_pending.len()>=32 {refused=true;break;}
+                                    c.display_pending.push_back((c.queued,pose));
+                                }
+                            }
                             // Record typed string metadata after the reply is queued,
                             // but only emit it when this same guest pipe reads all bytes.
                             if self.context_mode && new.egl_strings>old.egl_strings &&
@@ -657,6 +714,7 @@ impl Bootstrap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("aosp_display_param_tests.rs");
 
 
     struct Ram(Vec<u8>);

@@ -150,3 +150,59 @@ fn stock_mesa_shared_surface_attach_flush_and_rotation(){
     assert!(s.close_color_ref(52));assert!(s.color_buffer_live(b));
     send(&mut s,gl,10011,&[f]);assert!(!s.color_buffer_live(b));assert_eq!(s.color_buffer_progress().unwrap().storage_bytes,0);
 }
+
+#[test]
+fn validate_vm_display_geometry_and_signed_unknown(){
+    for (w,h,x,y) in [(0,480,160,160),(640,0,160,160),(640,480,0,160),(640,480,160,u32::MAX),(u32::MAX,480,160,160)]{
+        assert!(DisplayProfile::new(w,h,x,y).is_err());
+    }
+    let p=DisplayProfile::new(640,480,160,161).unwrap();
+    assert_eq!(p.dimensions(),(640,480));assert_eq!(p.density(),(160,161));
+    for sel in [i32::MIN,0,5,6,7,i32::MAX]{assert_eq!(p.framebuffer_param(sel),-1);}
+}
+
+#[test]
+#[cfg(target_os="linux")]
+#[ignore="stock render channel with actual system EGL and explicit per-VM primary display"]
+fn stock_primary_display_parameters_use_exact_vm_profile(){
+    // A real HWC RenderControl channel does not need a current EGL context to
+    // discover its primary panel. It still requires a valid process lease.
+    fn bound(s:&mut Session)->(PipeId,PipeId){
+        let own=s.create_owner().unwrap();let reg=s.open_pipe(own).unwrap();
+        let mut b=b"pipe:GLProcessPipe\0".to_vec();b.extend(100u32.to_le_bytes());
+        let puid=u64::from_le_bytes(s.feed(reg,&b).unwrap().try_into().unwrap());
+        let p=s.open_pipe(own).unwrap();let mut h=b"pipe:opengles\0".to_vec();h.extend([0;4]);s.feed(p,&h).unwrap();
+        send(s,p,10033,&[puid as u32,(puid>>32)as u32]);(p,reg)
+    }
+    for (w,h,x,y) in [(640,480,160,160),(321,654,182,211)]{
+        let profile=DisplayProfile::new(w,h,x,y).unwrap();
+        let mut s=Session::with_host_color_buffers_for_display(profile).unwrap();let(p,reg)=bound(&mut s);
+        for (sel,expected) in [(4,y as i32),(2,h as i32),(1,w as i32),(3,x as i32),(1,w as i32),(5,-1),(6,-1),(7,-1),(-19,-1)]{
+            let msg=packet(10007,&[sel as u32],&[]);let mut reply=vec![];
+            for chunk in msg.chunks(2){reply.extend(s.feed(p,chunk).unwrap());}
+            assert_eq!(reply,expected.to_le_bytes(),"one signed EGLint and no trailing status");
+        }
+        let e=s.host_egl_diagnostics(p).unwrap();
+        assert_eq!((e.fb_param_replies,e.fb_param_mask,e.last_fb_param,e.last_fb_value),(9,15,-19,-1));
+        let pose=[0,u32::MAX,u32::MAX,w,h,x];
+        assert_eq!(value(&mut s,p,10063,&pose),u32::MAX,"no device creation yet");
+        assert_eq!(value(&mut s,p,10062,&[8]),u32::MAX);
+        assert_eq!(value(&mut s,p,10062,&[0]),0);
+        for (index,bad) in [(0,1),(1,0),(2,2),(3,w+1),(4,h+1),(5,x+1)] {
+            let mut fail=pose;fail[index]=bad;
+            assert_eq!(value(&mut s,p,10063,&fail),u32::MAX);
+        }
+        assert!(!s.primary_display_progress().unwrap().posed);
+        assert_eq!(value(&mut s,p,10063,&pose),0);
+        let e=s.host_egl_diagnostics(p).unwrap();assert_eq!((e.display_create_replies,e.display_pose_replies),(1,1));
+        let(q,_)=bound(&mut s);assert_eq!(value(&mut s,q,10062,&[0]),0);
+        assert_eq!(value(&mut s,q,10063,&pose),0);
+        let d=s.primary_display_progress().unwrap();assert!(d.created&&d.posed);
+        assert_eq!((d.create_requests,d.created_replies,d.pose_requests,d.pose_replies),(3,2,9,2));
+        assert!(s.close_pipe(reg));assert!(s.feed(p,&packet(10007,&[1],&[])).is_err());
+    }
+    let mut no=Session::with_host_color_buffers().unwrap();let(p,_)=bound(&mut no);
+    assert!(no.feed(p,&packet(10007,&[1],&[])).is_err());
+    let mut s=Session::with_host_color_buffers_for_display(DisplayProfile::new(640,480,160,160).unwrap()).unwrap();
+    let(p,_)=bound(&mut s);assert!(s.feed(p,&packet(10007,&[1,2],&[])).is_err(),"wrong request size");
+}

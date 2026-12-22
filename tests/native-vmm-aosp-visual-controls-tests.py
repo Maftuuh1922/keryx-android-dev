@@ -59,6 +59,30 @@ class VisualControls(unittest.TestCase):
             self.assertEqual(diag["stock_surface_color_counter_status"],"invalid_or_ambiguous")
             self.assertIsNone(diag["stock_surface_color_counters"]);self.assertFalse(diag["stock_surface_color_mesa_copy_observed"])
         self.assertEqual(V["surface_diagnostic"](["AOSP guest COM1 diagnostic: "+copied])["stock_surface_color_counter_status"],"absent")
+    def test_fb_query_config_and_guest_receipts_do_not_imply_pixels(self):
+        d=V["framebuffer_diagnostic"];pre=V["FB_PREFIX"];reply=V["FB_REPLY_PREFIX"]
+        profile=pre+"width=640 height=480 xdpi=160 ydpi=160 "
+        end=profile+"guest-param-reads=3 guest-param-mask=3"
+        rs=[reply+"selector=1 value=640",reply+"selector=2 value=480"]
+        self.assertEqual(d([profile+"guest-param-reads=0 guest-param-mask=0"])["stock_framebuffer_guest_read_parameters"],{})
+        self.assertEqual(d(rs+[end])["stock_framebuffer_guest_read_parameters"],{"width":640,"height":480})
+        nobuf=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
+        rc,png,r=run(nobuf+rs+[end,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,r["verified"],r["stock_framebuffer_guest_param_reads"]),(1,False,False,3))
+        for log in ([rs[0],end],rs+[end,end],[end,*rs],rs+[rs[0],end],
+                    [rs[0].replace("640","1"),rs[1],end],rs+[end.replace("reads=3","reads=1")],
+                    rs+[end.replace("mask=3","mask=19")],rs+[end.replace("reads=3","reads=4294967296")],
+                    [reply+"selector=0 value=640",end],rs+["AOSP guest COM1 diagnostic: "+end]):
+            self.assertIsNone(d(log)["stock_framebuffer_guest_param_reads"])
+        self.assertEqual(d(["AOSP guest COM1 diagnostic: "+end,"AOSP stock EGL decoder refused channel: opcode=Some(10007)"])["stock_framebuffer_diagnostic_status"],"absent")
+    def test_primary_create_and_pose_are_not_frames(self):
+        prefix=V["PRIMARY_PREFIX"]
+        row=prefix+"create-requests=1 created-replies=1 pose-requests=2 pose-replies=2 guest-create-reads=1 guest-pose-reads=2 created=true posed=true"
+        nobuf=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
+        rc,png,r=run(nobuf+[row,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,r["verified"],r["stock_primary_display_diagnostic"]["guest-pose-reads"]),(1,False,False,2))
+        for rows in ([row,row],[row+" private"],[row.replace("guest-pose-reads=2","guest-pose-reads=3")],[row.replace("created=true","created=false")]):
+            self.assertIsNone(V["primary_diagnostic"](rows)["stock_primary_display_diagnostic"])
     def test_legacy_control_is_not_an_image_and_does_not_mask_failures(self):
         rc,png,r=run(legacy,"legacy-negative",1)
         self.assertEqual((rc,png,r["negative_control_verified"],r["verified"]),(0,False,True,False))

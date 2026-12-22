@@ -12,6 +12,7 @@ on:
       - "tests/native-vmm-aosp-gpu-evidence.py"
       - "tests/verify-aosp-data-evidence.py"
       - "native-vmm/src/*goldfish*.rs"
+      - "native-vmm/src/aosp_display_param_tests.rs"
       - "native-vmm/src/*render*.rs"
       - "render-rust/**"
       - "native-vmm/Cargo.toml"
@@ -60,6 +61,12 @@ jobs:
             cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target \
               stock_color_refcount_needs_dma_read_and_survives_creator_until_fd_close -- --include-ignored | tee "$tlog"
           grep -Eq '^test ([[:alnum:]_]+::)*stock_color_refcount_needs_dma_read_and_survives_creator_until_fd_close \.\.\. ok$' "$tlog"
+          # 10007 needs all four bytes transferred under a live process lease.
+          dlog=$(mktemp "$RUNNER_TEMP/display-param.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target \
+              stock_display_param_requires_complete_dma_on_live_lease -- --ignored | tee "$dlog"
+          grep -Eq '^test ([[:alnum:]_]+::)*stock_display_param_requires_complete_dma_on_live_lease \.\.\. ok$' "$dlog"
           # This test exercises real Mesa readback/rotation, not an Android screen.
           slog=$(mktemp "$RUNNER_TEMP/surface-color.XXXXXXXX")
           LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \

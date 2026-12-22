@@ -24,6 +24,58 @@ use crate::wire::{self, Entry, Event, Ingress, Request};
 /// The implemented RenderControl protocol ABI, not an EGL/GLES version.
 pub const CONTROL_ABI_VERSION: i32 = 1;
 pub use crate::color_registry::ColorBufferProgress;
+
+/// Immutable per-VM primary scanout geometry, supplied by the device owner.
+/// Physical density is configured for the virtual panel, never read from host EDID.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DisplayProfile { width:u32,height:u32,xdpi:u32,ydpi:u32 }
+impl DisplayProfile {
+    pub fn new(width:u32,height:u32,xdpi:u32,ydpi:u32)->std::io::Result<Self>{
+        if !crate::color_registry::surface_size(width,height)||!(1..=4096).contains(&xdpi)||!(1..=4096).contains(&ydpi){
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"invalid virtual primary panel geometry"));
+        }
+        Ok(Self{width,height,xdpi,ydpi})
+    }
+    pub fn dimensions(self)->(u32,u32){(self.width,self.height)}
+    pub fn density(self)->(u32,u32){(self.xdpi,self.ydpi)}
+    /// QPR2 renderControl_types.h enum. No measured/nominal frame rate or
+    /// swap interval is reported until our backend has an actual timing model.
+    pub fn framebuffer_param(self,selector:i32)->i32{
+        match selector{1=>self.width as i32,2=>self.height as i32,3=>self.xdpi as i32,4=>self.ydpi as i32,_=>-1}
+    }
+}
+/// A host-owned single virtual display. Creation and pose are device state,
+/// not a rendered image. The panel survives individual guest process exits.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct PrimaryDisplayProgress{
+    pub created:bool,pub posed:bool,pub create_requests:u32,pub created_replies:u32,pub pose_requests:u32,pub pose_replies:u32,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct PrimaryPose{ x:i32,y:i32,width:u32,height:u32,dpi:u32 }
+#[derive(Default)]
+struct PrimaryDisplay{progress:PrimaryDisplayProgress,pose:Option<PrimaryPose>}
+impl PrimaryDisplay{
+    fn request(&mut self,profile:DisplayProfile,op:u32,body:&[u8])->Result<i32,Fault>{
+        let word=|i:usize|u32::from_le_bytes(body[i*4..i*4+4].try_into().unwrap());
+        let p=&mut self.progress;
+        match(op,body.len()){
+            (10062,4)=>{
+                p.create_requests=p.create_requests.saturating_add(1);
+                if word(0)!=0{return Ok(-1);}
+                // Only the configured primary id=0 exists; HWC may call
+                // create again after a service restart. Never allocate a second display.
+                p.created=true;p.created_replies=p.created_replies.saturating_add(1);Ok(0)
+            }
+            (10063,24)=>{
+                p.pose_requests=p.pose_requests.saturating_add(1);
+                let pose=PrimaryPose{x:word(1)as i32,y:word(2)as i32,width:word(3),height:word(4),dpi:word(5)};
+                if !p.created||word(0)!=0||pose.x!= -1||pose.y!= -1||(pose.width,pose.height)!=profile.dimensions()||pose.dpi!=profile.density().0{return Ok(-1);}
+                self.pose=Some(pose);p.posed=true;p.pose_replies=p.pose_replies.saturating_add(1);Ok(0)
+            }
+            _=>Err(Fault::RendererOpcode{opcode:op})
+        }
+    }
+}
 /// Valid stock wire status when no real EGL display is available.
 pub const EGL_UNAVAILABLE: i32 = 0;
 
@@ -143,6 +195,8 @@ impl SelectionDiagnostics{
 pub struct HostEglDiagnostics {
     pub selection:SelectionDiagnostics,pub es1_verified:bool,pub es1_egl_error:u32,
     pub last_egl_string_name:u32,pub last_egl_string_capacity:u32,pub last_egl_string_status:i32,
+    pub display_create_replies:u32,pub display_pose_replies:u32,
+    pub fb_param_replies:u32,pub fb_param_mask:u32,pub last_fb_param:i32,pub last_fb_value:i32,
     pub gl_texture_allocations:u32,pub gl_texture_upload_bytes:u32,pub gl_fbo_status_replies:u32,pub last_gl_fbo_status:u32,
     pub gl_pixel_read_replies:u32,pub gl_pixel_read_bytes:u32,
     pub gl_error_replies:u32,pub gl_nonzero_errors:u32,pub last_gl_error:u32,
@@ -167,6 +221,7 @@ struct Pipe {
 #[derive(Default)]
 pub struct Session {
     context:Option<crate::host_context::Host>,
+    display:Option<DisplayProfile>,display_state:PrimaryDisplay,
     colors:Option<crate::color_registry::Registry>,
     last_refusal:Option<(PipeId,u32)>,
     host:Option<crate::host_egl::HostEgl>,
@@ -194,6 +249,10 @@ impl Session {
     pub fn with_host_color_buffers()->std::io::Result<Self>{
         let mut s=Self::with_host_context()?;s.context.as_mut().unwrap().window_sizes=true;s.colors=Some(Default::default());Ok(s)
     }
+    pub fn with_host_color_buffers_for_display(profile:DisplayProfile)->std::io::Result<Self>{
+        let mut s=Self::with_host_color_buffers()?;s.display=Some(profile);Ok(s)
+    }
+    pub fn primary_display_progress(&self)->Option<PrimaryDisplayProgress>{self.display.map(|_|self.display_state.progress)}
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
     pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}
     pub fn bind_color_ref(&mut self,native_pipe:u32,color_handle:u32)->Result<(),Fault>{self.colors.as_mut().ok_or(Fault::Unsupported)?.bind(native_pipe,color_handle)}
@@ -426,7 +485,14 @@ impl Session {
                         }
                         _=>unreachable!(),
                     };
-                    let out=if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10012|10035|10023|10024)){
+                    let out=if op==10007 {
+                        let panel=self.display.ok_or(Fault::RendererOpcode{opcode:op})?;
+                        let param=i32::from_le_bytes(body.try_into().map_err(|_|Fault::RendererOpcode{opcode:op})?);
+                        panel.framebuffer_param(param).to_le_bytes().to_vec()
+                    }else if matches!(op,10062|10063){
+                        let profile=self.display.ok_or(Fault::RendererOpcode{opcode:op})?;
+                        self.display_state.request(profile,op,body)?.to_le_bytes().to_vec()
+                    }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10012|10035|10023|10024)){
                         r.execute(puid,op,body)?
                     }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10015|10016|10031)){
                         r.surface_op(self.context.as_mut().unwrap(),puid,id,op,body)?
@@ -437,6 +503,14 @@ impl Session {
                     let value=||if out.len()==4 {u32::from_le_bytes(out[..4].try_into().unwrap())}else{0};
                     let d=&mut pipe.host_progress;
                     match op{
+                        10062 if value()==0=>d.display_create_replies=d.display_create_replies.saturating_add(1),
+                        10063 if value()==0=>d.display_pose_replies=d.display_pose_replies.saturating_add(1),
+                        10007=>{
+                            let param=i32::from_le_bytes(body.try_into().unwrap());
+                            d.fb_param_replies=d.fb_param_replies.saturating_add(1);
+                            if (1..=4).contains(&param){d.fb_param_mask|=1<<(param-1);}
+                            d.last_fb_param=param;d.last_fb_value=i32::from_le_bytes(out[..].try_into().unwrap());
+                        }
                         2153|2158=>{if op==2153{d.gl_texture_allocations+=1;}d.gl_texture_upload_bytes+=u32::from_le_bytes(body[32..36].try_into().unwrap());}
                         2062 if out.len()==4=>{d.gl_fbo_status_replies+=1;d.last_gl_fbo_status=value();}
                         2140=>{d.gl_pixel_read_replies+=1;d.gl_pixel_read_bytes+=out.len() as u32;}

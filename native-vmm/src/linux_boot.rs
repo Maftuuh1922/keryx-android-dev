@@ -1744,6 +1744,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     let mut console_irq = false;
     let mut gpu_irq = false;
     let mut touch_irq = false;
+    let mut gpu = (goal==Goal::PciGpu||goal.graphics_lane()).then(GpuRun::new);
     let mut goldfish = match goal {
         Goal::GoldfishPipe {holdout}=>Some(goldfish_smoke::Run::new(holdout)),
         Goal::GoldfishRender {pattern}=>Some(goldfish_smoke::Run::render(pattern)),
@@ -1757,7 +1758,13 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Goal::AospEglBootstrap|Goal::AospVisual=>Some(goldfish_smoke::Run::egl_bootstrap()),
         Goal::AospHostEgl=>Some(goldfish_smoke::Run::host_egl()?),
         Goal::AospHostContext=>Some(goldfish_smoke::Run::host_context()?),
-        Goal::AospHostVisual=>Some(goldfish_smoke::Run::host_colors()?),
+        Goal::AospHostVisual=>{
+            let (width,height)=gpu.as_ref().expect("visual goal has primary GPU").device.core().display_dimensions();
+            // This virtual display has an explicit 160-dpi logical density;
+            // it is not a measurement from the host screen or an invented GPU capability.
+            let profile=keryx_render_rust::bootstrap::DisplayProfile::new(width,height,160,160)?;
+            Some(goldfish_smoke::Run::host_colors_for_display(profile)?)
+        },
         Goal::AospHostGles|Goal::AospAddressSpace|Goal::AospAddressService=>Some(goldfish_smoke::Run::host_gles()?),
         _=>None,
     };
@@ -1765,7 +1772,6 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Goal::PciTouch(fixture)=>Some(TouchRun::new(fixture)),
         _=>None,
     };
-    let mut gpu = (goal==Goal::PciGpu||goal.graphics_lane()).then(GpuRun::new);
     let mut console = (goal==Goal::PciConsole||goal.hvc_data_lane()).then(ConsoleRun::new);
     let mut hvc_mount = goal.hvc_data_lane().then(aosp_hvc_log::MountLog::default);
     let mut gpu_control_reported=false;

@@ -48,6 +48,53 @@ def surface_diagnostic(lines):
                 stock_surface_color_counter_status=("valid" if counters is not None else "invalid_or_ambiguous" if candidates else "absent"),
                 stock_surface_color_attachment_observed=bind,stock_surface_color_mesa_copy_observed=flush)
 
+FB_PREFIX="AOSP stock framebuffer diagnostic: "
+FB_REPLY_PREFIX="AOSP stock framebuffer param reply: "
+FB_NUM=r"(0|[1-9][0-9]{0,9})"
+FB_KEYS=("width","height","xdpi","ydpi")
+FB_SUMMARY=re.compile(re.escape(FB_PREFIX)+" ".join(k+"="+FB_NUM for k in (*FB_KEYS,"guest-param-reads","guest-param-mask")))
+FB_REPLY=re.compile(re.escape(FB_REPLY_PREFIX)+"selector=([1-4]) value="+FB_NUM)
+
+def framebuffer_diagnostic(lines):
+    """Configuration alone is not a guest read. Neither is a presented framebuffer."""
+    sums=[(i,FB_SUMMARY.fullmatch(x)) for i,x in enumerate(lines) if x.startswith(FB_PREFIX)]
+    replies=[(i,FB_REPLY.fullmatch(x)) for i,x in enumerate(lines) if x.startswith(FB_REPLY_PREFIX)]
+    valid=len(sums)==1 and sums[0][1] is not None and len(replies)<=4
+    values=tuple(map(int,sums[0][1].groups())) if valid else ()
+    seen={}
+    if valid:
+        w,h,xd,yd,count,mask=values
+        valid=(0<w<=4096 and 0<h<=4096 and 4*w*h<=32*1024*1024 and 0<xd<=4096 and 0<yd<=4096 and
+               count<=0xffffffff and mask<16 and mask.bit_count()<=count and (mask!=0)==(count!=0))
+        for i,m in replies:
+            if not m or i>=sums[0][0]:valid=False;break
+            k,v=map(int,m.groups())
+            if k in seen or values[k-1]!=v:valid=False;break
+            seen[k]=v
+        valid=valid and mask==sum(1<<(k-1) for k in seen)
+    return dict(stock_framebuffer_diagnostic_status=("valid" if valid else "invalid_or_ambiguous" if sums or replies else "absent"),
+                stock_framebuffer_profile=dict(zip(FB_KEYS,values[:4])) if valid else None,
+                stock_framebuffer_guest_param_reads=values[4] if valid else None,
+                stock_framebuffer_guest_param_mask=values[5] if valid else None,
+                stock_framebuffer_guest_read_parameters={FB_KEYS[k-1]:v for k,v in sorted(seen.items())} if valid else None)
+
+PRIMARY_PREFIX="AOSP stock primary display diagnostic: "
+PRIMARY_KEYS=("create-requests","created-replies","pose-requests","pose-replies","guest-create-reads","guest-pose-reads")
+PRIMARY_RE=re.compile(re.escape(PRIMARY_PREFIX)+" ".join(k+"="+FB_NUM for k in PRIMARY_KEYS)+r" created=(true|false) posed=(true|false)")
+
+def primary_diagnostic(lines):
+    candidates=[PRIMARY_RE.fullmatch(x) for x in lines if x.startswith(PRIMARY_PREFIX)]
+    m=candidates[0] if len(candidates)==1 else None
+    valid=False;data=None
+    if m:
+        nums=tuple(map(int,m.groups()[:6]));creq,cok,preq,pok,cr,pr=nums
+        created,posed=(v=="true" for v in m.groups()[6:])
+        valid=(max(nums)<=0xffffffff and cr<=cok<=creq and pr<=pok<=preq and (not posed or created))
+        if valid:
+            data=dict(zip(PRIMARY_KEYS,nums),created=created,posed=posed)
+    return dict(stock_primary_display_diagnostic_status=("valid" if valid else "invalid_or_ambiguous" if candidates else "absent"),
+                stock_primary_display_diagnostic=data)
+
 
 class Invalid(Exception):
     """Only fixed public diagnostic codes may be passed to this exception."""
@@ -105,7 +152,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
-    report.update(surface_diagnostic(lines))
+    report.update(surface_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

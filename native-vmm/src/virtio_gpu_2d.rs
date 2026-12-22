@@ -207,6 +207,8 @@ impl Gpu2d {
         }
         Ok(Self{width,height,resources:BTreeMap::new(),resident:0,scanout:None,successful_transfers:0,presented_flushes:0})
     }
+    /// Configured primary virtual display size, independent of guest resources.
+    pub fn display_dimensions(&self)->(u32,u32) {(self.width,self.height)}
     pub fn frame(&self)->Option<Frame<'_>> {
         let s=self.scanout.as_ref()?;
         Some(Frame{width:s.rect.w as u32,height:s.rect.h as u32,generation:s.generation?,rgba:&s.rgba})
