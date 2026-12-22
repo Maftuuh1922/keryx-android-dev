@@ -11,6 +11,8 @@ mod virtio_console;
 mod virtio_gpu_2d;
 #[path = "virtio_gpu_transport.rs"]
 mod virtio_gpu_transport;
+#[path = "virtio_touch.rs"]
+mod virtio_touch;
 #[path = "gpu_frame_proof.rs"]
 mod gpu_frame_proof;
 #[path = "aosp_hvc_log.rs"]
@@ -62,6 +64,7 @@ enum Goal {
     AospGpu,
     PciConsole,
     PciGpu,
+    PciTouch(virtio_touch::FixtureGesture),
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
@@ -71,7 +74,7 @@ impl Goal {
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
             Self::AospPciGpt => AOSP_PCI_BOOT_ARGS,
-            Self::PciDualStorage | Self::PciConsole | Self::PciGpu => PCI_STORAGE_BOOT_ARGS,
+            Self::PciDualStorage | Self::PciConsole | Self::PciGpu | Self::PciTouch(_) => PCI_STORAGE_BOOT_ARGS,
             Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu => AOSP_MOUNT_BOOT_ARGS,
         }
     }
@@ -96,6 +99,7 @@ impl Goal {
             Self::AospGpu => "stock AOSP HVC1 /data and completed VirtIO GPU control command",
             Self::PciConsole => "guest two-port VirtIO PCI console proof",
             Self::PciGpu => "guest DRM page flip and exact VirtIO GPU 2D scanout",
+            Self::PciTouch(_) => "exact guest evdev touch receipt through VirtIO PCI",
         }
     }
 }
@@ -680,6 +684,113 @@ impl GpuRun {
     }
 }
 
+impl virtio_touch::GuestMemory for Mapping {
+    fn size(&self) -> usize { self.length }
+    fn read(&self, addr: usize, out: &mut [u8]) -> Result<()> {
+        out.copy_from_slice(&self.read_dynamic(addr, out.len())?);
+        Ok(())
+    }
+    fn write(&mut self, addr: usize, data: &[u8]) -> Result<()> { self.put(addr, data) }
+}
+
+const TOUCH_ARM_PORT: u16 = 0xea;
+const TOUCH_ARM: &[u8] = b"NATIVE_VIRTIO_TOUCH_ARM=1";
+const TOUCH_RECEIPT: &[u8] = b"NATIVE_VIRTIO_TOUCH=1";
+const TOUCH_HOLDOUT_RECEIPT: &[u8] = b"NATIVE_VIRTIO_TOUCH_HOLDOUT=1";
+
+#[derive(Default)]
+struct TouchLine {
+    bytes: [u8; 32],
+    len: usize,
+    overflow: bool,
+}
+impl TouchLine {
+    fn receive(&mut self, value: u8) -> Option<&[u8]> {
+        if value == b'\n' {
+            let n = std::mem::take(&mut self.len);
+            return (!std::mem::take(&mut self.overflow)).then_some(&self.bytes[..n]);
+        }
+        if self.len < self.bytes.len() {
+            self.bytes[self.len] = value;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+        None
+    }
+}
+
+struct TouchRun {
+    pci: virtio_pci::Pci,
+    device: virtio_touch::TouchInput,
+    fixture: virtio_touch::FixtureGesture,
+    arm: TouchLine,
+    proof: TouchLine,
+    pending_arm: bool,
+    armed: bool,
+    receipt: Option<virtio_touch::FixtureGesture>,
+}
+impl TouchRun {
+    fn new(fixture: virtio_touch::FixtureGesture) -> Self {
+        Self {
+            pci: virtio_pci::Pci::fixture_touch(),
+            device: virtio_touch::TouchInput::default(),
+            fixture, arm: TouchLine::default(), proof: TouchLine::default(),
+            pending_arm: false, armed: false, receipt: None,
+        }
+    }
+    fn accept(&mut self, port: u16, value: u8) -> Result<()> {
+        use virtio_touch::FixtureGesture::{Exact, WrongX};
+        match port {
+            TOUCH_ARM_PORT if self.arm.receive(value)==Some(TOUCH_ARM) => {
+                if self.pending_arm || self.armed {
+                    return Err(invalid("VirtIO touch guest attempted to arm the fixture more than once"));
+                }
+                self.pending_arm=true;
+            }
+            DEBUG_PORT => {
+                let Some(line)=self.proof.receive(value) else {return Ok(());};
+                let case=match line {
+                    TOUCH_RECEIPT => Exact,
+                    TOUCH_HOLDOUT_RECEIPT => WrongX,
+                    _=>return Ok(()),
+                };
+                if !self.armed || self.device.delivered_events()!=virtio_touch::EVENT_COUNT {
+                    return Err(invalid("VirtIO touch guest receipt preceded a completed six-event delivery"));
+                }
+                if self.receipt.replace(case).is_some() {
+                    return Err(invalid("VirtIO touch guest sent more than one proof receipt"));
+                }
+            }
+            _=>{}
+        }
+        Ok(())
+    }
+    fn observe(&mut self, ram: &mut impl virtio_touch::GuestMemory) -> Result<bool> {
+        use virtio_touch::FixtureGesture::{Exact, WrongX};
+        if self.pending_arm {
+            if !self.pci.mmio_enabled() || !self.pci.bus_master_enabled() {
+                return Err(invalid("VirtIO touch arm before PCI memory and bus mastering were enabled"));
+            }
+            self.device.arm_fixture_gesture(ram,self.fixture).map_err(|e|at("VirtIO touch guest arm",e))?;
+            self.pending_arm=false;
+            self.armed=true;
+        }
+        let Some(case)=self.receipt else {return Ok(false);};
+        eprintln!("VirtIO PCI touch evidence: 0000:00:08.0 delivered 6 events after guest arm");
+        let line=if case==Exact {TOUCH_RECEIPT} else {TOUCH_HOLDOUT_RECEIPT};
+        let line=std::str::from_utf8(line).expect("static ASCII receipt");
+        eprintln!("VirtIO PCI touch guest receipt: {line}");
+        if case!=self.fixture {
+            return Err(invalid("VirtIO touch guest receipt does not match the selected fixture case"));
+        }
+        if case==WrongX {
+            return Err(invalid("VirtIO touch holdout reached guest, but the first X coordinate differs"));
+        }
+        Ok(true)
+    }
+}
+
 struct CompanionPci {
     transport: virtio_pci::Pci,
     disk: virtio_block::Device,
@@ -704,6 +815,8 @@ struct Devices {
     gpu_goal: bool,
     gpu_failure: Option<String>,
     gpu_trace_bytes: usize,
+    touch_goal: bool,
+    touch_failure: Option<String>,
     storage_failure: Option<String>,
     storage_wrong_len: usize,
     storage_wrong_sector: bool,
@@ -731,6 +844,20 @@ impl Devices {
                             label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
                             self.gpu_failure=Some(line.to_owned());
                         }
+                    }
+                }
+            }
+        }
+        if self.touch_goal && byte == b'\n' && self.touch_failure.is_none() {
+            let mut tail: Vec<_> = self.trace.iter().rev().skip(1).take(128)
+                .take_while(|b| **b != b'\n').copied().collect();
+            tail.reverse();
+            if let Ok(line)=std::str::from_utf8(&tail) {
+                let line=line.trim_end_matches('\r');
+                if let Some((label, errno))=line.strip_prefix("TOUCH_FIXTURE_FAIL=").and_then(|v|v.split_once(" errno=")) {
+                    if !label.is_empty() && label.len()<=64 && errno.parse::<i32>().is_ok() &&
+                        label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+                        self.touch_failure=Some(line.to_owned());
                     }
                 }
             }
@@ -799,6 +926,7 @@ impl Devices {
         companions: &mut [CompanionPci],
         console: Option<&mut ConsoleRun>,
         gpu: Option<&mut GpuRun>,
+        mut touch: Option<&mut TouchRun>,
     )->Result<()> {
         let [dir,width,pl,ph,c0,c1,c2,c3]=run.read(RUN_IO_FIELDS)?;
         let width=usize::from(width);
@@ -807,7 +935,7 @@ impl Devices {
         let off=usize::try_from(u64::from_le_bytes(run.read(RUN_IO_DATA_OFFSET)?)).map_err(|_|invalid("KVM I/O offset overflow"))?;
         if off<RUN_MIN_SIZE || !matches!(width,1|2|4) || count==0 { return Err(invalid("bad Linux PIO transfer header")); }
         let bytes=width.checked_mul(count).filter(|n|*n<=MAX_PIO_BYTES).ok_or_else(||invalid("Linux PIO transfer exceeds the size budget"))?;
-        if (0xcf8..=0xcff).contains(&port) && (pci.is_some()||console.is_some()||gpu.is_some()) {
+        if (0xcf8..=0xcff).contains(&port) && (pci.is_some()||console.is_some()||gpu.is_some()||touch.is_some()) {
             if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
             let mut data=if dir==KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
             let out=dir==KVM_EXIT_IO_OUT;
@@ -825,7 +953,10 @@ impl Devices {
                 }
                 (None,Some(c),None)=>c.pci.console_ports(port,width,out,&mut data,&c.device)?,
                 (None,None,Some(g))=>g.pci.gpu_ports(port,width,out,&mut data,&g.device)?,
-                (None,None,None)=>false,
+                (None,None,None)=>match touch.as_mut(){
+                    Some(t)=>t.pci.touch_ports(port,width,out,&mut data,&t.device)?,
+                    None=>false,
+                },
                 _=>return Err(invalid("unexpected composite PCI bus setup")),
             };
             if handled {
@@ -837,7 +968,11 @@ impl Devices {
             KVM_EXIT_IO_OUT=>{
                 let data=run.read_dynamic(off,bytes)?;
                 if width==1 {
-                    for byte in data {self.write(port,byte);}
+                    for byte in data {
+                        if let Some(t)=touch.as_mut().filter(|_|matches!(port,TOUCH_ARM_PORT|DEBUG_PORT)) {
+                            t.accept(port,byte)?;
+                        } else {self.write(port,byte);}
+                    }
                 } // wide writes to unmodeled ports have no effects or proof
             },
             0=>{
@@ -868,6 +1003,7 @@ fn exit_mmio(
     companions: &mut [CompanionPci],
     console: Option<&mut ConsoleRun>,
     gpu: Option<&mut GpuRun>,
+    touch: Option<&mut TouchRun>,
 ) -> Result<()> {
     let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
     let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
@@ -875,6 +1011,26 @@ fn exit_mmio(
     let end = addr.checked_add(len as u64).ok_or_else(|| invalid("MMIO address overflow"))?;
     if !(1..=8).contains(&len) || write>1 {
         return Err(invalid("bad MMIO transfer header"));
+    }
+    if let Some(touch) = touch {
+        let base=touch.pci.base();
+        let limit=base+virtio_touch::BAR_BYTES as u64;
+        if (base..limit).contains(&addr) {
+            if end>limit {return Err(invalid("touch MMIO crosses BAR boundary"));}
+            if !touch.pci.mmio_enabled() {
+                if write==0 {run.put(MMIO_DATA,&[0xff;8][..len])?;}
+                return Ok(());
+            }
+            let offset=(addr-base) as usize;
+            if write!=0 &&
+                (virtio_touch::NOTIFY_BASE..virtio_touch::NOTIFY_BASE+virtio_touch::NOTIFY_LEN as usize)
+                .contains(&offset) && !touch.pci.bus_master_enabled()
+            {return Ok(());}
+            let mut data=run.read::<8>(MMIO_DATA)?;
+            touch.device.access(ram,offset,write!=0,&mut data[..len]).map_err(|e|at("VirtIO PCI touch BAR",e))?;
+            if write==0 {run.put(MMIO_DATA,&data[..len])?;}
+            return Ok(());
+        }
     }
     if let Some(gpu) = gpu {
         let base=gpu.pci.base();
@@ -957,6 +1113,12 @@ pub fn boot_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
 
 pub fn boot_pci_gpu_smoke(image_path:&Path,initrd_path:&Path,output:Option<&Path>)->Result<()> {
     run_linux_fixture_with_output(image_path,initrd_path,Goal::PciGpu,None,vec![],output)
+}
+
+pub fn boot_pci_touch_smoke(image_path:&Path,initrd_path:&Path,holdout:bool)->Result<()> {
+    use virtio_touch::FixtureGesture::{Exact, WrongX};
+    let fixture=if holdout {WrongX} else {Exact};
+    run_linux_fixture(image_path,initrd_path,Goal::PciTouch(fixture),None,vec![])
 }
 
 pub fn boot_pci_console_smoke(image_path:&Path, initrd_path:&Path)->Result<()> {
@@ -1094,11 +1256,17 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         dual_goal: goal == Goal::PciDualStorage,
         console_goal: goal == Goal::PciConsole,
         gpu_goal: goal == Goal::PciGpu,
+        touch_goal: matches!(goal,Goal::PciTouch(_)),
         ..Devices::default()
     };
     let mut block_irq = false;
     let mut console_irq = false;
     let mut gpu_irq = false;
+    let mut touch_irq = false;
+    let mut touch = match goal {
+        Goal::PciTouch(fixture)=>Some(TouchRun::new(fixture)),
+        _=>None,
+    };
     let mut gpu = matches!(goal,Goal::PciGpu|Goal::AospGpu).then(GpuRun::new);
     let mut console = (goal==Goal::PciConsole||goal.hvc_data_lane()).then(ConsoleRun::new);
     let mut hvc_mount = goal.hvc_data_lane().then(aosp_hvc_log::MountLog::default);
@@ -1127,11 +1295,23 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
                 KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()),
-                    &mut companions,console.as_mut(),gpu.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut())?,
                 KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut(),
-                    &mut companions,console.as_mut(),gpu.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut())?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
+            }
+            if let Some(touch)=&mut touch {
+                if let Some(reason)=&devices.touch_failure {
+                    return Err(invalid(format!("guest evdev fixture reported {reason}")));
+                }
+                if touch.observe(&mut ram)? {return Ok(());}
+                let asserted=touch.pci.intx(touch.device.asserted());
+                if touch_irq!=asserted {
+                    with_input(&vm,KVM_IRQ_LINE,&IrqLine{irq:virtio_pci::IRQ,level:u32::from(asserted)})
+                        .map_err(|e|at("KVM_IRQ_LINE (VirtIO touch)",e))?;
+                    touch_irq=asserted;
+                }
             }
             if devices.storage_wrong_sector {
                 if disk.as_ref().map_or(0, virtio_block::Device::reads) == 0 {
@@ -1207,7 +1387,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                 }
             }
-            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu) {
+            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)) {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {
@@ -1652,6 +1832,32 @@ mod tests {
         for &c in CONSOLE_PIO_PROOF { pio.write(DEBUG_PORT,c); }
         assert!(pio.proof);
         assert!(!ConsoleRun::new().observe(true).unwrap());
+    }
+
+    #[test]
+    fn touch_requires_full_arm_on_its_port_and_pickup_after_six_events() {
+        use virtio_touch::FixtureGesture::Exact;
+        let mut run=TouchRun::new(Exact);
+        for &b in TOUCH_ARM.iter().chain(b"\n"){
+            run.accept(DEBUG_PORT,b).unwrap();
+        }
+        assert!(!run.pending_arm);
+        for &b in b"x".iter().chain(TOUCH_ARM).chain(b"\n"){
+            run.accept(TOUCH_ARM_PORT,b).unwrap();
+        }
+        assert!(!run.pending_arm);
+        for _ in 0..48 {run.accept(TOUCH_ARM_PORT,b'x').unwrap();}
+        for &b in TOUCH_ARM.iter().chain(b"\n") {run.accept(TOUCH_ARM_PORT,b).unwrap();}
+        assert!(!run.pending_arm);
+        for &b in TOUCH_ARM {run.accept(TOUCH_ARM_PORT,b).unwrap();}
+        assert!(!run.pending_arm);
+        run.accept(TOUCH_ARM_PORT,b'\n').unwrap();
+        assert!(run.pending_arm && !run.armed);
+        for &b in TOUCH_RECEIPT {run.accept(DEBUG_PORT,b).unwrap();}
+        assert!(run.accept(DEBUG_PORT,b'\n').is_err());
+        assert!(run.receipt.is_none());
+        for &b in TOUCH_ARM {run.accept(TOUCH_ARM_PORT,b).unwrap();}
+        assert!(run.accept(TOUCH_ARM_PORT,b'\n').is_err());
     }
 
     #[test]

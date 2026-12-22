@@ -1,0 +1,113 @@
+name: Native Rust VMM PCI absolute touch evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-touch.yml"
+      - "tests/native-vmm-touch-*"
+      - "tests/alpine-storage-kernel.py"
+      - "tests/build-storage-fixture.py"
+      - "native-vmm/src/virtio_input*.rs"
+      - "native-vmm/src/virtio_pci.rs"
+      - "native-vmm/src/linux_boot.rs"
+      - "native-vmm/src/main.rs"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-pci-touch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the native VMM and verified Alpine evdev fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence-pci-touch"
+          mkdir "$evidence"
+          test -c /dev/kvm
+          cargo test --offline --locked --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --offline --locked --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture="$(mktemp -d "$RUNNER_TEMP/native-pci-touch.XXXXXXXX")/fixture"
+          printf 'PCI_TOUCH_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          if ! timeout --kill-after=5s 155s python3 tests/native-vmm-touch-fixture.py --repo "$PWD" --out "$fixture" \
+               > "$evidence/fixture-build.json" 2> "$evidence/fixture-build.err"; then
+            tail -n 60 "$evidence/fixture-build.err" | sed 's/^/fixture log | /' >&2
+            exit 1
+          fi
+          status=0
+          "$fixture/touch-init" > "$evidence/outside-pid1.log" 2>&1 || status=$?
+          [[ "$status" == 25 && ! -s "$evidence/outside-pid1.log" ]]
+      - name: Observe a real guest gesture and reject the fixed alternate coordinate
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$PCI_TOUCH_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-pci-touch"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          isolated=$(mktemp -d "$RUNNER_TEMP/pci-touch-run.XXXXXXXX")
+          cd "$fixture"
+          sha256sum touch-bzImage touch-initramfs.cpio > "$evidence/guest-inputs.sha256"
+          run_guest() (
+            local case_name="$1"
+            shift
+            cd "$isolated"
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm && [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || exit 125
+            env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 80s \
+              "$binary" pci-touch-smoke --kernel "$fixture/touch-bzImage" --initramfs "$fixture/touch-initramfs.cpio" \
+              "$@" > "$evidence/$case_name.log" 2>&1
+          )
+          positive=0
+          holdout=0
+          run_guest touch-positive || positive=$?
+          run_guest touch-holdout --holdout || holdout=$?
+          sha256sum --check --strict "$evidence/guest-inputs.sha256" | tee "$evidence/guest-inputs-unchanged.txt"
+          printf 'positive_exit_status=%s\nholdout_exit_status=%s\n' "$positive" "$holdout" > "$evidence/exit-status.txt"
+          good="$evidence/touch-positive.log"
+          bad="$evidence/touch-holdout.log"
+          trace='VirtIO PCI touch evidence: 0000:00:08.0 delivered 6 events after guest arm'
+          if [[ "$positive" != 0 || "$holdout" != 1 ]] \
+             || ! grep -Fxq "$trace" "$good" || ! grep -Fxq "$trace" "$bad" \
+             || ! grep -Fxq 'VirtIO PCI touch guest receipt: NATIVE_VIRTIO_TOUCH=1' "$good" \
+             || ! grep -Fxq 'VirtIO PCI touch guest receipt: NATIVE_VIRTIO_TOUCH_HOLDOUT=1' "$bad" \
+             || ! grep -Fxq 'GUEST_VIRTIO_PCI_TOUCH=PASS' "$good" \
+             || ! grep -Fxq 'PCI_TOUCH_SMOKE=PASS' "$good" \
+             || ! grep -Fxq 'android-agent-native-vmm: VirtIO touch holdout reached guest, but the first X coordinate differs' "$bad" \
+             || grep -Eq '^(GUEST_VIRTIO_PCI_TOUCH|PCI_TOUCH_SMOKE)=PASS$' "$bad" \
+             || grep -Fxq 'VirtIO PCI touch guest receipt: NATIVE_VIRTIO_TOUCH=1' "$bad"; then
+            echo 'Real PCI eventq delivery, guest evdev receipt or holdout rejection is incomplete.' >&2
+            for log in "$good" "$bad"; do
+              if [[ -f "$log" ]]; then tail -n 70 "$log" | sed 's/^/guest log | /' >&2; fi
+            done
+            exit 1
+          fi
+          grep -E '^VirtIO PCI touch (evidence|guest receipt):' "$good" "$bad"
+          {
+            echo '### Native PCI VirtIO absolute touch verified through Linux evdev'
+            echo 'A real Alpine PID 1 validated the touchscreen identity and read two complete synthetic touch frames. A separate fixed alternate X coordinate delivered through the same PCI endpoint was rejected as positive evidence.'
+            echo 'No host input devices, Android input, apps or agent control were tested.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save text-only touch evidence
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-pci-touch-evidence
+          path: evidence-pci-touch/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save text-only touch diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-pci-touch-failure
+          path: evidence-pci-touch/
+          if-no-files-found: ignore
+          retention-days: 7
