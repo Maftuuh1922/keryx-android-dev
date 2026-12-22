@@ -247,14 +247,19 @@ pub struct GeometryProgress {
     pub gen_calls:u32,pub generated_names:u32,pub binds:u32,pub allocs:u32,pub subuploads:u32,
     pub upload_bytes:u64,pub attribs:u32,pub draws:u32,
 }
+/// Successfully dispatched fixed-arity query APIs, not a frame receipt.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct StateQueryProgress {pub integer:u32,pub boolean:u32,pub float:u32}
 #[derive(Default)]
 pub struct Session {
     context:Option<crate::host_context::Host>,
     raster:RasterStateProgress,
     geometry:GeometryProgress,
+    state_queries:StateQueryProgress,
     display:Option<DisplayProfile>,display_state:PrimaryDisplay,
     colors:Option<crate::color_registry::Registry>,
     last_refusal:Option<(PipeId,u32)>,
+    last_refused_query:Option<(PipeId,u32,u32,u32)>,
     last_refused_checkpoint:Option<(PipeId,RenderPipeCheckpoint)>,
     host:Option<crate::host_egl::HostEgl>,
     mode: BootstrapMode,
@@ -286,6 +291,7 @@ impl Session {
     }
     pub fn raster_state_progress(&self)->RasterStateProgress{self.raster}
     pub fn geometry_progress(&self)->GeometryProgress{self.geometry}
+    pub fn state_query_progress(&self)->StateQueryProgress{self.state_queries}
     pub fn primary_display_progress(&self)->Option<PrimaryDisplayProgress>{self.display.map(|_|self.display_state.progress)}
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
     pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}
@@ -303,6 +309,11 @@ impl Session {
     /// Only the latest refusal is retained; no untrusted payload or PUID.
     pub fn last_refused_opcode(&self,id:PipeId)->Option<u32>{
         self.last_refusal.filter(|(pipe,_)|*pipe==id).map(|(_,op)|op)
+    }
+    /// Only the typed enum and byte span of the latest refused complete
+    /// simple-query command. Do not expose guest handles or output buffers.
+    pub fn last_refused_query(&self,id:PipeId)->Option<(u32,u32,u32)>{
+        self.last_refused_query.filter(|(p,_,_,_)|*p==id).map(|(_,op,name,bytes)|(op,name,bytes))
     }
     pub fn pipe_checkpoint(&self,pipe:PipeId)->Option<RenderPipeCheckpoint>{Some(self.pipes.get(&pipe)?.checkpoint)}
     pub fn refused_pipe_checkpoint(&self,pipe:PipeId)->Option<RenderPipeCheckpoint>{
@@ -404,6 +415,19 @@ impl Session {
             self.pipes.insert(id, pipe);
         } else {
             self.last_refused_checkpoint=Some((id,pipe.checkpoint));
+            self.last_refused_query=None;
+            if let Err(Fault::RendererOpcode{opcode})=&result{
+                if matches!(*opcode,2106|2109|2111){
+                    if let Some(Request::HostCommand(c))=pipe.last_render_request.as_ref(){
+                        let b=c.body();
+                        if c.opcode()==*opcode&&b.len()==8{
+                            let name=u32::from_le_bytes(b[..4].try_into().unwrap());
+                            let span=u32::from_le_bytes(b[4..].try_into().unwrap());
+                            self.last_refused_query=Some((id,*opcode,name,span));
+                        }
+                    }
+                }
+            }
             if let Some(h)=&mut self.context{
                 let op=if matches!(result,Err(Fault::Wire(_))){pipe.ingress.last_opcode()}else{pipe.last_render_opcode};
                 self.last_refusal=op.map(|n|(id,n)); h.close_pipe(id);
@@ -557,6 +581,12 @@ impl Session {
                     }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10015|10016|10031)){
                         r.surface_op(self.context.as_mut().unwrap(),puid,id,op,body)?
                     }else{let out=self.context.as_mut().unwrap().execute(puid,id,op,body)?;
+                        match op{
+                            2111=>self.state_queries.integer=self.state_queries.integer.saturating_add(1),
+                            2106=>self.state_queries.boolean=self.state_queries.boolean.saturating_add(1),
+                            2109=>self.state_queries.float=self.state_queries.float.saturating_add(1),
+                            _=>{},
+                        }
                         if matches!(op,2097|2051|2060|2061|2250|2088|2251) {
                             let g=&mut self.geometry;
                             match op{

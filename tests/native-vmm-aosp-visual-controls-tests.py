@@ -59,6 +59,21 @@ class VisualControls(unittest.TestCase):
             self.assertEqual(diag["stock_surface_color_counter_status"],"invalid_or_ambiguous")
             self.assertIsNone(diag["stock_surface_color_counters"]);self.assertFalse(diag["stock_surface_color_mesa_copy_observed"])
         self.assertEqual(V["surface_diagnostic"](["AOSP guest COM1 diagnostic: "+copied])["stock_surface_color_counter_status"],"absent")
+    def test_driver_queries_and_guest_dma_receipts_without_frame(self):
+        a=V["QUERY_PREFIX"]+"integer=16 boolean=2 float=1"
+        b=V["REFUSE_QUERY_PREFIX"]+"opcode=2111 name=35739 bytes=4"
+        c=V["FBO_RECEIPT_PREFIX"]+"name=35739 value=6408"
+        no=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
+        rc,png,rep=run(no+[a,b,c,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,rep["verified"]),(1,False,False))
+        self.assertEqual(rep["stock_state_query_commands"]["integer"],16)
+        self.assertEqual(rep["stock_refused_queries_first_16"],[dict(opcode=2111,name=35739,bytes=4)])
+        self.assertEqual(rep["stock_framebuffer_query_receipts_first_16"],[dict(name=35739,value=6408)])
+        d=V["query_diagnostic"]
+        self.assertIsNone(d([a,a])["stock_state_query_commands"])
+        self.assertEqual(d([b+" private",b.replace("2111","2000"),"AOSP guest log: "+b])["stock_refused_queries_first_16"],[])
+        self.assertEqual(d([c.replace("35739","1"),c.replace("=6408","=4294967296")])["stock_framebuffer_query_receipts_first_16"],[])
+        self.assertEqual(len(d([c.replace("=6408","="+str(i)) for i in range(90)])["stock_framebuffer_query_receipts_first_16"]),16)
     def test_guest_buffer_commands_are_not_a_screen(self):
         pre=V["GEOMETRY_PREFIX"];row=pre+"gen-calls=1 generated-names=2 binds=3 allocs=1 subuploads=0 upload-bytes=8 attribs=1 draws=1"
         rows=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]

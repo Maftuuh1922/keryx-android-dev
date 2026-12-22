@@ -142,6 +142,8 @@ impl StockRequests {
                 eprintln!("AOSP stock raster state diagnostic: depth-mask={} other-state={} boolean-queries={}",raster.depth_mask,raster.other_state,raster.boolean_queries);
                 let g=b.session.geometry_progress();
                 eprintln!("AOSP stock geometry diagnostic: gen-calls={} generated-names={} binds={} allocs={} subuploads={} upload-bytes={} attribs={} draws={}",g.gen_calls,g.generated_names,g.binds,g.allocs,g.subuploads,g.upload_bytes,g.attribs,g.draws);
+                let q=b.session.state_query_progress();
+                eprintln!("AOSP stock GLES state query diagnostic: integer={} boolean={} float={}",q.integer,q.boolean,q.float);
             }
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }
@@ -231,7 +233,7 @@ struct Live {
 
 }
 #[derive(Clone,Copy,Debug)]
-enum GlesReceipt {Error(u32,bool), Integer(u32,u32,Option<(i32,i32)>), String(u32,u32,i32)}
+enum GlesReceipt {Error(u32,bool), Integer(u32,u32,Option<(i32,i32)>), Framebuffer(u32,u32), String(u32,u32,i32)}
 struct Bootstrap {
     session: Session,
     owner: OwnerId,
@@ -253,6 +255,7 @@ struct Bootstrap {
     color_mode:bool,
     image_error_reads:u32,
     image_error_zero:u32,
+    framebuffer_query_reads:u32,
     display:Option<DisplayProfile>,
     fb_param_reads:u32,
     fb_param_mask:u32,
@@ -305,7 +308,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,image_error_reads:0,image_error_zero:0,display:None,fb_param_reads:0,fb_param_mask:0,display_create_reads:0,display_pose_reads:0,guest_render_closes:0,guest_process_closes:0,revoked_render_leases:0,host_render_rejections:0,close_checkpoints:0,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,image_error_reads:0,image_error_zero:0,framebuffer_query_reads:0,display:None,fb_param_reads:0,fb_param_mask:0,display_create_reads:0,display_pose_reads:0,guest_render_closes:0,guest_process_closes:0,revoked_render_leases:0,host_render_rejections:0,close_checkpoints:0,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -493,6 +496,12 @@ impl Bootstrap {
                                             self.host_gles_read=true;
                                         }
                                     }
+                                    GlesReceipt::Framebuffer(name,value)=>{
+                                        self.framebuffer_query_reads=self.framebuffer_query_reads.saturating_add(1);
+                                        if self.framebuffer_query_reads<=16{
+                                            eprintln!("AOSP stock GLES framebuffer query receipt: name={name} value={value}");
+                                        }
+                                    }
                                     GlesReceipt::String(name,capacity,status)=>{
                                         self.gles_string_receipts=self.gles_string_receipts.saturating_add(1);
                                         if self.gles_string_receipts<=16 {
@@ -553,6 +562,9 @@ impl Bootstrap {
                         Err(_err)=>{
                             if self.context_mode && self.refused<16 {
                                 eprintln!("AOSP stock EGL decoder refused channel: opcode={:?}",self.session.last_refused_opcode(c.pipe));
+                                if let Some((opcode,name,bytes))=self.session.last_refused_query(c.pipe){
+                                    eprintln!("AOSP stock GLES refused query: opcode={opcode} name={name} bytes={bytes}");
+                                }
                             }
                             refused=true;break;
                         }
@@ -706,6 +718,13 @@ impl Bootstrap {
                                             Some((first,second))
                                         }else{None};
                                         c.gles_pending.push_back((c.queued,GlesReceipt::Integer(name,new.last_gl_integer_size,n)));
+                                    }
+                                    // Public framebuffer capabilities, not private GL object names.
+                                    // Unlike generic first-16 limits this has its own bounded evidence cap.
+                                    if new.gl_integer_replies>old.gl_integer_replies &&
+                                        matches!(new.last_gl_integer_name,0x0d52..=0x0d57|0x80a8|0x80a9|0x8b9a|0x8b9b) &&
+                                        new.last_gl_integer_size==4 && reply.len()==4 {
+                                        c.gles_pending.push_back((c.queued,GlesReceipt::Framebuffer(new.last_gl_integer_name,u32::from_le_bytes(reply[..4].try_into().unwrap()))));
                                     }
                                     if new.gl_string_replies>old.gl_string_replies &&
                                         matches!(new.last_gl_string_name,0x1f00|0x1f01|0x1f02|0x1f03|0x8b8c) &&

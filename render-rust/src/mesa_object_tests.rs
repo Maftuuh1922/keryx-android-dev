@@ -241,3 +241,6 @@ mod state_trace { use super::*; include!("mesa_state_tests.rs"); }
 
 #[cfg(target_os="linux")]
 mod buffer_trace { use super::*; include!("mesa_buffer_tests.rs"); }
+
+#[cfg(target_os="linux")]
+mod query_trace { use super::*; include!("mesa_query_tests.rs"); }

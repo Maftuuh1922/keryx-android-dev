@@ -98,6 +98,12 @@ jobs:
             cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
               stock_mesa_indexed_buffers_match_direct_driver -- --ignored | tee "$buffer_log"
           grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_indexed_buffers_match_direct_driver \.\.\. ok$' "$buffer_log"
+          # Validate the actual current FBO, bounded query arity, guest object names and read format.
+          query_log=$(mktemp "$RUNNER_TEMP/mesa-query.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
+              stock_mesa_framebuffer_queries_match_direct_driver -- --ignored | tee "$query_log"
+          grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_framebuffer_queries_match_direct_driver \.\.\. ok$' "$query_log"
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
           fixture=$(mktemp -d "$RUNNER_TEMP/aosp-visual.XXXXXXXX")
           printf 'AOSP_VISUAL_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"

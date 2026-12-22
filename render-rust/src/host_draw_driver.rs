@@ -24,6 +24,7 @@ macro_rules! call{
 }
 include!("mesa_buffers.rs");
 include!("mesa_state.rs");
+include!("mesa_queries.rs");
 include!("mesa_objects.rs");
 include!("mesa_compiler.rs");
 include!("mesa_images.rs");
@@ -284,32 +285,7 @@ impl Driver{
                 if e!=0{r.pending_guest_errors.insert(e);}
                 return Ok(scalar(r.pending_guest_errors.pop_first().unwrap_or(e)));
             }
-            2111 if p.len()==8 && a(1)==4 && matches!(a(0),0x8869|0x8b4d|0x0d33|0x851c|0x84e8|0x8dfb|0x8dfc|0x8dfd|0x8872)=>{
-                let mut value=0;
-                call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),&mut value);
-                // Bounded by actual driver and first-party tested transport: one
-                // sampled unit/position input, mat4 VS / four FS vectors, no cubes.
-                out=scalar(value.clamp(0,match a(0){0x8869|0x8b4d|0x8872=>1,0x8dfb|0x8dfd=>4,0x0d33=>side as i32,0x84e8 if self.panel=>side as i32,_=>0}) as u32);
-            }
-            2111 if p.len()==8=>{
-                // Query only names with known return arity; never let a driver
-                // write guest-selected data length or a vector into a scalar.
-                let count=match a(0){
-                    0x8ca7 if self.panel=>1,0x8ca6|0x8069|0x84e0=>1, // guest-name bindings and active texture
-                    0x0d3a=>2, // maximum viewport dimensions
-                    0x0ba2|0x0c10=>4, // viewport / scissor box
-                    0x0c11|0x0be2|0x0d05|0x0cf5=>1, // enabled state and pixel alignments
-                    _=>return Err(fail("unsupported integer state pname")),
-                };
-                if a(1)!=count*4{return Err(fail("wrong integer state output span"));}
-                let mut values=[0i32;4];call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),values.as_mut_ptr());
-                if matches!(a(0),0x8ca6|0x8069|0x8ca7){
-                    let (guest,real)=if a(0)==0x8ca6{(r.objects.fb,r.objects.fb_id(r.objects.fb)?)}else if a(0)==0x8ca7{(r.objects.rb,r.objects.rb_id(r.objects.rb)?)}else{(r.objects.tex,r.objects.tex_id(r.objects.tex)?)};
-                    if values[0] as u32!=real{return Err(fail("driver and guest object binding diverged"));}
-                    values[0]=guest as i32;
-                }
-                for &v in &values[..count as usize]{let n=if a(0)==0x0d3a{v.clamp(0,side as i32)}else{v};out.extend(n.to_le_bytes());}
-            }
+            2106|2109|2111=>return query_state(gl,r,op,p,side,self.panel),
             2117 if p.len()==16 && matches!(a(0),0x8b30|0x8b31) && (0x8df0..=0x8df5).contains(&a(1)) && a(2)==8 && a(3)==4=>{
                 // Fixed QPR2 spans: two GLint range entries then one precision.
                 let mut range=[0i32;2];let mut precision=0i32;

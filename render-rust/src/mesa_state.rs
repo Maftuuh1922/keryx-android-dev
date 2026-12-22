@@ -5,7 +5,7 @@ fn raster_body_size(op:u32)->Option<usize>{
     Some(match op {
         2083=>1,
         2056|2065|2066|2067|2075|2082|2096|2136|2149=>4,
-        2057|2058|2084|2106|2150=>8,
+        2057|2058|2084|2150=>8,
         2147|2151=>12,
         2055|2059|2148|2152=>16,
         _=>return None,
@@ -30,16 +30,6 @@ fn raster_state(gl:&Lib,op:u32,p:&[u8])->R<Vec<u8>>{
         2083=>call!(gl,"glDepthMask",fn(u8)->();p[0]),
         2084=>call!(gl,"glDepthRangef",fn(f32,f32)->();f(0),f(1)),
         2096=>call!(gl,"glFrontFace",fn(u32)->();u(0)),
-        2106=>{
-            // GLES has variable-length queries: reserve the real driver's
-            // required number of elements, never the guest's claimed capacity.
-            let count=match u(0){0x0b72|0x0b71|0x0b44|0x0bd0|0x0be2|0x0b90|0x0c11=>1,0x0c23=>4,
-                _=>return Err(fail("unsupported boolean GLES2 state pname"))};
-            if u(1)!=count as u32{return Err(fail("invalid boolean state output span"));}
-            let mut result=[0u8;4];
-            call!(gl,"glGetBooleanv",fn(u32,*mut u8)->();u(0),result.as_mut_ptr());
-            return Ok(result[..count].to_vec());
-        }
         2136=>call!(gl,"glLineWidth",fn(f32)->();f(0)),
         2147=>call!(gl,"glStencilFunc",fn(u32,i32,u32)->();u(0),u(1) as i32,u(2)),
         2148=>call!(gl,"glStencilFuncSeparate",fn(u32,u32,i32,u32)->();u(0),u(1),u(2) as i32,u(3)),

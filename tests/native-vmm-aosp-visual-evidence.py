@@ -95,6 +95,30 @@ def geometry_diagnostic(lines):
     return dict(stock_geometry_commands=dict(zip(GEOMETRY_KEYS,vals)) if valid else None,
                 stock_geometry_command_status="valid" if valid else "invalid_or_ambiguous" if rows else "absent")
 
+QUERY_PREFIX="AOSP stock GLES state query diagnostic: "
+QUERY_KEYS=("integer","boolean","float")
+QUERY_RE=re.compile(re.escape(QUERY_PREFIX)+" ".join(k+r"=(0|[1-9][0-9]{0,19})" for k in QUERY_KEYS))
+REFUSE_QUERY_PREFIX="AOSP stock GLES refused query: "
+REFUSE_QUERY_RE=re.compile(re.escape(REFUSE_QUERY_PREFIX)+r"opcode=(2106|2109|2111) name=(0|[1-9][0-9]{0,9}) bytes=(0|[1-9][0-9]{0,9})")
+FBO_RECEIPT_PREFIX="AOSP stock GLES framebuffer query receipt: "
+FBO_RECEIPT_RE=re.compile(re.escape(FBO_RECEIPT_PREFIX)+r"name=([1-9][0-9]{0,9}) value=(0|[1-9][0-9]{0,9})")
+FBO_RECEIPT_NAMES=set(range(0xd52,0xd58))|{0x80a8,0x80a9,0x8b9a,0x8b9b}
+def query_diagnostic(lines):
+    rows=[QUERY_RE.fullmatch(line) for line in lines if line.startswith(QUERY_PREFIX)]
+    vals=tuple(map(int,rows[0].groups())) if len(rows)==1 and rows[0] else ()
+    ok=bool(vals) and max(vals)<1<<64
+    refused=[];receipts=[]
+    for line in lines:
+        if (m:=REFUSE_QUERY_RE.fullmatch(line)) and len(refused)<16:
+            op,n,b=map(int,m.groups());row=dict(opcode=op,name=n,bytes=b)
+            if max(n,b)<=0xffffffff and row not in refused:refused.append(row)
+        if (m:=FBO_RECEIPT_RE.fullmatch(line)) and len(receipts)<16:
+            n,v=map(int,m.groups());row=dict(name=n,value=v)
+            if n in FBO_RECEIPT_NAMES and v<=0xffffffff and row not in receipts:receipts.append(row)
+    return dict(stock_state_query_commands=dict(zip(QUERY_KEYS,vals)) if ok else None,
+                stock_state_query_command_status="valid" if ok else "invalid_or_ambiguous" if rows else "absent",
+                stock_refused_queries_first_16=refused,stock_framebuffer_query_receipts_first_16=receipts)
+
 FB_PREFIX="AOSP stock framebuffer diagnostic: "
 FB_REPLY_PREFIX="AOSP stock framebuffer param reply: "
 FB_NUM=r"(0|[1-9][0-9]{0,9})"
@@ -262,7 +286,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
-    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **raster_diagnostic(lines), **geometry_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
+    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **raster_diagnostic(lines), **geometry_diagnostic(lines), **query_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"
