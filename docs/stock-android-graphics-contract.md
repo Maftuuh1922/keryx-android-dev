@@ -67,3 +67,12 @@ then proved that all six events in the fixed two-frame gesture reached Linux
 evdev on the native VirtIO touchscreen. The fixed alternate X coordinate
 reached the real guest but was rejected as positive evidence. This is not an
 Android touch, application, or MCP test. No host input device is connected.
+
+## Chosen renderer direction: Rust only
+
+The project will use a first-party Rust renderer, not an optional C++
+Gfxstream backend. The new [software raster crate](../render-rust/README.md)
+and bounded passive wire decoder are independent foundations. Actual rendered
+pixels and resource lifetime checks use Rust with no graphics-library
+dependencies. They are not yet connected to the stock EGL guest. The official
+wire protocol is used as documentation, not as a linked renderer.

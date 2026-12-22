@@ -1,0 +1,416 @@
+//! Strict passive decoding for the first, checksum-free Gfxstream RenderControl
+//! requests. Independent Rust implementation of published wire fields only.
+//!
+//! References: Google Gfxstream guest sources:
+//! - https://github.com/google/gfxstream/blob/main/guest/OpenglSystemCommon/VirtioGpuPipeStream.cpp#L49-L98
+//! - https://github.com/google/gfxstream/blob/main/guest/OpenglSystemCommon/HostConnection.cpp#L220-L236
+//! - https://github.com/google/gfxstream/blob/main/guest/renderControl_enc/renderControl_enc.cpp
+//! - https://github.com/google/gfxstream/blob/main/guest/renderControl_enc/renderControl_opcodes.h
+//!
+//! Does not expose a device, implement a pipe or DRM, advertise capabilities,
+//! emulate EGL/GLES, or generate replies. A decoded opcode is not evidence of
+//! implementation. The separate process registration event never assigns a
+//! PUID. Any parsed PUID is guest-claimed data, never authenticated identity.
+
+use std::fmt;
+
+pub const MAX_INPUT_CHUNK: usize = 64 * 1024;
+pub const MAX_REPLY_STORAGE: u32 = 64 * 1024;
+
+const RENDER_SELECTOR: &[u8] = b"pipe:opengles\0";
+const PROCESS_SELECTOR: &[u8] = b"pipe:GLProcessPipe\0";
+const SELECTOR_MAX: usize = PROCESS_SELECTOR.len();
+const HEADER_SIZE: usize = 8;
+const MAX_REQUEST: usize = 20;
+const PROCESS_CONFIRM: [u8; 4] = 100u32.to_le_bytes();
+
+const GET_RENDERER_VERSION: u32 = 10000;
+const GET_EGL_VERSION: u32 = 10001;
+const QUERY_EGL_STRING: u32 = 10002;
+const GET_GL_STRING: u32 = 10003;
+const GET_CONFIG_COUNT: u32 = 10004;
+const GET_CONFIGS: u32 = 10005;
+const SET_PUID: u32 = 10033;
+const GET_HOST_EXTENSIONS: u32 = 10069;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Entry {
+    /// Start before the NUL-terminated VirtioGpuPipeStream service selector.
+    VirtioGpuPipe,
+    /// Start after the transport has independently selected the render service.
+    ConnectedRender,
+    /// Start after the transport has independently selected the process service.
+    ConnectedProcess,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    RendererVersion,
+    EglVersion,
+    EglString { name: u32, capacity: u32 },
+    GlString { name: u32, capacity: u32 },
+    ConfigCount,
+    Configs { capacity: u32 },
+    HostExtensions { capacity: u32 },
+    SetProcessId { guest_claimed_puid: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    ProcessRegistrationRequested,
+    RenderRequest(Request),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    Closed,
+    ChunkLimit,
+    ServiceNotAllowed,
+    NonzeroClientFlags,
+    InvalidProcessConfirmation,
+    ExtraProcessInput,
+    PacketLength { reported: u32 },
+    UnsupportedOpcode { opcode: u32 },
+    UnexpectedRequestLength { opcode: u32, reported: u32, expected: u32 },
+    InvalidOutputShape { opcode: u32 },
+    Incomplete,
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("graphics input decoder is closed"),
+            Self::ChunkLimit => f.write_str("graphics input chunk exceeds its byte budget"),
+            Self::ServiceNotAllowed => f.write_str("unsupported graphics pipe service"),
+            Self::NonzeroClientFlags => f.write_str("unsupported graphics client flags"),
+            Self::InvalidProcessConfirmation => f.write_str("invalid graphics process confirmation"),
+            Self::ExtraProcessInput => f.write_str("unexpected bytes after graphics process confirmation"),
+            Self::PacketLength { reported } => write!(f, "graphics request length {reported} is out of range"),
+            Self::UnsupportedOpcode { opcode } => write!(f, "unsupported graphics request {opcode}"),
+            Self::UnexpectedRequestLength { opcode, reported, expected } =>
+                write!(f, "graphics request {opcode} has length {reported}, expected {expected}"),
+            Self::InvalidOutputShape { opcode } =>
+                write!(f, "graphics request {opcode} has an invalid output buffer shape"),
+            Self::Incomplete => f.write_str("incomplete graphics input"),
+        }
+    }
+}
+
+impl std::error::Error for Fault {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Selector,
+    RenderFlags,
+    ProcessConfirm,
+    ProcessComplete,
+    Header,
+    Body { opcode: u32, total: usize },
+    Closed,
+}
+
+pub struct Ingress {
+    stage: Stage,
+    used: usize,
+    // All accepted initial requests fit this fixed stack buffer. No guest
+    // length drives allocation or consumption before validation.
+    packet: [u8; MAX_REQUEST],
+}
+
+impl Ingress {
+    pub fn new(entry: Entry) -> Self {
+        let stage = match entry {
+            Entry::VirtioGpuPipe => Stage::Selector,
+            Entry::ConnectedRender => Stage::RenderFlags,
+            Entry::ConnectedProcess => Stage::ProcessConfirm,
+        };
+        Self { stage, used: 0, packet: [0; MAX_REQUEST] }
+    }
+
+    /// Delivers completed, fully validated events in order. A later error
+    /// closes the decoder permanently; earlier completed events remain delivered.
+    /// This parser does not write guest replies. Callers must split large input
+    /// into bounded chunks and decide whether a real implementation can handle
+    /// any decoded request before exposing a connected transport.
+    pub fn push(&mut self, chunk: &[u8], mut emit: impl FnMut(Event)) -> Result<(), Fault> {
+        if self.stage == Stage::Closed {
+            return Err(Fault::Closed);
+        }
+        if chunk.len() > MAX_INPUT_CHUNK {
+            self.stage = Stage::Closed;
+            return Err(Fault::ChunkLimit);
+        }
+        for &byte in chunk {
+            match self.byte(byte) {
+                Ok(Some(event)) => emit(event),
+                Ok(None) => {}
+                Err(fault) => {
+                    self.stage = Stage::Closed;
+                    return Err(fault);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), Fault> {
+        match self.stage {
+            Stage::Closed => Err(Fault::Closed),
+            Stage::ProcessComplete | Stage::Header if self.used == 0 => Ok(()),
+            _ => Err(Fault::Incomplete),
+        }
+    }
+
+    fn byte(&mut self, byte: u8) -> Result<Option<Event>, Fault> {
+        match self.stage {
+            Stage::Selector => {
+                if self.used == SELECTOR_MAX {
+                    return Err(Fault::ServiceNotAllowed);
+                }
+                self.packet[self.used] = byte;
+                self.used += 1;
+                let selector = &self.packet[..self.used];
+                if selector == RENDER_SELECTOR {
+                    self.stage = Stage::RenderFlags;
+                    self.used = 0;
+                } else if selector == PROCESS_SELECTOR {
+                    self.stage = Stage::ProcessConfirm;
+                    self.used = 0;
+                } else if !RENDER_SELECTOR.starts_with(selector) && !PROCESS_SELECTOR.starts_with(selector) {
+                    return Err(Fault::ServiceNotAllowed);
+                }
+            }
+            Stage::RenderFlags => {
+                if byte != 0 {
+                    return Err(Fault::NonzeroClientFlags);
+                }
+                self.used += 1;
+                if self.used == 4 {
+                    self.stage = Stage::Header;
+                    self.used = 0;
+                }
+            }
+            Stage::ProcessConfirm => {
+                if byte != PROCESS_CONFIRM[self.used] {
+                    return Err(Fault::InvalidProcessConfirmation);
+                }
+                self.used += 1;
+                if self.used == PROCESS_CONFIRM.len() {
+                    self.stage = Stage::ProcessComplete;
+                    self.used = 0;
+                    return Ok(Some(Event::ProcessRegistrationRequested));
+                }
+            }
+            Stage::ProcessComplete => return Err(Fault::ExtraProcessInput),
+            Stage::Header => {
+                self.packet[self.used] = byte;
+                self.used += 1;
+                if self.used == HEADER_SIZE {
+                    let opcode = self.word(0);
+                    let reported = self.word(4);
+                    if !(HEADER_SIZE as u32..=MAX_REQUEST as u32).contains(&reported) {
+                        return Err(Fault::PacketLength { reported });
+                    }
+                    let expected = match opcode {
+                        GET_RENDERER_VERSION => 8,
+                        GET_CONFIG_COUNT => 12,
+                        GET_EGL_VERSION | GET_CONFIGS | GET_HOST_EXTENSIONS | SET_PUID => 16,
+                        QUERY_EGL_STRING | GET_GL_STRING => 20,
+                        _ => return Err(Fault::UnsupportedOpcode { opcode }),
+                    };
+                    if reported != expected {
+                        return Err(Fault::UnexpectedRequestLength { opcode, reported, expected });
+                    }
+                    if reported as usize == HEADER_SIZE {
+                        return self.request(opcode);
+                    }
+                    self.stage = Stage::Body { opcode, total: reported as usize };
+                }
+            }
+            Stage::Body { opcode, total } => {
+                self.packet[self.used] = byte;
+                self.used += 1;
+                if self.used == total {
+                    return self.request(opcode);
+                }
+            }
+            Stage::Closed => return Err(Fault::Closed),
+        }
+        Ok(None)
+    }
+
+    fn word(&self, offset: usize) -> u32 {
+        u32::from_le_bytes(self.packet[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn request(&mut self, opcode: u32) -> Result<Option<Event>, Fault> {
+        let invalid = Fault::InvalidOutputShape { opcode };
+        let sized_output = |first: u32, second: u32| {
+            if first == second && first <= MAX_REPLY_STORAGE {
+                Ok(first)
+            } else {
+                Err(invalid)
+            }
+        };
+        let request = match opcode {
+            GET_RENDERER_VERSION => Request::RendererVersion,
+            GET_EGL_VERSION if self.word(8) == 4 && self.word(12) == 4 => Request::EglVersion,
+            GET_CONFIG_COUNT if self.word(8) == 4 => Request::ConfigCount,
+            QUERY_EGL_STRING | GET_GL_STRING => {
+                let name = self.word(8);
+                // The encoder puts both the output slot size and the signed API
+                // capacity on the wire. A negative capacity appears as >4GiB.
+                let capacity = sized_output(self.word(12), self.word(16))?;
+                if opcode == QUERY_EGL_STRING {
+                    Request::EglString { name, capacity }
+                } else {
+                    Request::GlString { name, capacity }
+                }
+            }
+            GET_CONFIGS => {
+                let capacity = sized_output(self.word(8), self.word(12))?;
+                if capacity % 4 != 0 {
+                    return Err(invalid);
+                }
+                Request::Configs { capacity }
+            }
+            GET_HOST_EXTENSIONS => Request::HostExtensions {
+                capacity: sized_output(self.word(8), self.word(12))?,
+            },
+            SET_PUID => Request::SetProcessId {
+                guest_claimed_puid: u64::from_le_bytes(self.packet[8..16].try_into().unwrap()),
+            },
+            _ => return Err(invalid),
+        };
+        self.stage = Stage::Header;
+        self.used = 0;
+        Ok(Some(Event::RenderRequest(request)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Wire fixtures use the actual upstream little-endian opcode and total
+    // record sizes, with deliberately different fragmentation schedules.
+    const VERSION: &[u8] = &[0x10, 0x27, 0, 0, 8, 0, 0, 0];
+    const EGL_VERSION: &[u8] = &[0x11, 0x27, 0, 0, 16, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0];
+    const EGL_STRING: &[u8] = &[
+        0x12, 0x27, 0, 0, 20, 0, 0, 0, 0x55, 0x30, 0, 0, 32, 0, 0, 0, 32, 0, 0, 0,
+    ];
+    const GL_STRING: &[u8] = &[
+        0x13, 0x27, 0, 0, 20, 0, 0, 0, 3, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const CONFIG_COUNT: &[u8] = &[0x14, 0x27, 0, 0, 12, 0, 0, 0, 4, 0, 0, 0];
+    const CONFIGS: &[u8] = &[0x15, 0x27, 0, 0, 16, 0, 0, 0, 64, 0, 0, 0, 64, 0, 0, 0];
+    const EXTENSIONS: &[u8] = &[0x55, 0x27, 0, 0, 16, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0];
+    const PUID: &[u8] = &[0x31, 0x27, 0, 0, 16, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1];
+
+    #[test]
+    fn parses_real_bootstrap_shapes_across_every_fragmentation_size() {
+        let wire = [
+            RENDER_SELECTOR, &[0; 4], EXTENSIONS, VERSION, PUID, EGL_VERSION,
+            EGL_STRING, GL_STRING, CONFIG_COUNT, CONFIGS,
+        ].concat();
+        let expected = [
+            Request::HostExtensions { capacity: 256 },
+            Request::RendererVersion,
+            Request::SetProcessId { guest_claimed_puid: 0x0102_0304_0506_0708 },
+            Request::EglVersion,
+            Request::EglString { name: 0x3055, capacity: 32 },
+            Request::GlString { name: 0x1f03, capacity: 0 },
+            Request::ConfigCount,
+            Request::Configs { capacity: 64 },
+        ].map(Event::RenderRequest);
+        for size in 1..=wire.len() {
+            let mut parser = Ingress::new(Entry::VirtioGpuPipe);
+            let mut events = Vec::new();
+            for chunk in wire.chunks(size) {
+                parser.push(chunk, |e| events.push(e)).unwrap();
+            }
+            assert_eq!(events, expected, "fragment size={size}");
+            assert_eq!(parser.finish(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn accepts_process_confirmation_only_on_separate_process_stream() {
+        let bytes = [PROCESS_SELECTOR, &[100, 0, 0, 0]].concat();
+        let mut parser = Ingress::new(Entry::VirtioGpuPipe);
+        let mut events = Vec::new();
+        for chunk in bytes.chunks(3) {
+            parser.push(chunk, |e| events.push(e)).unwrap();
+        }
+        assert_eq!(events, [Event::ProcessRegistrationRequested]);
+        assert_eq!(parser.push(VERSION, |_| panic!()), Err(Fault::ExtraProcessInput));
+        let mut parser = Ingress::new(Entry::ConnectedProcess);
+        assert_eq!(parser.push(&[99, 0, 0, 0], |_| panic!()), Err(Fault::InvalidProcessConfirmation));
+        let mut parser = Ingress::new(Entry::ConnectedRender);
+        assert_eq!(parser.push(&[100, 0, 0, 0], |_| panic!()), Err(Fault::NonzeroClientFlags));
+    }
+
+    #[test]
+    fn incomplete_inputs_emit_nothing_and_cannot_finish() {
+        for prefix in [b"pipe:ope".as_slice(), &[0; 3], &VERSION[..7], &EGL_VERSION[..15]] {
+            let mut parser = Ingress::new(if prefix[0] == b'p' { Entry::VirtioGpuPipe } else { Entry::ConnectedRender });
+            if prefix[0] != 0 && prefix[0] != b'p' {
+                parser.push(&[0; 4], |_| panic!()).unwrap();
+            }
+            parser.push(prefix, |_| panic!()).unwrap();
+            assert_eq!(parser.finish(), Err(Fault::Incomplete));
+        }
+    }
+
+    #[test]
+    fn rejects_bad_lengths_opcodes_and_mismatched_bounded_output_shapes() {
+        let reject = |frame: &[u8], fault| {
+            let mut parser = Ingress::new(Entry::ConnectedRender);
+            parser.push(&[0; 4], |_| panic!()).unwrap();
+            assert_eq!(parser.push(frame, |_| panic!()), Err(fault));
+            assert_eq!(parser.push(VERSION, |_| panic!()), Err(Fault::Closed));
+        };
+        for len in [0, 7, 21, u32::MAX] {
+            let packet = [&VERSION[..4], &len.to_le_bytes()].concat();
+            reject(&packet, Fault::PacketLength { reported: len });
+        }
+        reject(&[0xff, 0x27, 0, 0, 8, 0, 0, 0], Fault::UnsupportedOpcode { opcode: 0x27ff });
+        reject(&[0x10, 0x27, 0, 0, 16, 0, 0, 0], Fault::UnexpectedRequestLength {
+            opcode: 10000, reported: 16, expected: 8,
+        });
+        let mut packet = EGL_STRING.to_vec();
+        packet[16] = 31;
+        reject(&packet, Fault::InvalidOutputShape { opcode: 10002 });
+        packet[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        packet[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        reject(&packet, Fault::InvalidOutputShape { opcode: 10002 });
+        let mut packet = CONFIGS.to_vec();
+        packet[8] = 63;
+        packet[12] = 63;
+        reject(&packet, Fault::InvalidOutputShape { opcode: 10005 });
+        let mut packet = EGL_VERSION.to_vec();
+        packet[12] = 8;
+        reject(&packet, Fault::InvalidOutputShape { opcode: 10001 });
+    }
+
+    #[test]
+    fn unknown_pipe_services_and_over_budget_chunks_fail_closed() {
+        let mut parser = Ingress::new(Entry::VirtioGpuPipe);
+        assert_eq!(parser.push(b"pipe:opengles-extra\0", |_| panic!()), Err(Fault::ServiceNotAllowed));
+        assert_eq!(parser.push(RENDER_SELECTOR, |_| panic!()), Err(Fault::Closed));
+        let mut parser = Ingress::new(Entry::ConnectedRender);
+        assert_eq!(parser.push(&[0; MAX_INPUT_CHUNK+1], |_| panic!()), Err(Fault::ChunkLimit));
+        assert_eq!(parser.finish(), Err(Fault::Closed));
+    }
+
+    #[test]
+    fn accepted_request_before_invalid_frame_does_not_legalize_remainder() {
+        let mut parser = Ingress::new(Entry::ConnectedRender);
+        let malformed = [0x10, 0x27, 0, 0, 7, 0, 0, 0];
+        let wire = [&[0; 4][..], VERSION, malformed.as_slice(), CONFIG_COUNT].concat();
+        let mut events = Vec::new();
+        assert_eq!(parser.push(&wire, |e| events.push(e)), Err(Fault::PacketLength { reported: 7 }));
+        assert_eq!(events, [Event::RenderRequest(Request::RendererVersion)]);
+        assert_eq!(parser.finish(), Err(Fault::Closed));
+    }
+}

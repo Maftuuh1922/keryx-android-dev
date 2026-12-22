@@ -1,0 +1,11 @@
+[package]
+name = "keryx-render-rust"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT"
+description = "Bounded first-party Rust software graphics foundation"
+
+[[bin]]
+name = "keryx-raster-smoke"
+path = "src/main.rs"

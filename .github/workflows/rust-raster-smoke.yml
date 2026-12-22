@@ -1,0 +1,74 @@
+name: First-party Rust CPU raster evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/rust-raster-smoke.yml"
+      - "tests/rust-raster-reference.py"
+      - "render-rust/**"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-rust-raster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and verify fixed Rust triangle and texture rasterization
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$PWD/evidence-rust-raster"
+          mkdir "$evidence"
+          fixture=$(mktemp -d "$RUNNER_TEMP/native-rust-raster.XXXXXXXX")
+          target="$fixture/target"
+          manifest="$PWD/render-rust/Cargo.toml"
+          cargo test --locked --offline --manifest-path "$manifest" --target-dir "$target"
+          cargo build --locked --offline --manifest-path "$manifest" --target-dir "$target" --release --bin keryx-raster-smoke
+          smoke="$target/release/keryx-raster-smoke"
+          "$smoke" --output "$fixture/positive.rgba" | tee "$evidence/positive.txt"
+          "$smoke" --output "$fixture/holdout.rgba" --holdout | tee "$evidence/holdout.txt"
+          grep -Fx 'RUST_RASTER_FRAME=COMPLETE' "$evidence/positive.txt"
+          grep -Fx 'RUST_RASTER_FRAME=COMPLETE' "$evidence/holdout.txt"
+          (cd "$fixture"; sha256sum positive.rgba holdout.rgba) > "$evidence/generated-rgba.sha256"
+          if "$smoke" --output "$fixture/positive.rgba" --holdout > "$evidence/refuse-existing.txt" 2>&1; then
+            echo 'Native renderer must not overwrite an existing output.' >&2
+            exit 1
+          fi
+          (cd "$fixture"; sha256sum --check --strict "$evidence/generated-rgba.sha256")
+          if ! python3 -I tests/rust-raster-reference.py --actual "$fixture/positive.rgba" --holdout "$fixture/holdout.rgba" \
+            --png "$evidence/verified-rust-raster.png" > "$evidence/independent-reference.json" 2> "$evidence/reference-error.txt"; then
+            sed 's/^/reference | /' "$evidence/reference-error.txt" >&2
+            exit 1
+          fi
+          cat "$evidence/independent-reference.json"
+          {
+            echo '### Native Rust CPU raster matched the independent reference'
+            echo 'Every byte of the actual 64×48 RGBA triangle, texture, depth and alpha-blend fixture matched an independent exact-rational reference. The alternate scene matched its distinct reference, not the positive, and the Rust CLI refused to overwrite existing output.'
+            echo 'The PNG comes from the verified native output. This is not a GPU-acceleration, GLES or Android boot milestone.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save the verified native raster and comparison receipt
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rust-raster-evidence
+          path: evidence-rust-raster/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rust-raster-failure
+          path: evidence-rust-raster/
+          if-no-files-found: ignore
+          retention-days: 7
