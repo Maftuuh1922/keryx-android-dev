@@ -52,7 +52,7 @@ fn progress(s:&str)->bool{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Finding { Trace, HardFailure }
 
-fn hvc_finding(raw:&[u8])->Option<Finding>{
+fn hvc_row(raw:&[u8])->Option<(&str,&str,String)>{
     let raw=raw.strip_suffix(b"\r").unwrap_or(raw);
     if !safe(raw){return None;}
     let row=std::str::from_utf8(raw).ok()?;
@@ -64,7 +64,43 @@ fn hvc_finding(raw:&[u8])->Option<Finding>{
     let tag=word(&mut rest)?;
     let body=rest.trim_start_matches(' ').strip_prefix(':')?.trim_start_matches(' ');
     if body.is_empty(){return None;}
-    let lower=body.to_ascii_lowercase();
+    Some((priority,tag,body.to_ascii_lowercase()))
+}
+
+// Fixed category strings only: never expose arbitrary message text, IDs,
+// addresses or paths into the CI diagnostic artifact.
+fn failure_category(raw:&[u8])->Option<&'static str>{
+    let (priority,tag,lower)=hvc_row(raw)?;
+    let msg=lower.as_str();
+    let debug=tag=="DEBUG" && priority=="F" && msg.starts_with("abort message:");
+    let core=matches!(tag,"SurfaceFlinger"|"RenderEngine"|"EGL"|"EGL_emulation"|"libEGL") || debug;
+    let error=matches!(priority,"E"|"F"|"W");
+    if !error {return None;}
+    if core {
+        if contains_any(msg,&["no suitable eglconfig found, trying","no suitable eglconfig found; trying"]) {return Some("config_retry");}
+        if contains_any(msg,&["no suitable eglconfig","no eglconfig","failed to find egl config","could not find egl config","couldn't find egl config"]) {return Some("config_missing");}
+        if msg.contains("eglquerystring")&&contains_any(msg,&["failed","failure","null"]) {return Some("egl_query");}
+        if contains_any(msg,&["eglcontext creation failed","failed to create egl context","failed to create context","eglcreatecontext failed","could not create context"]) {return Some("context_create");}
+        if contains_any(msg,&["can't create placeholder pbuffer","failed to create pbuffer","eglcreatepbuffersurface failed"]) {return Some("pbuffer_create");}
+        if contains_any(msg,&["can't make placeholder pbuffer current","eglmakecurrent failed","failed to make current"]) {return Some("make_current");}
+        if contains_any(msg,&["glgetstring failed","glgetstring returned null","failed to query gl string"]) {return Some("gl_string");}
+        if contains_any(msg,&["failed to initialize egl","couldn't initialize egl","unable to initialize egl","eglinitialize failed"]) {return Some("egl_init");}
+        if contains_any(msg,&["failed to initialize renderengine","failed to create renderengine","renderengine initialization failure","failed to initialize surfaceflinger"]) {return Some("renderengine");}
+    }
+    if matches!(tag,"HostConnection"|"GFXSTREAM"|"gfxstream"|"EGL_emulation")&&
+        contains_any(msg,&["failed to establish connection with the host","failed to connect to opengles pipe","failed to get rendercontrol encoder","host connection failed"]) {
+        return Some("host_connection");
+    }
+    if (core||tag=="hwc"||tag=="servicemanager"||tag=="AndroidRuntime")&&
+        contains_any(msg,&["failed","failure","unable","cannot","not found","unavailable"]) {
+        if contains_any(msg,&["graphics.allocator","graphics.mapper","gralloc"]) {return Some("gralloc");}
+        if contains_any(msg,&["graphics.composer","hwcomposer","icomposer","composer service"]) {return Some("composer");}
+    }
+    None
+}
+
+fn hvc_finding(raw:&[u8])->Option<Finding>{
+    let (priority,tag,lower)=hvc_row(raw)?;
     if tag=="DEBUG" {
         return (priority=="F"&&lower.starts_with("abort message: ")&&graphics_name(&lower))
             .then_some(Finding::Trace);
@@ -107,12 +143,19 @@ pub struct Graphics{
     hvc_rows:usize,
     com1_rows:usize,
     failed:bool,
+    categories:std::collections::BTreeSet<&'static str>,
 }
 impl Graphics{
+    fn category(&mut self,category:&'static str) {
+        if self.categories.insert(category) {
+            eprintln!("AOSP stock graphics failure category: {category}");
+        }
+    }
     pub fn hvc(&mut self,b:&[u8]){
         for &v in b{
             if v==b'\n'{
                 if !self.overflow{
+                    if let Some(category)=failure_category(&self.line){self.category(category);}
                     if let Some(event)=hvc_finding(&self.line){
                         let is_first_hard=event==Finding::HardFailure&&!self.failed;
                         self.failed|=event==Finding::HardFailure;
@@ -130,6 +173,7 @@ impl Graphics{
     }
     pub fn com1(&mut self,body:&str){
         if let Some(event)=com1_finding(body){
+            if event==Finding::HardFailure{self.category("surfaceflinger_exit");}
             let is_first_hard=event==Finding::HardFailure&&!self.failed;
             self.failed|=event==Finding::HardFailure;
             if self.com1_rows<MAX_COM1_ROWS||is_first_hard{
@@ -168,11 +212,20 @@ mod tests{
         assert!(hvc_finding(fmt("vold","I","No EGL available").as_bytes()).is_none());
         assert!(hvc_finding(fmt("AndroidRuntime","E","private app failure").as_bytes()).is_none());
         assert!(hvc_finding(fmt("SurfaceFlinger","E","EGL error\x1b").as_bytes()).is_none());
+        assert_eq!(failure_category(fmt("RenderEngine","W","no suitable EGLConfig found, trying a simpler query").as_bytes()),Some("config_retry"));
+        assert_eq!(failure_category(fmt("RenderEngine","F","no suitable EGLConfig found, giving up").as_bytes()),Some("config_missing"));
+        assert_eq!(failure_category(fmt("DEBUG","F","Abort message: 'EGLContext creation failed'").as_bytes()),Some("context_create"));
+        assert_eq!(failure_category(fmt("RenderEngine","F","can't create placeholder pbuffer").as_bytes()),Some("pbuffer_create"));
+        assert_eq!(failure_category(fmt("RenderEngine","F","can't make placeholder pbuffer current").as_bytes()),Some("make_current"));
+        assert_eq!(failure_category(fmt("vold","I","no suitable EGLConfig found, giving up").as_bytes()),None);
+        assert_eq!(failure_category(fmt("RenderEngine","I","no suitable EGLConfig found, giving up").as_bytes()),None);
         let mut g=Graphics::default();
         g.hvc(hard.as_bytes());
         assert!(!g.hard_failure_seen());
         g.hvc(b"\r\n");
         assert!(g.hard_failure_seen());
+        assert_eq!(g.categories.iter().copied().collect::<Vec<_>>(),vec!["egl_init"]);
+        g.hvc(hard.as_bytes());g.hvc(b"\n");assert_eq!(g.categories.len(),1);
         assert_eq!(com1_finding("init: Service 'surfaceflinger' (pid 71) exited with status 1"),Some(Finding::HardFailure));
         assert_eq!(com1_finding("init: Service 'surfaceflinger' (pid 71) exited with status 0"),Some(Finding::Trace));
         assert!(com1_finding("init: starting service 'unrelated'").is_none());

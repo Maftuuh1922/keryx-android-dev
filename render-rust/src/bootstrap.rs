@@ -109,8 +109,39 @@ struct Owner {
     processes: BTreeMap<u64, PipeId>,
 }
 
+/// Bounded scalar evidence; no guest byte arrays, pointers or shader text.
+/// Flags: explicit SURFACE/RENDERABLE, true RECORDABLE/FB_TARGET, explicit
+/// CONFIG_ID, unknown key, present RECORDABLE/FB_TARGET in bits 0 through 7.
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct SelectionDiagnostics{
+    pub attempts:u32,pub with_output:u32,pub count_only:u32,
+    pub matches:u32,pub no_matches:u32,pub errors:u32,
+    pub pairs:u32,pub surface_mask:u32,pub api_mask:u32,pub flags:u32,pub result:i32,
+}
+impl SelectionDiagnostics{
+    fn observe(&mut self,attrs:&[u32],out_bytes:u32,result:i32){
+        self.attempts+=1;
+        if out_bytes==0 {self.count_only+=1;} else {self.with_output+=1;}
+        match result.cmp(&0){std::cmp::Ordering::Greater=>self.matches+=1,
+            std::cmp::Ordering::Equal=>self.no_matches+=1,std::cmp::Ordering::Less=>self.errors+=1}
+        self.result=result;self.pairs=(attrs.len()/2) as u32;self.surface_mask=0;self.api_mask=1;self.flags=0;
+        for a in attrs.chunks_exact(2){
+            match a[0]{
+                0x3033=>{self.surface_mask=a[1];self.flags|=1;},
+                0x3040=>{self.api_mask=a[1];self.flags|=2;},
+                0x3142=>{self.flags|=64;if a[1]==1{self.flags|=4;}},
+                0x3147=>{self.flags|=128;if a[1]==1{self.flags|=8;}},
+                0x3028=>self.flags|=16,
+                id if !crate::host_egl::ATTRIBUTES.contains(&(id as i32))=>self.flags|=32,
+                _=>{},
+            }
+        }
+    }
+}
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct HostEglDiagnostics {
+    pub selection:SelectionDiagnostics,pub es1_verified:bool,pub es1_egl_error:u32,
+    pub last_egl_string_name:u32,pub last_egl_string_capacity:u32,pub last_egl_string_status:i32,
     pub driver_major:i32,pub driver_minor:i32,
     pub config_matches:u32,pub context_creates:u32,pub surface_creates:u32,pub make_currents:u32,
     pub current_context:u32,pub current_draw:u32,pub current_read:u32,
@@ -153,6 +184,9 @@ impl Session {
         host.enable_live_es2_row(context.es1);
         Ok(Self{host:Some(host),context:Some(context),mode:BootstrapMode::ControlDiagnostics,..Default::default()})
     }
+    pub fn host_context_es1(&self)->Option<bool>{Some(self.context.as_ref()?.es1)}
+    pub fn host_context_renderer(&self)->Option<&str>{self.context.as_ref()?;Some(&self.host.as_ref()?.renderer)}
+    pub fn host_context_es1_egl_error(&self)->Option<u32>{Some(self.context.as_ref()?.es1_egl_error)}
     /// Only the latest refusal is retained; no untrusted payload or PUID.
     pub fn last_refused_opcode(&self,id:PipeId)->Option<u32>{
         self.last_refusal.filter(|(pipe,_)|*pipe==id).map(|(_,op)|op)
@@ -184,7 +218,7 @@ impl Session {
         let id = PipeId(next_id()?);
         self.pipes.insert(id, Pipe {
             owner, ingress: if self.context.is_some(){Ingress::host_live(Entry::VirtioGpuPipe)}else if self.host.is_some(){Ingress::host_configs(Entry::VirtioGpuPipe)}else{Ingress::new(Entry::VirtioGpuPipe)},
-            host_progress:self.host.as_ref().map(|h|HostEglDiagnostics{driver_major:h.major,driver_minor:h.minor,..Default::default()}).unwrap_or_default(),
+            host_progress:self.host.as_ref().map(|h|HostEglDiagnostics{driver_major:h.major,driver_minor:h.minor,es1_verified:self.host_context_es1().unwrap_or(false),es1_egl_error:self.host_context_es1_egl_error().unwrap_or(0),..Default::default()}).unwrap_or_default(),
             bound: None, events: 0, output_bytes: 0,
             diagnostics:ControlProgress::default(), last_render_request:None,
         });
@@ -328,6 +362,9 @@ impl Session {
                             append_status(&mut reply,pipe.output_bytes,cap,status)?;
                             if status>0{reply[start..start+s.len()].copy_from_slice(s);}
                             pipe.host_progress.egl_strings+=1;
+                            pipe.host_progress.last_egl_string_name=name;
+                            pipe.host_progress.last_egl_string_capacity=capacity;
+                            pipe.host_progress.last_egl_string_status=status;
                         }
                         Request::ConfigCount=>{
                             append_status(&mut reply,pipe.output_bytes,4,1)?;
@@ -352,6 +389,7 @@ impl Session {
                             // its guest-visible index is zero, not EGL_CONFIG_ID.
                             append_status(&mut reply,pipe.output_bytes,output_bytes as usize,status)?;
                             pipe.host_progress.config_choices+=1;
+                            if self.context.is_some(){pipe.host_progress.selection.observe(attrs,output_bytes,status);}
                             if output_bytes>0 && status>0{pipe.host_progress.config_matches+=1;}
                         }
                         _=>unreachable!()
@@ -732,6 +770,48 @@ mod tests {
         assert_eq!(s.last_refused_opcode(id),Some(10008));
         assert!(s.feed(other,&packet(0x4711,&[])).is_err());
         assert_eq!(s.last_refused_opcode(other),Some(0x4711));
+    }
+
+    #[test]
+    fn typed_selection_diagnostics_counts_null_outputs_and_outcomes_independently(){
+        let mut d=SelectionDiagnostics::default();
+        d.observe(&[],0,0);
+        assert_eq!((d.api_mask,d.surface_mask,d.flags,d.pairs),(1,0,0,0));
+        d.observe(&[0x3033,1,0x3040,4],0,1);
+        d.observe(&[0x3033,4,0x3142,1,0x3147,1],4,0);
+        assert_eq!((d.surface_mask,d.api_mask,d.flags),(4,1,1|4|8|64|128));
+        d.observe(&[0x3028,21,0x1234,0],4,-0x3004);
+        assert_eq!((d.attempts,d.with_output,d.count_only,d.matches,d.no_matches,d.errors),(4,2,2,1,2,1));
+        assert_eq!((d.pairs,d.flags,d.result),(2,16|32,-0x3004));
+    }
+    #[test]
+    #[cfg(target_os="linux")]
+    #[ignore="real driver required"]
+    fn stock_chooser_id_ignores_implicit_es1_but_keeps_pbuffer_limits(){
+        let mut s=Session::with_host_context().unwrap();
+        let es1=s.host_context_es1().unwrap();
+        assert!(!s.host_context_renderer().unwrap().is_empty());
+        let host=s.host.as_ref().unwrap();
+        let real=host.config_id as u32;
+        assert_eq!(host.choose_live(&[0x3028,real]),1);
+        assert_eq!(host.choose_live(&[0x3028,real+1]),0);
+        assert_eq!(host.choose_live(&[]),es1 as i32);
+        assert_eq!(host.choose_live(&[0x3033,4,0x3040,4]),0); // native window remains unavailable
+        assert_eq!(host.choose_live(&[0x3142,1,0x7777,0]),-0x3004);
+        let(owner,_,puid)=baseline(&mut s);let id=s.open_pipe(owner).unwrap();s.feed(id,RENDER).unwrap();s.feed(id,&set(puid)).unwrap();
+        let req=|op:u32,args:&[u32]|{
+            let mut out=op.to_le_bytes().to_vec();out.extend(((8+4*args.len()) as u32).to_le_bytes());
+            for n in args{out.extend(n.to_le_bytes());} out
+        };
+        for (capacity,slots) in [(0,0),(4,1)]{
+            let result=s.feed(id,&req(10006,&[12,0x3028,real,0x3038,12,capacity,slots])).unwrap();
+            assert_eq!(&result[capacity as usize..],&1i32.to_le_bytes());
+        }
+        let ext=s.feed(id,&req(10002,&[0x3055,4,4])).unwrap();
+        assert_eq!(ext,[0;8]); // host-only extensions aren't promoted
+        let d=s.host_egl_diagnostics(id).unwrap();assert_eq!(d.config_matches,1);
+        assert_eq!((d.selection.attempts,d.selection.count_only,d.selection.with_output,d.selection.matches),(2,1,1,2));
+        assert_eq!((d.last_egl_string_name,d.last_egl_string_capacity,d.last_egl_string_status),(0x3055,4,0));
     }
 
 }

@@ -51,21 +51,29 @@ impl HostEgl {
     pub(crate) fn choose_live(&self,attrs:&[u32])->i32 {
         let mut normalized=Vec::with_capacity(attrs.len()+4);
         let(mut surface,mut api,mut recordable,mut fb_target)=(false,false,false,false);
+        let mut android_matches=true;
+        let mut requested_id=None;
         for pair in attrs.chunks_exact(2){
             let(k,v)=(pair[0],pair[1]);
             if matches!(k,0x3142|0x3147){
                 let slot=if k==0x3142{&mut recordable}else{&mut fb_target};
                 if *slot || !matches!(v,0|1|u32::MAX){return -0x3004;} *slot=true;
-                if v==1{return 0;} // unsupported Android capability, not malformed
+                android_matches &= v!=1; // unsupported, but later malformed keys still error
                 continue;
             }
+            if k==0x3028 && v!=u32::MAX{requested_id=Some(v);}
             surface|=k==0x3033;api|=k==0x3040;normalized.extend(pair);
         }
-        // Upstream RenderControl overrides the implicit native-window match
-        // with zero when SURFACE_TYPE is missing. EGL's implicit client is ES1.
+        // Upstream rcChooseConfig uses a zero mask when SURFACE_TYPE is
+        // omitted. The independent default client filter is still ES1.
         if !surface{normalized.extend([0x3033,0]);}
         if !api{normalized.extend([0x3040,1]);}
-        self.choose(&normalized)
+        let matched=self.choose(&normalized);
+        if matched<0{return matched;}
+        // EGL_CONFIG_ID addresses a particular existing config, independent
+        // of implied selection requirements. This grants no SURFACE_TYPE bits.
+        if let Some(id)=requested_id{return i32::from(id==self.config_id as u32);}
+        i32::from(matched==1 && android_matches)
     }
     /// Match only explicit storage constraints. Defaults for surface/client
     /// API are native window/ES1, neither promised by this guest wire path.

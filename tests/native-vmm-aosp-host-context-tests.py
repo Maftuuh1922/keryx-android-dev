@@ -51,6 +51,54 @@ class StockContext(unittest.TestCase):
         self.assertFalse(ok);self.assertEqual(report["refused_wire_opcodes_not_a_pass_criterion"],[10008])
         _,report=V["inspect"](no_context+[extra[0]]*30,1,SHA,SHA)
         self.assertEqual(len(report["refused_wire_opcodes_not_a_pass_criterion"]),16)
+    def test_chooser_absence_zero_rejection_and_count_only_are_distinct(self):
+        fn=V["selection_diagnostics"]
+        def counts(n,m,z,r,w):
+            return f"AOSP stock EGL chooser counts: requests={n} matched={m} zero={z} rejected={r} output_matches={w}"
+        self.assertIsNone(fn([])["chooser_request_issued"])
+        self.assertIs(fn([counts(0,0,0,0,0)])["chooser_request_issued"],False)
+        for rows in ([counts(7,1,3,2,1)],[counts(2,1,1,0,2)],[counts(0,0,0,0,0)]*2):
+            self.assertIsNone(fn(rows)["chooser_counts"])
+        records=[counts(5,3,1,1,1),"AOSP stock EGL chooser attempt: pairs=4 surface=1 api=4 flags=0 status=-12292 output=true"]
+        d=fn(records)
+        self.assertTrue(d["chooser_request_issued"]);self.assertEqual(d["chooser_counts"]["output_matches_produced"],1)
+        self.assertEqual(d["chooser_attempts_first_16"][0]["signed_result"],-12292)
+        self.assertFalse(test(records));self.assertTrue(test(POSITIVE+records))
+    def test_diagnostic_privacy_size_and_projection(self):
+        attempt="AOSP stock EGL chooser attempt: pairs=1 surface=1 api=4 flags=0 status=0 output=false"
+        prefix="AOSP stock EGL string reply: "
+        lines=[attempt]*22+["AOSP stock EGL driver ES1 pbuffer: verified=false",
+                "AOSP stock graphics failure category: gralloc",
+                "AOSP stock graphics failure category: gralloc",
+                "AOSP stock graphics failure category: PRIVATE-TEST",
+                prefix+"name=12371 capacity=0 status=-13",prefix+"name=12371 capacity=13 status=13",
+                prefix+"name=12373 capacity=0 status=0",prefix+"name=999999 capacity=1 status=1",
+                prefix+"name=12371 capacity=65537 status=12",
+                "AOSP guest HVC1 graphics diagnostic: "+prefix+"name=12371 capacity=0 status=-42"]
+        record=V["selection_diagnostics"](lines)
+        self.assertEqual(len(record["chooser_attempts_first_16"]),16)
+        self.assertFalse(record["host_es1_pbuffer_verified"])
+        self.assertEqual(record["observed_stock_graphics_categories"],["gralloc"])
+        self.assertNotIn("PRIVATE-TEST",json.dumps(record))
+        strings=record["stock_egl_string_replies_consumed_first_16"]
+        self.assertEqual([(x["name"],x["kind"]) for x in strings],
+                         [("vendor","size_query"),("vendor","data_query"),("extensions","size_query")])
+    def test_es1_error_never_implies_capability_or_stock_success(self):
+        f=V["selection_diagnostics"];prefix="AOSP stock EGL driver ES1 error: code="
+        for code in (0,0x3005,0xffffffff):
+            row=[prefix+str(code)]
+            self.assertEqual(f(row)["host_es1_egl_error_code"],code)
+            self.assertIsNone(f(row)["host_es1_pbuffer_verified"]);self.assertFalse(test(row))
+        for rows in ([],[prefix+"4294967296"],[prefix+"-1"],[prefix+"0"]*2,
+                     [prefix+"0 X"],["AOSP guest COM1 graphics diagnostic: "+prefix+"0"]):
+            self.assertIsNone(f(rows)["host_es1_egl_error_code"])
+    def test_exact_termination_only_no_arbitrary_error_content(self):
+        src=V["TERMINATIONS"];example=next(iter(src))
+        d=V["selection_diagnostics"]([example,example,example+" private payload",
+                                     "AOSP guest COM1 graphics diagnostic: "+example])
+        self.assertEqual(d["native_termination_categories"],["post_data_gpu_grace_expired"])
+        self.assertNotIn("private payload",json.dumps(d))
+        self.assertEqual(set(V["selection_diagnostics"](src)["native_termination_categories"]),set(src.values()))
     def test_success_exit_and_stock_integrity(self):
         for status in (1,124,137,142):self.assertFalse(test(POSITIVE,status=status))
         self.assertFalse(test(POSITIVE,before=""));self.assertFalse(test(POSITIVE,after="00"*32))

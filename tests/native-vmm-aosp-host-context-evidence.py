@@ -28,6 +28,71 @@ REFUSED=re.compile(r"AOSP stock EGL decoder refused channel: opcode=Some\(([0-9]
 MAX_LOG=4<<20
 STOCK_SHA="9ff93858f8162f25ba9b087ccd867a9332763ae9c6ac189eebc0068eec76e759"
 
+# Only these short tokens or numeric fields can leave the private VM log.
+# Absence is unknown, never inferred as a count of zero.
+CATEGORIES=frozenset(("egl_init","egl_query","config_retry","config_missing","context_create",
+    "pbuffer_create","make_current","gl_string","renderengine","surfaceflinger_exit","gralloc",
+    "composer","host_connection"))
+U=r"([0-9]{1,10})"; I=r"(-?[0-9]{1,10})"; B=r"(true|false)"
+COUNTS=re.compile(r"AOSP stock EGL chooser counts: requests="+U+" matched="+U+" zero="+U+" rejected="+U+" output_matches="+U)
+ATTEMPT=re.compile(r"AOSP stock EGL chooser attempt: pairs="+U+" surface="+U+" api="+U+" flags="+U+" status="+I+" output="+B)
+ES1=re.compile(r"AOSP stock EGL driver ES1 pbuffer: verified="+B)
+ES1_ERROR=re.compile(r"AOSP stock EGL driver ES1 error: code="+U)
+STRINGS=re.compile(r"AOSP stock EGL string reply: name="+U+" capacity="+U+" status="+I)
+CAT="AOSP stock graphics failure category: "
+TERMINATIONS={
+    "android-agent-native-vmm: stock /data and GPU control passed, but no complete real EGL context/pbuffer/binding replies were read":"post_data_gpu_grace_expired",
+    "android-agent-native-vmm: stock ACPI/Goldfish observation reached its time budget without all real proofs":"total_observation_budget_expired",
+}
+ENUM={0x3053:"vendor",0x3054:"version",0x3055:"extensions",0x308d:"client_apis"}
+
+def selection_diagnostics(lines):
+    snapshot=None; count_records=0; es1=None; es1_records=0
+    es1_error=None; es1_error_records=0
+    tries=[]; strings=[]; cats=[]; termination=[]
+    for line in lines:
+        if line in TERMINATIONS:
+            name=TERMINATIONS[line]
+            if name not in termination:termination.append(name)
+            continue
+        if line.startswith(CAT):
+            label=line[len(CAT):]
+            if label in CATEGORIES and label not in cats:cats.append(label)
+            continue
+        if m:=COUNTS.fullmatch(line):
+            count_records+=1
+            n,matches,zero,rejected,outputs=map(int,m.groups())
+            if max(n,matches,zero,rejected,outputs)<=0xffffffff and n==matches+zero+rejected and outputs<=matches:
+                snapshot={"requests":n,"matched_including_count_only":matches,"zero":zero,
+                          "rejected":rejected,"output_matches_produced":outputs}
+            continue
+        if m:=ES1.fullmatch(line):
+            es1_records+=1;es1=m.group(1)=="true";continue
+        if m:=ES1_ERROR.fullmatch(line):
+            es1_error_records+=1;code=int(m.group(1))
+            es1_error=code if code<=0xffffffff else None
+            continue
+        if m:=ATTEMPT.fullmatch(line):
+            pairs,surface,api,flags,status=map(int,m.groups()[:-1])
+            if (len(tries)<16 and pairs<=32 and max(surface,api,flags)<=0xffffffff
+                    and -0x80000000<=status<=0x7fffffff):
+                tries.append({"attribute_pairs":pairs,"surface_mask":surface,"client_api_mask":api,
+                              "request_flags":flags,"signed_result":status,"has_output_slot":m.group(6)=="true"})
+            continue
+        if m:=STRINGS.fullmatch(line):
+            name,cap,ret=map(int,m.groups())
+            if len(strings)<16 and name in ENUM and cap<=65536 and -65536<=ret<=cap:
+                strings.append({"name":ENUM[name],"capacity_bytes":cap,"signed_result":ret,
+                                "kind":"size_query" if cap==0 else "data_query"})
+    if count_records!=1:snapshot=None
+    return {"chooser_counts":snapshot,
+            "chooser_request_issued":None if snapshot is None else snapshot["requests"]>0,
+            "chooser_attempts_first_16":tries,"host_es1_pbuffer_verified":es1 if es1_records==1 else None,
+            # Zero means no driver EGL error captured, not proof of ES1.
+            "host_es1_egl_error_code":es1_error if es1_error_records==1 else None,
+            "stock_egl_string_replies_consumed_first_16":strings,
+            "observed_stock_graphics_categories":cats,"native_termination_categories":termination}
+
 def inspect(lines,status,before,after):
     all_lines=list(lines)
     seen={};duplicate=set(); watched=set(REQUIRED)|{CHOOSE}
@@ -72,6 +137,7 @@ def inspect(lines,status,before,after):
         scope="stock Android 17 AOSP, real driver context/pbuffer/current replies; not a displayed frame, launcher, or boot-complete",
         stock_system_sha256_expected=STOCK_SHA,inherited=inherited,required_markers_missing=missing,
         refused_wire_opcodes_not_a_pass_criterion=refused,
+        selection_diagnostics_not_pass_criteria=selection_diagnostics(all_lines),
         duplicate_markers=sorted(duplicate),valid_evidence_order=ordered,contradictory_egl_status=conflict,
         stock_driver_backed_table_read=TABLE in seen,stock_wire_choose_match_read=choose,
         stock_driver_context_handle_read=CONTEXT in seen,stock_driver_pbuffer_handle_read=SURFACE in seen,

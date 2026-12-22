@@ -4,7 +4,7 @@ use crate::{bootstrap::PipeId, fixture_gl::Progress, invalid};
 use std::{io::{self,Result},sync::mpsc::{self,SyncSender},thread::JoinHandle};
 type Answer=Result<(Vec<u8>,Progress)>;
 enum Command { Packet(PipeId,u32,Vec<u8>,SyncSender<Answer>),Close(PipeId),Stop }
-pub(crate) struct Lane{pub(crate) es1:bool,tx:SyncSender<Command>,worker:Option<JoinHandle<()>>}
+pub(crate) struct Lane{pub(crate) es1:bool,pub(crate) es1_egl_error:u32,tx:SyncSender<Command>,worker:Option<JoinHandle<()>>}
 impl Lane {
     pub(crate) fn new()->Result<Self>{Self::for_config(None)}
     pub(crate) fn for_config(expected:Option<i32>)->Result<Self>{
@@ -17,7 +17,7 @@ impl Lane {
                 };
                 if let Some(id)=expected{if driver.config_id().ok()!=Some(id){let _=ready.send(Err(invalid("persistent driver config mismatch")));return;}}
                 let es1=expected.is_some() && driver.prove_es1();
-                if ready.send(Ok(es1)).is_err(){return;}
+                if ready.send(Ok((es1,driver.es1_egl_error))).is_err(){return;}
                 let mut owner=None;
                 while let Ok(c)=rx.recv(){ match c {
                     Command::Packet(id,op,body,ret)=>{
@@ -29,8 +29,8 @@ impl Lane {
                     Command::Close(_)=>{},Command::Stop=>break,
                 }}
             })?;
-            let es1=opened.recv().map_err(|_|io::Error::other("host graphics worker initialization failed"))??;
-            Ok(Self{es1,tx,worker:Some(worker)})
+            let (es1,es1_egl_error)=opened.recv().map_err(|_|io::Error::other("host graphics worker initialization failed"))??;
+            Ok(Self{es1,es1_egl_error,tx,worker:Some(worker)})
         }
         #[cfg(not(target_os="linux"))]{Err(io::Error::other("system-EGL drawing requires Linux"))}
     }

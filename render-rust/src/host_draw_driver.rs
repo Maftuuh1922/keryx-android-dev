@@ -39,7 +39,7 @@ impl Resources {fn id(&mut self)->R<u32>{
 }}
 pub(crate) struct Driver{
     // Drop Owned first: EGL symbols are still backed by the open libraries.
-    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,es1:bool,
+    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,es1:bool,pub(crate) es1_egl_error:u32,
 }
 impl Driver{
     pub(crate) fn open()->R<Self>{
@@ -61,11 +61,14 @@ impl Driver{
                 return Err(fail("requires true non-multisampled RGBA8 backing"));
             }
         }
-        Ok(Self{d,cfg,egl,gl,r:Default::default(),es1:false})
+        Ok(Self{d,cfg,egl,gl,r:Default::default(),es1:false,es1_egl_error:0})
     }
     // Other system loaders may omit ES1. Do not expose its bit without a
     // genuine ES1 context, exact version, and verified readback on this config.
     pub(crate) fn prove_es1(&mut self)->bool{
+        let error_code=|egl:&Lib|->R<u32>{Ok(call!(egl,"eglGetError",fn()->u32;))};
+        let _=error_code(&self.egl); // discard older, unrelated EGL errors
+        self.es1_egl_error=0;
         let result=(||->R<()>{
             let mut mask=0;
             if call!(self.egl,"eglGetConfigAttrib",fn(P,P,i32,*mut i32)->B;self.d.display,self.cfg,0x3040,&mut mask)==0 || mask&1==0{return Err(fail("no ES1 driver bit"));}
@@ -83,6 +86,9 @@ impl Driver{
             if got!=[255,0,0,255].repeat(4){return Err(fail("ES1 framebuffer mismatch"));}
             Ok(())
         })();
+        if result.is_err(){
+            self.es1_egl_error=error_code(&self.egl).ok().filter(|&n|n!=0x3000).unwrap_or(0);
+        }
         #[cfg(test)] if let Err(e)=&result {eprintln!("Optional driver ES1 proof: {e}");}
         self.reset();self.es1=result.is_ok();self.es1
     }

@@ -7,12 +7,12 @@ use std::{io,collections::BTreeMap};
 const MAX_LEASES:usize=4;
 struct Lease{lane:Lane, key:PipeId, binding:Option<PipeId>}
 pub(crate) struct Host {
-    config:i32,pub(crate) es1:bool,
+    config:i32,pub(crate) es1:bool,pub(crate) es1_egl_error:u32,
     spare:Option<Lane>,
     leases:BTreeMap<u64,Lease>,
 }
 impl Host{
-    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{config,es1:spare.es1,spare:Some(spare),leases:BTreeMap::new()})}
+    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{config,es1:spare.es1,es1_egl_error:spare.es1_egl_error,spare:Some(spare),leases:BTreeMap::new()})}
     pub(crate) fn release(&mut self,puid:u64){self.leases.remove(&puid);}
     pub(crate) fn close_pipe(&mut self,id:PipeId){
         for l in self.leases.values_mut(){

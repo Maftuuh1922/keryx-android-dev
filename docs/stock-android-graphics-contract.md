@@ -516,3 +516,32 @@ The design is deliberately not a conformance claim: native window
 presentation, broad GLES protocol support, gralloc/HWC and
 SurfaceFlinger remain separate gates. A negative stock run records
 bounded opcode/refusal diagnostics, not a manufactured screenshot.
+
+### Driver compatibility diagnosis
+
+The first stock-context CI attempt
+([50967192299](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50967192299))
+passed all 139 Rust tests and preserved the official AOSP image. It
+reached second-stage init, encrypted userdata, GPU control, and a full
+driver-backed EGL table read, but no positive stock choose/context/
+pbuffer/current receipt followed. A failed run is not a screenshot.
+
+A documented platform difference is relevant: Mesa can build with
+or without GLES1. [Mesa's EGL build documentation](https://docs.mesa3d.org/egl.html)
+identifies separate GLES1/GLES2 options; [Debian's accepted 26.2.8-2
+source update](https://tracker.debian.org/news/1831753/accepted-mesa-2628-2-source-into-unstable/)
+re-enabled GLES1. A genuine runtime probe is required before exposing
+the ES1 bit, even when a driver row lists it. The modern Ubuntu driver
+and a separate Debian system-driver environment are compared without
+changing the AOSP image, VMM, or security settings. The latter is a
+host environment only, not a second Android emulator or VM engine.
+The stock gate requires actual consumed resource replies in both cases.
+
+The diagnostic reports only bounded numeric configuration selection
+outcomes, typed EGL string receipts, fixed graphics failure categories,
+and the actual ES1 driver probe result/error. The guest wire and
+system driver must pass the same proof. We do not advertise the
+no-config/surfaceless extension shortcut: the pinned guest maps
+NO_CONFIG to a selected configuration and NO_SURFACE to a dummy
+pbuffer, which is insufficient to demonstrate the Khronos extension
+semantics on this limited guest-facing implementation.

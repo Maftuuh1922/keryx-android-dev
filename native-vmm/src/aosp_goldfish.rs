@@ -67,8 +67,12 @@ impl StockRequests {
     }
     pub fn host_context() -> io::Result<Self> {
         let session=Session::with_host_context()?;
+        let es1=session.host_context_es1().expect("live host context mode");
+        let es1_error=session.host_context_es1_egl_error().unwrap_or(0);
         let mut bootstrap=Bootstrap::with_session(session,true);
         bootstrap.context_mode=true;
+        eprintln!("AOSP stock EGL driver ES1 pbuffer: verified={es1}");
+        eprintln!("AOSP stock EGL driver ES1 error: code={es1_error}");
         eprintln!("AOSP host EGL evidence: real surfaceless driver initialized and pbuffer readback verified");
         Ok(Self {bootstrap:Some(bootstrap),..Self::default()})
     }
@@ -81,7 +85,10 @@ impl StockRequests {
         if let Some(b)=&self.bootstrap {
             eprintln!("AOSP Rust bootstrap diagnostic: extension-reply-read={}, PUID-reply-read={}, ABI-read={}, live-binding={}, EGL-unavailable-read={}, refused={}", b.extension_read,b.process_read,b.version_read,b.binding_seen,b.egl_read,b.refused);
             if b.host {eprintln!("AOSP host EGL diagnostic: version-read={}, config-count-read={}, config-table-read={}",b.host_version_read,b.host_count_read,b.host_table_read);}
-            if b.context_mode {eprintln!("AOSP stock EGL context diagnostic: choose-read={}, context-read={}, pbuffer-read={}, current-read={}",b.host_choose_read,b.host_context_read,b.host_surface_read,b.host_current_read);}
+            if b.context_mode {
+                eprintln!("AOSP stock EGL context diagnostic: choose-read={}, context-read={}, pbuffer-read={}, current-read={}",b.host_choose_read,b.host_context_read,b.host_surface_read,b.host_current_read);
+                eprintln!("AOSP stock EGL chooser counts: requests={} matched={} zero={} rejected={} output_matches={}",b.choose_requests,b.choose_matches,b.choose_zero,b.choose_errors,b.choose_output_matches);
+            }
         }
     }
     pub fn opengles_seen(&self)->bool { self.opengles }
@@ -136,7 +143,7 @@ impl StockRequests {
 // This separate, explicit probe routes real guest writes into the first-party
 // Rust bootstrap state machine. The passive probe above remains reply-free.
 use keryx_render_rust::bootstrap::{BootstrapMode, Session, OwnerId, PipeId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet,VecDeque};
 
 struct Live {
     key: ChannelKey,
@@ -158,6 +165,7 @@ struct Live {
     host_context_end: Option<(u32,u64)>,
     host_surface_end: Option<(u32,u64)>,
     host_current_end: Option<u64>,
+    host_string_pending:VecDeque<(u64,u32,u32,i32)>,
 
 }
 struct Bootstrap {
@@ -177,6 +185,12 @@ struct Bootstrap {
     host_count_read:bool,
     host_table_read:bool,
     context_mode:bool,
+    host_string_receipts:u32,
+    choose_requests:u32,
+    choose_matches:u32,
+    choose_zero:u32,
+    choose_errors:u32,
+    choose_output_matches:u32,
     host_choose_read:bool,
     host_context_read:bool,
     host_surface_read:bool,
@@ -194,7 +208,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -223,7 +237,7 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
@@ -281,6 +295,13 @@ impl Bootstrap {
             // must be consumed on the same channel, not unrelated pipes.
             if self.context_mode && has_extension && has_version {
                 if let Some(puid)=c.verified_binding.filter(|id|consumed_processes.contains(id)) {
+                    while c.host_string_pending.front().is_some_and(|(end,_,_,_)|progress.bytes_read>=*end) {
+                        let (_,name,capacity,status)=c.host_string_pending.pop_front().unwrap();
+                        self.host_string_receipts=self.host_string_receipts.saturating_add(1);
+                        if self.host_string_receipts<=16 {
+                            eprintln!("AOSP stock EGL string reply: name={name} capacity={capacity} status={status}");
+                        }
+                    }
                     if has_host_version && has_host_count && c.host_table_end.is_some_and(|end|progress.bytes_read>=end) {
                         self.host_table_puids.insert(puid);
                     }
@@ -351,6 +372,26 @@ impl Bootstrap {
                             }
                         }
                     }
+                    // Count only an actual decoded chooser invocation on a live
+                    // guest binding, independently of success or DMA consumption.
+                    // No raw attributes, process IDs, handles or payloads are logged.
+                    if self.context_mode && c.verified_binding.is_some() && c.verified_binding==binding {
+                        if let (Some(old),Some(new))=(host_before,host_after) {
+                            let a=old.selection;
+                            let b=new.selection;
+                            if b.attempts>a.attempts {
+                                self.choose_requests=self.choose_requests.saturating_add(b.attempts-a.attempts);
+                                self.choose_matches=self.choose_matches.saturating_add(b.matches.saturating_sub(a.matches));
+                                self.choose_zero=self.choose_zero.saturating_add(b.no_matches.saturating_sub(a.no_matches));
+                                self.choose_errors=self.choose_errors.saturating_add(b.errors.saturating_sub(a.errors));
+                                self.choose_output_matches=self.choose_output_matches.saturating_add(new.config_matches.saturating_sub(old.config_matches));
+                                if self.choose_requests<=16 {
+                                    eprintln!("AOSP stock EGL chooser attempt: pairs={} surface={} api={} flags={} status={} output={}",
+                                        b.pairs,b.surface_mask,b.api_mask,b.flags,b.result,b.with_output>a.with_output);
+                                }
+                            }
+                        }
+                    }
                     if reply.is_empty() {continue;}
                     if device.enqueue_guest_output(key,&reply).is_err() {refused=true;break;}
                     c.queued=c.queued.checked_add(reply.len() as u64).ok_or_else(||
@@ -374,6 +415,16 @@ impl Bootstrap {
                     if self.host && c.kind==SelectorStatus::Opengles && has_extension && has_version &&
                         c.verified_binding.is_some() && c.verified_binding==binding {
                         if let (Some(old),Some(new))=(host_before,host_after) {
+                            // Record typed string metadata after the reply is queued,
+                            // but only emit it when this same guest pipe reads all bytes.
+                            if self.context_mode && new.egl_strings>old.egl_strings &&
+                                matches!(new.last_egl_string_name,0x3053|0x3054|0x3055|0x308d) &&
+                                new.last_egl_string_capacity<=65536 &&
+                                reply.len()==new.last_egl_string_capacity as usize+4 &&
+                                reply[reply.len()-4..]==new.last_egl_string_status.to_le_bytes() &&
+                                c.host_string_pending.len()<16 {
+                                c.host_string_pending.push_back((c.queued,new.last_egl_string_name,new.last_egl_string_capacity,new.last_egl_string_status));
+                            }
                             if new.egl_versions>old.egl_versions && reply.len()==12 &&
                                 reply[8..]==1i32.to_le_bytes() &&
                                 reply[..4]==(new.driver_major as i32).to_le_bytes() &&
@@ -687,6 +738,27 @@ mod tests {
         let table=read(&mut d,&mut r,&mut stock,1,cap as usize+4);
         assert_eq!(word(&table[cap as usize..]),word(&counts[4..]));
         assert!(stock.host_config_read());
+        // Query receipt is not counted until the whole return value reaches guest memory.
+        write(&mut d,&mut r,&mut stock,1,&words(&[10002,20,0x3053,0,0]));
+        assert_eq!(stock.bootstrap.as_ref().unwrap().host_string_receipts,0);
+        let length=read(&mut d,&mut r,&mut stock,1,4);
+        assert!(i32::from_le_bytes(length.try_into().unwrap())<0);
+        assert_eq!(stock.bootstrap.as_ref().unwrap().host_string_receipts,1);
+        // Count-only successful choose is not evidence of a selected index.
+        write(&mut d,&mut r,&mut stock,1,&words(&[10006,44,20,0x3033,1,0x3040,4,0x3038,20,0,0]));
+        assert_eq!(word(&read(&mut d,&mut r,&mut stock,1,4)),1);
+        assert_eq!(stock.bootstrap.as_ref().unwrap().choose_output_matches,0);
+        assert!(!stock.bootstrap.as_ref().unwrap().host_choose_read);
+        // A valid requested Android-only capability must be a non-match.
+        write(&mut d,&mut r,&mut stock,1,&words(&[10006,36,12,0x3142,1,0x3038,12,4,1]));
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,8),[0;8]);
+        // Actual row index zero plus positive count is a selected config.
+        write(&mut d,&mut r,&mut stock,1,&words(&[10006,44,20,0x3033,1,0x3040,4,0x3038,20,4,1]));
+        assert!(!stock.bootstrap.as_ref().unwrap().host_choose_read);
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,8),words(&[0,1]));
+        let b=stock.bootstrap.as_ref().unwrap();
+        assert_eq!((b.choose_requests,b.choose_matches,b.choose_zero,b.choose_errors,b.choose_output_matches),(3,2,1,0,1));
+        assert!(b.host_choose_read);
         write(&mut d,&mut r,&mut stock,1,&words(&[10008,20,0,0,2]));
         assert!(!stock.bootstrap.as_ref().unwrap().host_context_read);
         let context=word(&read(&mut d,&mut r,&mut stock,1,4));
