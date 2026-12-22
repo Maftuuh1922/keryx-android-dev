@@ -170,3 +170,15 @@ the first exercises the wire library, and the second requires the real
 Android guest to consume a complete 1028-byte reply via Goldfish DMA,
 in addition to encrypted data and GPU control. Enqueueing bytes alone
 does not count. The older reply-free probe remains unchanged in scope.
+
+The [real stock KVM run](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50951331568)
+passed. It recorded the original Goldfish driver, the stock 10069
+request, the complete 1,028-byte response copied into guest memory,
+and all eight bytes of the separate process registration ID read by
+the guest. First and second init, encrypted mapper /data mount,
+GPU GET_DISPLAY_INFO and stock system hash before/after all passed.
+No EGL initialization, GLES context or Android frame was established.
+The [independent native Rust host protocol test](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50951331777)
+also passed 160 checks. The [first-party dependency/KVM regression](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50951486485)
+passed after updating the dependency gate to allow only the exact two
+local Rust crates with no registry dependencies.

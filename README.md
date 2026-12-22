@@ -12,7 +12,7 @@ Android Agent adalah **aplikasi desktop Rust** untuk mengelola HP virtual di Lin
 
 ## Eksperimen: mesin mandiri
 
-Branch ini mengembangkan mesin virtual Rust tanpa Android Emulator/AVD. Sistem guest yang ditargetkan adalah **AOSP (Android Open Source Project)**. Branch ini menguji eksekusi guest dan boot Linux ke PID 1, bukan boot Android. Aplikasi dan rilis desktop lama tetap menggunakan backend SDK. Lihat [status eksperimen](native-vmm/README.md) dan [riset keterbatasan emulator](docs/emulator-research.md).
+Branch ini mengembangkan mesin virtual Rust tanpa Android Emulator/AVD. Sistem guest yang ditargetkan adalah **AOSP (Android Open Source Project)**. Branch ini telah menguji eksekusi guest, boot Linux ke PID 1, dan tahap awal Android 17 AOSP asli: init tahap kedua, mount /data terenkripsi, kontrol GPU, serta balasan awal protokol Goldfish Rust yang benar-benar dibaca guest. Android Home, EGL/GLES, APK, dan penggunaan MCP belum terverifikasi. Aplikasi dan rilis desktop lama tetap menggunakan backend SDK. Lihat [status eksperimen](native-vmm/README.md) dan [riset keterbatasan emulator](docs/emulator-research.md).
 
 ## Tampilan desktop
 
