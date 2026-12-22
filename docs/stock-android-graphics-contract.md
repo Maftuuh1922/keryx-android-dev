@@ -316,3 +316,14 @@ No stock EGL success or general GLES compatibility is claimed.
 Texture, uniform, attribute and blend wire formats were checked against
 the [Android17-QPR2 GLES2 encoder](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_enc.cpp)
 and the [GLES 2.0 specification](https://registry.khronos.org/OpenGL/specs/es/2.0/es_full_spec_2.0.pdf).
+
+The [three-case hosted texture KVM matrix](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50958755864)
+passed. Both positive guests uploaded only 16 source bytes, compiled two
+shader stages, linked a program, cleared and drew the UV-mapped quad,
+flushed and read all 192 computed RGBA bytes. The independent guest and
+host comparisons agreed exactly for normal and mirrored U scenes with
+alpha blending. The third boot read the actual frame and rejected the
+one-byte wrong expectation with the required specific error and exit
+status 1. This verifies real source texture sampling and composition
+over the Goldfish device; it is still an explicit bounded Linux fixture,
+not proof of Android EGL or a functioning Android desktop.
