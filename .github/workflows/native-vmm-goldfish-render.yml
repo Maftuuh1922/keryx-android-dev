@@ -27,8 +27,13 @@ jobs:
   verify-linux-goldfish-renderer:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [pattern-a, pattern-b, holdout]
     env:
       CARGO_NET_OFFLINE: "true"
+      GOLDFISH_RENDER_SCENARIO: ${{ matrix.scenario }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -114,7 +119,7 @@ jobs:
           assert len({item["init_sha256"] for item in builds}) == len(builds)
           print(json.dumps(builds, indent=2))
           PY
-      - name: Verify two rendered pixel patterns and one wrong-pixel holdout in real Linux KVM guests
+      - name: Verify the selected rendered pattern in a fresh Linux KVM runner
         shell: bash
         run: |
           set -euo pipefail
@@ -136,16 +141,14 @@ jobs:
               "$binary" goldfish-render-smoke --kernel "$fixture/aosp-bzImage" \
               --initramfs "$fixture/$variant-initramfs.cpio" "--$variant" > "$logs/$variant.private.log" 2>&1
           )
-          a=0 b=0 holdout=0
-          run_guest pattern-a || a=$?
-          run_guest pattern-b || b=$?
-          run_guest holdout || holdout=$?
+          variant="$GOLDFISH_RENDER_SCENARIO"
+          [[ "$variant" == pattern-a || "$variant" == pattern-b || "$variant" == holdout ]]
+          guest_status=0
+          run_guest "$variant" || guest_status=$?
           sha256sum --check --strict "$evidence/guest-inputs.sha256" | tee "$evidence/guest-inputs-unchanged.txt"
           status=0
           python3 "$GITHUB_WORKSPACE/tests/native-vmm-goldfish-render-evidence.py" \
-            --pattern-a "$logs/pattern-a.private.log" --pattern-a-status "$a" \
-            --pattern-b "$logs/pattern-b.private.log" --pattern-b-status "$b" \
-            --holdout "$logs/holdout.private.log" --holdout-status "$holdout" \
+            --single-role "$variant" --single-log "$logs/$variant.private.log" --single-status "$guest_status" \
             --output "$evidence/verified-renderer-checkpoints.json" || status=$?
           if [[ -f "$evidence/verified-renderer-checkpoints.json" ]]; then
             sed 's/^/typed proof | /' "$evidence/verified-renderer-checkpoints.json"
@@ -155,15 +158,15 @@ jobs:
             exit 1
           fi
           {
-            echo '### Native Rust renderer executed two Linux guest-driven pixel patterns'
-            echo 'Separate KVM boots used the matched Goldfish kernel and driver. Each guest drove two clear commands with an asymmetric scissor region through the Goldfish wire, then checked all 60 rendered RGBA bytes. The separate holdout rejected one deliberately wrong expected channel byte after the real read.'
+            echo '### Native Rust renderer independently exercised the selected guest pattern'
+            echo "Scenario: $variant; a fresh KVM runner used the matched Goldfish kernel and driver and required all 60 bytes plus the exact role-specific result. The matrix succeeds only when all three independent guest cases pass verification."
             echo 'Scope: a bounded offscreen Linux fixture. No guest pixel upload, general EGL/GLES support, Android boot, Android Home, or displayed frame was demonstrated.'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Save typed renderer results
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-vmm-linux-goldfish-render-evidence
+          name: native-vmm-linux-goldfish-render-evidence-${{ matrix.scenario }}
           path: evidence-goldfish-render/
           if-no-files-found: error
           retention-days: 7
@@ -171,7 +174,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-vmm-linux-goldfish-render-failure
+          name: native-vmm-linux-goldfish-render-failure-${{ matrix.scenario }}
           path: evidence-goldfish-render/
           if-no-files-found: ignore
           retention-days: 7

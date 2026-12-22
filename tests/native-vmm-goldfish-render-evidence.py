@@ -28,7 +28,7 @@ ERROR_PREFIXES = (
     "select an explicit renderer fixture pattern", "unknown Goldfish renderer fixture pattern",
     "open Linux fixture", "Linux fixture", "not an x86 Linux bzImage",
     "requires the trusted newc", "kernel/initramfs placement",
-    "open /dev/kvm", "KVM_CREATE_VM", "KVM_CREATE_VCPU", "KVM_SET_",
+    "cannot open /dev/kvm", "open /dev/kvm", "KVM_GET_API_VERSION", "KVM_CREATE_VM", "KVM_CREATE_VCPU", "KVM_SET_",
     "mmap", "KVM_RUN", "guest exited before", "Goldfish renderer guest receipt",
     "renderer fixture", "Goldfish renderer receipt", "native KVM worker",
     "cannot start native VMM worker", "cannot locate native VMM executable",
@@ -105,16 +105,23 @@ def read_complete(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for role in ROLES:
-        parser.add_argument(f"--{role}", type=Path, required=True)
-        parser.add_argument(f"--{role}-status", type=int, required=True)
+        parser.add_argument(f"--{role}", type=Path)
+        parser.add_argument(f"--{role}-status", type=int)
+    parser.add_argument("--single-role", choices=tuple(ROLES))
+    parser.add_argument("--single-log", type=Path)
+    parser.add_argument("--single-status", type=int)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     report = {}
-    for role in ROLES:
+    roles = (args.single_role,) if args.single_role else tuple(ROLES)
+    for role in roles:
         name = role.replace("-", "_")
-        status = getattr(args, f"{name}_status")
+        status = args.single_status if args.single_role else getattr(args, f"{name}_status")
+        path = args.single_log if args.single_role else getattr(args, name)
+        if path is None or status is None:
+            parser.error("each selected role needs its own log and status")
         try:
-            report[role] = inspect(read_complete(getattr(args, name)), status, role)
+            report[role] = inspect(read_complete(path), status, role)
         except (OSError, ValueError):
             report[role] = {
                 "verified": False,
