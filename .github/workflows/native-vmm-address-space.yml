@@ -1,0 +1,262 @@
+name: Goldfish address-space PCI - independent Linux and actual Android driver
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-address-space.yml"
+      - "tests/native-vmm-address-space-*"
+      - "tests/alpine-storage-kernel.py"
+      - "tests/build-storage-fixture.py"
+      - "native-vmm/src/*pci*.rs"
+      - "tests/native-vmm-aosp-host-gles-*.py"
+      - "tests/native-vmm-aosp-host-context-*.py"
+      - "tests/native-vmm-aosp-host-egl-evidence.py"
+      - "tests/native-vmm-aosp-egl-bootstrap-evidence.py"
+      - "tests/native-vmm-aosp-gpu-evidence.py"
+      - "tests/verify-aosp-data-evidence.py"
+      - "native-vmm/src/*goldfish*.rs"
+      - "native-vmm/src/*render*.rs"
+      - "render-rust/**"
+      - "host-egl/**"
+      - "native-vmm/src/*egl*.rs"
+      - "native-vmm/src/linux_kvm.rs"
+      - "native-vmm/Cargo.toml"
+      - "native-vmm/Cargo.lock"
+      - "native-vmm/src/*acpi*.rs"
+      - "tests/aosp-stock-bootconfig.py"
+      - "native-vmm/src/aosp_hvc_log.rs"
+      - "native-vmm/src/aosp_graphics_log.rs"
+      - "native-vmm/src/linux_boot.rs"
+      - "native-vmm/src/virtio_gpu*.rs"
+      - "native-vmm/src/main.rs"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-stock-address-space:
+    name: Stock Android driver, real handle and validated ping page (Debian Mesa)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the native VMM and prepare authenticated stock input
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 evidence-stock-address-space
+          python3 -IB tests/native-vmm-address-space-tests.py
+          test -c /dev/kvm
+          cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture=$(mktemp -d "$RUNNER_TEMP/stock-address-space.XXXXXXXX")
+          printf 'AOSP_ADDRESS_SPACE_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          base=https://dl.google.com/android/repository/sys-img/android
+          get() {
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+              --location --retry 2 --connect-timeout 15 --max-time 360 --max-filesize "$3" \
+              --output "$2" "$base/$1"
+          }
+          if ! command -v mkfs.ext4 || ! python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends e2fsprogs liblz4-1
+          fi
+          exec 3>&2
+          trap 'echo "Pinned stock image preparation failed." >&3' ERR
+          {
+            get sys-img2-3.xml "$fixture/repository.xml" 8388608
+            get x86_64-37.2_r08.zip "$fixture/aosp.zip" 1122332599
+            timeout --kill-after=5s 220s python3 tests/extract-aosp-pci-fixture.py \
+              "$fixture/repository.xml" "$fixture/aosp.zip" "$fixture"
+            python3 tests/inspect-aosp-disk.py "$fixture/aosp-system.img" > evidence-stock-address-space/stock-gpt.json
+            python3 tests/aosp-stock-bootconfig.py --archive "$fixture/aosp.zip" \
+              --initramfs "$fixture/aosp-initramfs.cpio" --output "$fixture/aosp-stock-initramfs-bootconfig.cpio" --graphics-hvc \
+              > evidence-stock-address-space/bootconfig-receipt.json
+            python3 tests/make-aosp-data-scratch.py --archive "$fixture/aosp.zip" \
+              --output-dir "$fixture/scratch" > evidence-stock-address-space/scratch-receipt.json
+          } >"$fixture/extract.private.log" 2>&1
+          trap - ERR
+          exec 3>&-
+          # Independently require the exact raw CPIO and six documented keys.
+          # The only diagnostic addition is one fixed log filter, not a policy.
+          python3 -I - "$fixture" evidence-stock-address-space/bootconfig-receipt.json <<'PY'
+          import hashlib, json, pathlib, re, struct, sys, zipfile
+          fixture, header = map(pathlib.Path, sys.argv[1:])
+          receipt = json.loads(header.read_text())
+          cpio_size = 4802048
+          cpio_digest = "f0af9dca8a9203ab5d2fa7fde7800027cd5877533f4e1048beefd6b6e689d274"
+          original = (fixture / "aosp-initramfs.cpio").read_bytes()
+          final = (fixture / "aosp-stock-initramfs-bootconfig.cpio").read_bytes()
+          assert receipt["original_cpio_bytes"] == len(original) == cpio_size
+          assert receipt["original_cpio_sha256"] == hashlib.sha256(original).hexdigest() == cpio_digest
+          assert final.startswith(original) and len(final) <= cpio_size + 4096
+          assert receipt["augmented_initramfs_bytes"] == len(final)
+          assert receipt["augmented_initramfs_sha256"] == hashlib.sha256(final).hexdigest()
+          with zipfile.ZipFile(fixture / "aosp.zip") as archive:
+              vbmeta_file = archive.getinfo("x86_64/VerifiedBootParams.textproto")
+              assert vbmeta_file.file_size <= 4096
+              src = archive.read(vbmeta_file).decode("ascii")
+          avb = dict(re.findall(r'^[ \t]*param:[ \t]*"([^"=]+)=([^"]+)"[ \t]*$', src, re.M))
+          assert set(avb) == {"androidboot.vbmeta.size", "androidboot.vbmeta.hash_alg", "androidboot.vbmeta.digest"}
+          expected = {"androidboot.hardware": "ranchu",
+                      "androidboot.boot_devices": "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0",
+                      **avb,
+                      "androidboot.logcat": "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I"}
+          text = receipt["bootconfig_text"]
+          lines = re.findall(r'^([a-z0-9._]+) = "([^"]*)"\n', text, re.M)
+          assert len(lines) == len(expected) and dict(lines) == expected
+          assert text == "".join(f'{key} = "{value}"\n' for key, value in lines)
+          magic = b"#BOOTCONFIG\n"
+          assert final.endswith(magic) and len(final) % 4 == 0
+          footer = len(final) - len(magic) - 8
+          size, checksum = struct.unpack_from("<II", final, footer)
+          payload = final[cpio_size:footer]
+          assert len(payload) == size and (sum(payload) & 0xFFFFFFFF) == checksum
+          assert payload.rstrip(b"\0").decode("ascii") == text
+          assert len(payload) - len(text) in range(1, 5)
+          print("Stock CPIO unchanged; exact Android boot devices, stock AVB parameters and graphics-only log filter.")
+          PY
+      - name: Prepare isolated Debian Mesa provider (signed Debian packages only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Official Docker Hub library/debian:sid-slim, linux/amd64 manifest.
+          # Verify a minimum fixed Mesa revision, do not infer working GLES1 from a package name.
+          docker build --pull --platform linux/amd64 --tag keryx-es1-runtime:ci - <<'DOCKER'
+          FROM docker.io/library/debian@sha256:5124e7538945680a622435f680e0d201be910d101e90fe1b0ce777efb262affb
+          RUN set -eu; apt-get -o Acquire::AllowInsecureRepositories=false update; \
+              apt-get -y -o APT::Get::AllowUnauthenticated=false install --no-install-recommends \
+                libegl1 libegl-mesa0 libgl1-mesa-dri libgles1 libgles2; \
+              for package in libegl-mesa0 libgl1-mesa-dri; do \
+                version="$(dpkg-query -W -f='${Version}' "$package")"; \
+                dpkg --compare-versions "$version" ge 26.3.2-2; \
+                printf 'Signed Debian %s=%s\n' "$package" "$version"; \
+              done
+          DOCKER
+      - name: Require real stock driver aperture writes and validated guest ping-page echo
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$AOSP_ADDRESS_SPACE_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-stock-address-space"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          isolated=$(mktemp -d "$RUNNER_TEMP/stock-address-run.XXXXXXXX")
+          cd "$fixture"
+          stock="aosp-system.img"
+          disks=(scratch/metadata.img scratch/userdata.img scratch/cache.img)
+          [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%a:%h' "$stock")" == 444:1 ]]
+          for disk in "${disks[@]}"; do
+            [[ -f "$disk" && ! -L "$disk" && "$(stat -c '%a:%h' "$disk")" == 600:1 && ! "$stock" -ef "$disk" ]]
+          done
+          [[ ! "${disks[0]}" -ef "${disks[1]}" && ! "${disks[0]}" -ef "${disks[2]}" && ! "${disks[1]}" -ef "${disks[2]}" ]]
+          want=9ff93858f8162f25ba9b087ccd867a9332763ae9c6ac189eebc0068eec76e759
+          before=$(sha256sum "$stock" | cut -d' ' -f1)
+          [[ "$before" == "$want" ]]
+          cd "$isolated"
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
+          status=0
+          log="$isolated/stock-address-space.private.log"
+          # No network, no Linux capabilities or privilege escalation; only /dev/kvm,
+          # the binary, three read-only stock files and three bounded writable scratch disks.
+          c="keryx-stock-address-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup_container() { docker rm -f "$c" >/dev/null 2>&1 || :; }
+          trap cleanup_container EXIT
+          /usr/bin/timeout --kill-after=5s 235s docker run --rm --name "$c" --network none \
+            --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /dev/kvm)" --device /dev/kvm:/dev/kvm:rw \
+            --read-only --cap-drop=ALL --security-opt no-new-privileges=true --pids-limit 192 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 --workdir /tmp \
+            -e HOME=/tmp -e LC_ALL=C -e EGL_PLATFORM=surfaceless -e LIBGL_ALWAYS_SOFTWARE=1 -e MESA_SHADER_CACHE_DISABLE=true \
+            --mount "type=bind,src=$binary,dst=/probe,readonly" \
+            --mount "type=bind,src=$fixture/aosp-bzImage,dst=/kernel,readonly" \
+            --mount "type=bind,src=$fixture/aosp-stock-initramfs-bootconfig.cpio,dst=/initramfs,readonly" \
+            --mount "type=bind,src=$fixture/$stock,dst=/system.img,readonly" \
+            --mount "type=bind,src=$fixture/${disks[0]},dst=/metadata.img" \
+            --mount "type=bind,src=$fixture/${disks[1]},dst=/userdata.img" \
+            --mount "type=bind,src=$fixture/${disks[2]},dst=/cache.img" \
+            keryx-es1-runtime:ci /usr/bin/timeout --kill-after=5s 210s \
+            /probe aosp-address-space-probe --kernel /kernel --initramfs /initramfs --disk /system.img \
+            --metadata /metadata.img --userdata /userdata.img --cache /cache.img > "$log" 2>&1 || status=$?
+          cleanup_container
+          trap - EXIT
+          cd "$fixture"
+          after=$(sha256sum "$stock" | cut -d' ' -f1)
+          [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%a:%h' "$stock")" == 444:1 ]] || after=invalid
+          verify=0
+          python3 -IB "$GITHUB_WORKSPACE/tests/native-vmm-address-space-evidence.py" --role stock --log "$log" --status "$status" \
+            --before "$before" --after "$after" --output "$evidence/verified-guest-checkpoints.json" || verify=$?
+          cat "$evidence/verified-guest-checkpoints.json"
+          if (( verify != 0 )); then
+            echo 'Stock Android did not verify complete aperture configuration plus validated ping-page registration/echo. The artifact identifies partial progress; no service or frame is claimed.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo 'Stock Android configured the PCI aperture and read back validated ping-page registration. This is not proof of service completion or scanout.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save only typed Android driver proof or bounded failure checkpoints
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-stock-address-space-checkpoints
+          path: evidence-stock-address-space/verified-guest-checkpoints.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  linux-address-space:
+    name: Linux PCI BAR allocation, backing bytes and clear-on-reuse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build pinned Linux kernel fixture and test the Rust VMM
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -c /dev/kvm
+          mkdir -m 700 linux-address-evidence
+          python3 -IB tests/native-vmm-address-space-tests.py
+          cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture=$(mktemp -d "$RUNNER_TEMP/linux-address.XXXXXXXX")/fixture
+          printf 'LINUX_ADDRESS_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          /usr/bin/timeout --kill-after=3s 180s python3 -IB tests/native-vmm-address-space-fixture.py "$fixture" >linux-address-evidence/fixture.json
+      - name: Run disposable PID1 with actual KVM PCI BARs and require independent evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          f="$LINUX_ADDRESS_FIXTURE"
+          work=$(mktemp -d "$RUNNER_TEMP/linux-address-run.XXXXXXXX")
+          trap 'rm -f -- "$work/private.log"' EXIT
+          evidence="$GITHUB_WORKSPACE/linux-address-evidence"
+          before=$(sha256sum "$f/kernel" "$f/initramfs.cpio")
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
+          cd "$work"
+          status=0
+          env -i PATH=/nonexistent HOME="$work" LC_ALL=C /usr/bin/timeout --kill-after=3s 100s \
+            "$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm" pci-address-space-smoke \
+            --kernel "$f/kernel" --initramfs "$f/initramfs.cpio" >"$work/private.log" 2>&1 || status=$?
+          [[ "$before" == "$(sha256sum "$f/kernel" "$f/initramfs.cpio")" ]]
+          verify=0
+          python3 -IB "$GITHUB_WORKSPACE/tests/native-vmm-address-space-evidence.py" --role linux \
+            --log "$work/private.log" --status "$status" --output "$evidence/linux.json" || verify=$?
+          cat "$evidence/linux.json"
+          exit "$verify"
+      - name: Save only typed Linux evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-linux-address-space-checkpoints
+          path: linux-address-evidence/*.json
+          if-no-files-found: ignore
+          retention-days: 7

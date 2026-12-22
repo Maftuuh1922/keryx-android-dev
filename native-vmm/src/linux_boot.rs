@@ -19,11 +19,10 @@ mod goldfish_acpi;
 mod goldfish_pipe;
 #[path = "goldfish_smoke.rs"]
 mod goldfish_smoke;
-// Isolated register model only; PCI enumeration and a real BAR1 KVM
-// mapping/zeroing are not wired into stock boot yet.
-#[cfg(test)]
 #[path = "goldfish_address_space.rs"]
 mod goldfish_address_space;
+#[path = "goldfish_address_space_pci.rs"]
+mod goldfish_address_space_pci;
 #[path = "virtio_touch.rs"]
 mod virtio_touch;
 #[path = "gpu_frame_proof.rs"]
@@ -84,6 +83,8 @@ enum Goal {
     AospEglBootstrap,
     AospVisual,
     AospHostVisual,
+    AospAddressSpace,
+    PciAddressSpace,
     AospHostEgl,
     AospHostContext,
     AospHostGles,
@@ -103,22 +104,22 @@ impl Goal {
         match self {
             Self::LinuxPid1 => BOOT_ARGS,
             Self::GoldfishPipe { .. } | Self::GoldfishRender { .. } | Self::GoldfishTriangle { .. } | Self::GoldfishTexture { .. } | Self::GoldfishConfig { .. } | Self::GoldfishFbo { .. } | Self::GoldfishHostDraw { .. } => GOLDFISH_BOOT_ARGS,
-            Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles => AOSP_GOLDFISH_BOOT_ARGS,
+            Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospAddressSpace | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles => AOSP_GOLDFISH_BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
             Self::AospPciGpt => AOSP_PCI_BOOT_ARGS,
-            Self::PciDualStorage | Self::PciConsole | Self::PciGpu | Self::PciTouch(_) => PCI_STORAGE_BOOT_ARGS,
+            Self::PciDualStorage | Self::PciConsole | Self::PciGpu | Self::PciTouch(_) | Self::PciAddressSpace => PCI_STORAGE_BOOT_ARGS,
             Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu => AOSP_MOUNT_BOOT_ARGS,
         }
     }
     fn aosp_mount_lane(self) -> bool {
-        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu | Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles)
+        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu | Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospAddressSpace | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles)
     }
-    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles) }
-    fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
-    fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
-    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::GoldfishConfig { .. }|Self::GoldfishFbo { .. }|Self::GoldfishHostDraw { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles) }
+    fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::GoldfishConfig { .. }|Self::GoldfishFbo { .. }|Self::GoldfishHostDraw { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
     fn ram_size(self) -> usize { if self.data_lane() { DATA_RAM } else { RAM } }
     fn description(self) -> &'static str {
         match self {
@@ -145,6 +146,8 @@ impl Goal {
             Self::AospEglBootstrap => "stock AOSP HVC1 /data, VirtIO GPU control and Rust EGL-unavailable diagnostic read",
             Self::AospVisual => "stock AOSP visual capture from actual complete guest scanout",
             Self::AospHostVisual => "stock AOSP system driver and actual complete guest scanout",
+            Self::AospAddressSpace => "stock Goldfish address-space driver and actual registered ping page",
+            Self::PciAddressSpace => "real guest Goldfish PCI shared aperture read/write/zero reuse",
             Self::AospHostEgl => "stock AOSP real system EGL driver version and offscreen configuration read",
             Self::AospHostContext => "stock AOSP driver-backed EGL context, pbuffer, and binding read",
             Self::AospHostGles => "stock AOSP current-driver GLES error and integer receipts",
@@ -264,7 +267,7 @@ impl Layout {
         }
         if goal.aosp_mount_lane() {
             let text=check_bootconfig(initrd)?;
-            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_goldfish_bootconfig(text) {
+            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_goldfish_bootconfig(text) {
                 return Err(invalid("AOSP Goldfish probe requires the exact stock fixture bootconfig fields"));
             }
             if goal==Goal::AospGpu && !aosp_graphics_log::fixed_property_present(text) {
@@ -903,6 +906,149 @@ impl CompanionPci {
     fn userdata(disk:virtio_block::Device) -> Self { Self {transport:virtio_pci::Pci::userdata(),disk} }
 }
 
+// An actual additional KVM memory slot backs only the fixed BAR1 aperture;
+// never translate a guest-provided value into a host pointer. The PCI
+// command register controls whether the slot is visible to the vCPU.
+struct AddressRun {
+    pci:goldfish_address_space_pci::AddressPci,
+    model:goldfish_address_space::AddressSpace,
+    backing:Mapping,
+    config:u32,
+    mapped:bool,
+    linux:bool,
+    configured_reported:bool,
+    handle_reported:bool,
+}
+struct AddressMemory<'a>{ram:&'a mut Mapping,backing:&'a mut Mapping,dma_enabled:bool}
+impl goldfish_address_space::AddressSpaceMemory for AddressMemory<'_>{
+    fn zero_aperture(&mut self,offset:u64,len:usize)->bool {
+        let Ok(start)=usize::try_from(offset)else{return false;};
+        if !start.checked_add(len).is_some_and(|end|end<=self.backing.length){return false;}
+        // SAFETY: this is a bounded slice of the VM-owned aperture. The
+        // sole vCPU is stopped in its MMIO exit during the host zero.
+        unsafe{ptr::write_bytes(self.backing.pointer.as_ptr().add(start),0,len);}
+        true
+    }
+    fn writable_guest_ram(&self,gpa:u64,len:usize)->bool{
+        usize::try_from(gpa).ok().filter(|&start|start>=LOW_BOUNDARY).and_then(|start|start.checked_add(len).filter(|&end|end<=self.ram.length)).is_some()
+    }
+    fn read_guest_ping(&mut self,gpa:u64)->Option<[u8;goldfish_address_space::PING_BYTES]>{
+        let start=usize::try_from(gpa).ok()?;
+        if !self.dma_enabled || !self.writable_guest_ram(gpa,goldfish_address_space::PING_BYTES){return None;}
+        self.ram.read::<{goldfish_address_space::PING_BYTES}>(start).ok()
+    }
+}
+impl AddressRun{
+    fn new(linux:bool)->Result<Self>{
+        use goldfish_address_space_pci::{AREA_BASE,AREA_SIZE};
+        let length=usize::try_from(AREA_SIZE).map_err(|_|invalid("Goldfish aperture length"))?;
+        let backing=Mapping::new(length,MAP_PRIVATE|MAP_ANONYMOUS,-1).map_err(|e|at("Goldfish shared aperture",e))?;
+        let model=goldfish_address_space::AddressSpace::new(AREA_BASE,AREA_SIZE).ok_or_else(||invalid("Goldfish aperture layout"))?;
+        Ok(Self{pci:goldfish_address_space_pci::AddressPci::new(),model,backing,config:0,mapped:false,linux,
+            configured_reported:false,handle_reported:false})
+    }
+    fn sync_aperture(&mut self,vm:&File)->Result<()>{
+        use goldfish_address_space_pci::{AREA_BASE,AREA_SIZE};
+        let active=self.pci.aperture_enabled();
+        if active==self.mapped{return Ok(());}
+        let region=MemoryRegion{slot:1,flags:0,guest_address:AREA_BASE,size:if active{AREA_SIZE}else{0},
+            userspace_address:self.backing.pointer.as_ptr() as u64};
+        with_input(vm,KVM_SET_USER_MEMORY_REGION,&region).map_err(|e|at("KVM Goldfish aperture slot",e))?;
+        self.mapped=active;
+        Ok(())
+    }
+    fn ports(&mut self,vm:&File,port:u16,width:usize,out:bool,data:&mut[u8])->Result<bool>{
+        if !matches!(width,1|2|4)||data.len()%width!=0{return Err(invalid("invalid Goldfish PCI I/O width"));}
+        if (0xcf8..0xcfc).contains(&port){
+            let off=(port-0xcf8) as usize;
+            if off+width>4{return Err(invalid("Goldfish PCI address register crossing"));}
+            for word in data.chunks_exact_mut(width){
+                let mut bytes=self.config.to_le_bytes();
+                if out{bytes[off..off+width].copy_from_slice(word);self.config=u32::from_le_bytes(bytes);}
+                else{word.copy_from_slice(&bytes[off..off+width]);}
+            }
+            // In stock mode mirror the common address latch, then let the
+            // existing PCI bus handle the same write/read for all other slots.
+            return Ok(self.linux);
+        }
+        let off=usize::from(port-0xcfc);
+        if off+width>4{return Err(invalid("Goldfish PCI data register crossing"));}
+        let selected=self.config&0x8000_0000!=0 && (self.config>>16)&0xff==0 && (self.config>>8)&7==0;
+        let slot=(self.config>>11)&0x1f;
+        let register=((self.config&0xfc) as usize+off) as u16;
+        if !selected||slot!=9{
+            if !self.linux{return Ok(false);}
+            if !out{
+                // Minimal type-zero host bridge identical to existing
+                // VMM PCI bus. All other functions are absent.
+                let mut host=[0u8;256];host[..4].copy_from_slice(&[0x86,0x80,0x37,0x12]);host[0x0b]=6;
+                for word in data.chunks_exact_mut(width){
+                    if selected&&slot==0{word.copy_from_slice(&host[register as usize..register as usize+width]);}
+                    else{word.fill(0xff);}
+                }
+            }
+            return Ok(true);
+        }
+        for word in data.chunks_exact_mut(width){
+            if out{
+                let mut b=[0u8;4];b[..width].copy_from_slice(word);
+                if !self.pci.write(register,width,u32::from_le_bytes(b)){return Err(invalid("invalid Goldfish PCI config write"));}
+                self.sync_aperture(vm)?;
+            }else{
+                let value=self.pci.read(register,width).ok_or_else(||invalid("invalid Goldfish PCI config read"))?;
+                word.copy_from_slice(&value.to_le_bytes()[..width]);
+            }
+        }
+        Ok(true)
+    }
+    fn mmio(&mut self,ram:&mut Mapping,offset:u64,write:bool,data:&mut[u8])->Result<()>{
+        if !self.pci.control_enabled(){if !write{data.fill(0xff);}return Ok(());}
+        if data.len()!=4{return Err(invalid("Goldfish control MMIO expects 32-bit register"));}
+        if write{
+            let value=u32::from_le_bytes(data.try_into().unwrap());
+            let mut mem=AddressMemory{ram,backing:&mut self.backing,dma_enabled:self.pci.bus_master_enabled()};
+            let result=self.model.write(offset,4,value,&mut mem);
+            if let Err(e)=result{
+                self.observe_stock();
+                return Err(invalid(format!("Goldfish address-space guest operation refused: {e:?}")));
+            }
+        }else{
+            let value=self.model.read(offset,4).map_err(|e|invalid(format!("Goldfish address-space register read: {e:?}")))?;
+            data.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+    fn linux_proof(&self)->bool{
+        let p=self.model.progress();
+        self.linux&&self.mapped&&self.model.configured()&&p.page_seen&&p.phys_seen&&p.allocations==3&&p.frees==3&&
+            p.zeroed_bytes==24576&&p.status_reads==6&&p.alloc_status_reads==3&&p.free_status_reads==3&&p.failed_ops==0
+    }
+    fn stock_proof(&self)->bool{
+        let p=self.model.progress();
+        !self.linux&&self.mapped&&self.model.configured()&&p.page_seen&&p.phys_seen&&p.handles_created>0&&p.handle_echoes>0&&
+            p.ping_registrations>0&&p.ping_echoes>0
+    }
+    fn observe_stock(&mut self){
+        if self.linux{return;}
+        let p=self.model.progress();
+        if self.mapped&&p.page_seen&&p.phys_seen&&!self.configured_reported{
+            self.configured_reported=true;
+            eprintln!("AOSP Goldfish address-space driver: page and physical aperture configured");
+        }
+        if self.configured_reported&&self.stock_proof()&&!self.handle_reported{
+            self.handle_reported=true;
+            eprintln!("AOSP Goldfish address-space driver: guest handle and validated ping page echoed");
+        }
+    }
+    fn report(&self){
+        let p=self.model.progress();
+        eprintln!("Goldfish address-space diagnostic: mapped={} page={} phys={} allocations={} frees={} zeroed-bytes={} status-reads={} handles={} ping-registrations={} handle-echoes={} ping-echoes={} unsupported-pings={} failed-ops={}",
+            self.mapped,p.page_seen,p.phys_seen,p.allocations,p.frees,p.zeroed_bytes,p.status_reads,p.handles_created,
+            p.ping_registrations,p.handle_echoes,p.ping_echoes,p.unsupported_pings,p.failed_ops);
+        if let Some(tag)=p.last_ping_selector{eprintln!("Goldfish address-space ping selector: {tag}");}
+    }
+}
+
 #[derive(Default)]
 struct Devices {
     uart:Uart,
@@ -920,6 +1066,8 @@ struct Devices {
     touch_goal: bool,
     touch_failure: Option<String>,
     goldfish_goal: bool,
+    address_goal: bool,
+    address_failure:Option<String>,
     goldfish_failure: Option<String>,
     goldfish_trace_bytes: usize,
     storage_failure: Option<String>,
@@ -932,6 +1080,17 @@ impl Devices {
         if self.trace.len()==MAX_TRACE{self.trace.pop_front();}
         self.trace.push_back(byte);
         if let Some(log) = &mut self.aosp { log.receive(byte); }
+        if self.address_goal && byte==b'\n' {
+            let mut tail:Vec<_>=self.trace.iter().rev().skip(1).take(96).take_while(|b|**b!=b'\n').copied().collect();
+            tail.reverse();
+            if let Ok(line)=std::str::from_utf8(&tail){
+                if let Some(label)=line.trim_end_matches('\r').strip_prefix("ADDRESS_SPACE_FIXTURE_FAIL="){
+                    if !label.is_empty()&&label.len()<=64&&label.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)){
+                        self.address_failure=Some(label.to_owned());
+                    }
+                }
+            }
+        }
         if self.gpu_goal && byte == b'\n' {
             let mut tail: Vec<_> = self.trace.iter().rev().skip(1).take(384)
                 .take_while(|b| **b != b'\n').copied().collect();
@@ -1031,7 +1190,8 @@ impl Devices {
                         self.storage_wrong_len = usize::from(value == STORAGE_WRONG_SECTOR[0]);
                     }
                 }
-                let expected = if self.gpu_goal { gpu_frame_proof::PIO_MARKER }
+                let expected = if self.address_goal { b"NATIVE_GOLDFISH_ADDRESS_SPACE=1\n" as &[u8] }
+                    else if self.gpu_goal { gpu_frame_proof::PIO_MARKER }
                     else if self.console_goal { CONSOLE_PIO_PROOF }
                     else if self.dual_goal { DUAL_STORAGE_PROOF }
                     else if self.storage_goal { STORAGE_PROOF } else { PROOF };
@@ -1052,6 +1212,7 @@ impl Devices {
         gpu: Option<&mut GpuRun>,
         mut touch: Option<&mut TouchRun>,
         mut goldfish: Option<&mut goldfish_smoke::Run>,
+        mut address: Option<&mut AddressRun>,
     )->Result<()> {
         let [dir,width,pl,ph,c0,c1,c2,c3]=run.read(RUN_IO_FIELDS)?;
         let width=usize::from(width);
@@ -1060,6 +1221,15 @@ impl Devices {
         let off=usize::try_from(u64::from_le_bytes(run.read(RUN_IO_DATA_OFFSET)?)).map_err(|_|invalid("KVM I/O offset overflow"))?;
         if off<RUN_MIN_SIZE || !matches!(width,1|2|4) || count==0 { return Err(invalid("bad Linux PIO transfer header")); }
         let bytes=width.checked_mul(count).filter(|n|*n<=MAX_PIO_BYTES).ok_or_else(||invalid("Linux PIO transfer exceeds the size budget"))?;
+        if let Some(addr)=address.as_mut().filter(|_|(0xcf8..=0xcff).contains(&port)) {
+            if !matches!(dir,0|KVM_EXIT_IO_OUT){return Err(invalid("invalid address-space PCI direction"));}
+            let out=dir==KVM_EXIT_IO_OUT;
+            let mut data=if out {run.read_dynamic(off,bytes)?}else{vec![0xff;bytes]};
+            if addr.ports(vm,port,width,out,&mut data)? {
+                if !out{run.put(off,&data)?;}
+                return Ok(());
+            }
+        }
         if (0xcf8..=0xcff).contains(&port) && (pci.is_some()||console.is_some()||gpu.is_some()||touch.is_some()) {
             if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
             let mut data=if dir==KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
@@ -1142,6 +1312,7 @@ fn exit_mmio(
     gpu: Option<&mut GpuRun>,
     touch: Option<&mut TouchRun>,
     goldfish: Option<&mut goldfish_smoke::Run>,
+    address: Option<&mut AddressRun>,
 ) -> Result<()> {
     let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
     let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
@@ -1149,6 +1320,16 @@ fn exit_mmio(
     let end = addr.checked_add(len as u64).ok_or_else(|| invalid("MMIO address overflow"))?;
     if !(1..=8).contains(&len) || write>1 {
         return Err(invalid("bad MMIO transfer header"));
+    }
+    if let Some(device)=address {
+        use goldfish_address_space_pci::{CONTROL_BASE,CONTROL_SIZE};
+        if (CONTROL_BASE..CONTROL_BASE+CONTROL_SIZE).contains(&addr) {
+            if end>CONTROL_BASE+CONTROL_SIZE{return Err(invalid("Goldfish address-space control BAR crossing"));}
+            let mut data=run.read::<8>(MMIO_DATA)?;
+            device.mmio(ram,addr-CONTROL_BASE,write!=0,&mut data[..len])?;
+            if write==0{run.put(MMIO_DATA,&data[..len])?;}
+            return Ok(());
+        }
     }
     if let Some(goldfish)=goldfish {
         let base=goldfish_smoke::MMIO as u64;
@@ -1416,6 +1597,14 @@ pub fn boot_aosp_visual_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path
     boot_aosp_data_fixture_with_output(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,Goal::AospVisual,Some(output))
 }
 
+pub fn boot_pci_address_space_smoke(image_path:&Path,initrd_path:&Path)->Result<()>{
+    run_linux_fixture(image_path,initrd_path,Goal::PciAddressSpace,None,vec![])
+}
+pub fn boot_aosp_address_space_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path,
+    metadata_path:&Path,userdata_path:&Path,cache_path:&Path)->Result<()>
+{
+    boot_aosp_data_fixture(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,Goal::AospAddressSpace)
+}
 pub fn boot_aosp_host_visual_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path,
     metadata_path:&Path,userdata_path:&Path,cache_path:&Path,output:&Path)->Result<()>
 {
@@ -1475,6 +1664,12 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     ram.put(CMDLINE,goal.cmdline())?;
     ram.put(GDT,&mock_gdt())?;
 
+    // Declare the isolated backing before VM/vCPU fds, so it remains
+    // valid until the VM is closed. No KVM slot is installed until BAR1
+    // has been assigned and PCI memory decoding enabled by this guest.
+    let mut address=if matches!(goal,Goal::PciAddressSpace|Goal::AospAddressSpace){
+        Some(AddressRun::new(goal==Goal::PciAddressSpace)?)
+    }else{None};
     let vm=new_fd(&kvm,KVM_CREATE_VM,0).map_err(|e|at("KVM_CREATE_VM",e))?;
     if scalar(&kvm,KVM_CHECK_EXTENSION,KVM_CAP_SET_TSS_ADDR).map_err(|e|at("KVM_CHECK_EXTENSION for TSS",e))?>0 {
         scalar(&vm,KVM_SET_TSS_ADDR,0xfffb_d000).map_err(|e|at("KVM_SET_TSS_ADDR",e))?;
@@ -1499,6 +1694,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         dual_goal: goal == Goal::PciDualStorage,
         console_goal: goal == Goal::PciConsole,
         gpu_goal: goal == Goal::PciGpu,
+        address_goal: goal == Goal::PciAddressSpace,
         touch_goal: matches!(goal,Goal::PciTouch(_)),
         goldfish_goal: matches!(goal,Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }|Goal::GoldfishTexture { .. }|Goal::GoldfishConfig { .. }|Goal::GoldfishFbo { .. }|Goal::GoldfishHostDraw { .. }),
         ..Devices::default()
@@ -1520,7 +1716,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Goal::AospEglBootstrap|Goal::AospVisual=>Some(goldfish_smoke::Run::egl_bootstrap()),
         Goal::AospHostEgl=>Some(goldfish_smoke::Run::host_egl()?),
         Goal::AospHostContext=>Some(goldfish_smoke::Run::host_context()?),
-        Goal::AospHostGles|Goal::AospHostVisual=>Some(goldfish_smoke::Run::host_gles()?),
+        Goal::AospHostGles|Goal::AospHostVisual|Goal::AospAddressSpace=>Some(goldfish_smoke::Run::host_gles()?),
         _=>None,
     };
     let mut touch = match goal {
@@ -1541,7 +1737,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     let mut saw_hvc_traffic = false;
     let mut pci = match goal {
         Goal::PciStorage => Some(virtio_pci::Pci::linux()),
-        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
+        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospAddressSpace | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
         _ => None,
     };
     let mut userdata_reported = false;
@@ -1559,14 +1755,18 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
                 KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()),
-                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut(),goldfish.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut(),goldfish.as_mut(),address.as_mut())?,
                 KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut(),
-                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut(),goldfish.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut(),goldfish.as_mut(),address.as_mut())?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
-            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && vm_started.elapsed()>=Duration::from_secs(180) {
+            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && vm_started.elapsed()>=Duration::from_secs(180) {
                 return Err(invalid("stock ACPI/Goldfish observation reached its time budget without all real proofs"));
+            }
+            if let Some(a)=address.as_mut(){a.observe_stock();}
+            if let Some(reason)=&devices.address_failure {
+                return Err(invalid(format!("Goldfish address-space Linux fixture failed: {reason}")));
             }
             if let Some(goldfish)=&mut goldfish {
                 if let Some(reason)=&devices.goldfish_failure {
@@ -1626,7 +1826,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                 if let Some(log)=&mut hvc_mount {
                     let bytes=console.device.take_diagnostic();
                     log.receive(&bytes);
-                    if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_hvc_reported {
+                    if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_hvc_reported {
                         if let Some(line)=log.exact_line() {
                             eprintln!("AOSP guest HVC1 /data mount evidence: {line}");
                             stock_hvc_reported=true;
@@ -1666,7 +1866,14 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                 }
             }
-            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)|Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }|Goal::GoldfishTexture { .. }|Goal::GoldfishConfig { .. }|Goal::GoldfishFbo { .. }|Goal::GoldfishHostDraw { .. }) {
+            if goal==Goal::PciAddressSpace && devices.proof {
+                let a=address.as_ref().ok_or_else(||invalid("address-space Linux device missing"))?;
+                if !a.linux_proof(){return Err(invalid("guest address-space receipt without exact host allocation/zero/status evidence"));}
+                eprintln!("Goldfish address-space Linux proof: configured; allocations=3 frees=3 zeroed-bytes=24576 status-reads=6");
+                eprintln!("Goldfish address-space Linux guest receipt: NATIVE_GOLDFISH_ADDRESS_SPACE=1");
+                return Ok(());
+            }
+            if devices.proof && !matches!(goal,Goal::PciAddressSpace|Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)|Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }|Goal::GoldfishTexture { .. }|Goal::GoldfishConfig { .. }|Goal::GoldfishFbo { .. }|Goal::GoldfishHostDraw { .. }) {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {
@@ -1737,13 +1944,24 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                     let stage_proof = match goal {
                         Goal::AospData => log.second_stage && userdata_reported && log.data_mounted,
-                        Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles => log.second_stage && userdata_reported &&
+                        Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospAddressSpace | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles => log.second_stage && userdata_reported &&
                             hvc_mount.as_ref().and_then(|h|h.exact_line()).is_some(),
                         Goal::AospSecondStage => log.second_stage,
                         _ => log.mounted == ALL_MOUNTS,
                     };
                     if aosp_reported && gpt_reported && scratch_reported && stage_proof {
-                        if goal==Goal::AospHostGles {
+                        if goal==Goal::AospAddressSpace {
+                            if gpu_control_reported {
+                                if address.as_ref().is_some_and(|a|a.stock_proof()) {
+                                    eprintln!("AOSP Goldfish address-space observation: actual driver register configuration and handle/ping page echo; gralloc services unverified");
+                                    return Ok(());
+                                }
+                                let start=gpu_grace_started.get_or_insert_with(Instant::now);
+                                if start.elapsed()>=Duration::from_secs(70) {
+                                    return Err(invalid("stock /data and GPU control passed, but Goldfish address-space driver did not complete real validated registration"));
+                                }
+                            }
+                        } else if goal==Goal::AospHostGles {
                             if gpu_control_reported {
                                 if goldfish.as_ref().is_some_and(|f|f.host_context_read()) && !gles_context_reported {
                                     gles_context_reported=true;
@@ -1924,6 +2142,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         }
         Err(invalid(format!("KVM exit budget exhausted before {}", goal.description())))
     })();
+    if let Some(a)=&address {a.report();}
     if result.is_err() {
         let tail=devices.serial_tail();
         if let Some(goldfish)=&goldfish {goldfish.report_stock_state();}

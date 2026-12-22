@@ -22,6 +22,7 @@ Android Agent native VMM (Linux x86-64)
           Prove guest reads from a bounded read-only VirtIO MMIO block fixture.
   pci-storage-smoke --kernel BZIMAGE --initramfs NEWC --disk RAW
           Prove guest reads through modern VirtIO PCI from a bounded read-only file.
+  pci-address-space-smoke --kernel BZIMAGE --initramfs NEWC
   pci-gpu-smoke --kernel BZIMAGE --initramfs NEWC [--output NEW_RGBA]
           Verify a real Linux DRM page flip and exact VirtIO GPU scanout.
   goldfish-host-draw-smoke --kernel BZIMAGE --initramfs NEWC --pattern-a|--pattern-b|--holdout
@@ -54,6 +55,7 @@ Android Agent native VMM (Linux x86-64)
   aosp-host-gles-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-context-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-egl-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
+  aosp-address-space-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-visual-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA
   aosp-visual-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA
   aosp-egl-bootstrap-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
@@ -161,7 +163,8 @@ fn visual_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_ou
 fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,mode:&str)->Result<(),String> {
     linux_kvm::arm_deadline(194);
     let [k,i,d,m,u,c]=[k,i,d,m,u,c].map(Path::new);
-    if mode=="host-gles" {linux_kvm::boot_aosp_host_gles_probe(k,i,d,m,u,c)}
+    if mode=="address-space" {linux_kvm::boot_aosp_address_space_probe(k,i,d,m,u,c)}
+    else if mode=="host-gles" {linux_kvm::boot_aosp_host_gles_probe(k,i,d,m,u,c)}
     else if mode=="host-context" {linux_kvm::boot_aosp_host_context_probe(k,i,d,m,u,c)}
     else if mode=="host-egl" {linux_kvm::boot_aosp_host_egl_probe(k,i,d,m,u,c)}
     else if mode=="egl-bootstrap" {linux_kvm::boot_aosp_egl_bootstrap_probe(k,i,d,m,u,c)}
@@ -174,6 +177,19 @@ fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,mode:&str)-
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn data_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_mode:&str)->Result<(),String> {
     doctor()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn address_space_worker(kernel:&OsStr,initramfs:&OsStr)->Result<(),String> {
+    linux_kvm::arm_deadline(64);
+    linux_kvm::boot_pci_address_space_smoke(Path::new(kernel),Path::new(initramfs)).map_err(|e|e.to_string())
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn address_space_worker(_kernel:&OsStr,_initramfs:&OsStr)->Result<(),String> {doctor()}
+fn address_space_bounded(kernel:&OsStr,initramfs:&OsStr)->Result<(),String> {
+    bounded("--internal-pci-address-space-smoke-worker",&[kernel,initramfs],66)?;
+    println!("GOLDFISH_ADDRESS_SPACE_SMOKE=PASS");
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -478,6 +494,7 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     if userdata_flag != "--userdata" || cache_flag != "--cache" { return Err(err()); }
     let (k,i,d,m) = dual_args(fixed).map_err(|_|err())?;
     let worker=match mode {
+        "address-space"=>"--internal-aosp-address-space-probe-worker",
         "host-gles"=>"--internal-aosp-host-gles-probe-worker",
         "host-context"=>"--internal-aosp-host-context-probe-worker",
         "host-egl"=>"--internal-aosp-host-egl-probe-worker",
@@ -495,7 +512,11 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     println!("AOSP_SECOND_STAGE_INIT=SEEN");
     println!("AOSP_PCI_USERDATA_IO=SEEN");
     println!("AOSP_DATA_MOUNT=SEEN");
-    if mode=="host-gles" {
+    if mode=="address-space" {
+        println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
+        println!("AOSP_GPU_CONTROL_QUEUE=PASS");
+        println!("AOSP_ADDRESS_SPACE_DRIVER=PASS");
+    } else if mode=="host-gles" {
         println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
         println!("AOSP_GPU_CONTROL_QUEUE=PASS");
         println!("AOSP_HOST_GLES_ERROR_READ=PASS");
@@ -602,6 +623,7 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-host-visual-probe" => visual_bounded(tail,true),
         [p,k,i,d,m,u,c,out] if p=="--internal-aosp-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out,false),
         [p,k,i,d,m,u,c,out] if p=="--internal-aosp-host-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out,true),
+        [p,tail @ ..] if p=="aosp-address-space-probe" => data_bounded(tail,"address-space"),
         [p,tail @ ..] if p=="aosp-host-gles-probe" => data_bounded(tail,"host-gles"),
         [p,tail @ ..] if p=="aosp-host-context-probe" => data_bounded(tail,"host-context"),
         [p,tail @ ..] if p=="aosp-host-egl-probe" => data_bounded(tail,"host-egl"),
@@ -611,6 +633,7 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-gpu-probe" => data_bounded(tail,"gpu"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" =>data_worker(k,i,d,m,u,c,"serial"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-hvc-data-probe-worker" =>data_worker(k,i,d,m,u,c,"hvc"),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-address-space-probe-worker" =>data_worker(k,i,d,m,u,c,"address-space"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-host-gles-probe-worker" =>data_worker(k,i,d,m,u,c,"host-gles"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-host-context-probe-worker" =>data_worker(k,i,d,m,u,c,"host-context"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-host-egl-probe-worker" =>data_worker(k,i,d,m,u,c,"host-egl"),
@@ -618,6 +641,8 @@ fn main() -> process::ExitCode {
         [p,k,i,d,m,u,c] if p=="--internal-aosp-render-bootstrap-probe-worker" =>data_worker(k,i,d,m,u,c,"render-bootstrap"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-goldfish-probe-worker" =>data_worker(k,i,d,m,u,c,"goldfish"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-gpu-probe-worker" =>data_worker(k,i,d,m,u,c,"gpu"),
+        [p,tail @ ..] if p=="pci-address-space-smoke"=>fixture_args(tail).and_then(|(k,i)|address_space_bounded(k,i)),
+        [p,k,i] if p=="--internal-pci-address-space-smoke-worker"=>address_space_worker(k,i),
         [p,tail @ ..] if p=="pci-console-smoke"=>fixture_args(tail).and_then(|(k,i)|console_bounded(k,i)),
         [p,k,i] if p=="--internal-pci-console-smoke-worker"=>console_worker(k,i),
         [p,tail @ ..] if p=="goldfish-host-draw-smoke" => goldfish_host_draw_bounded(tail),

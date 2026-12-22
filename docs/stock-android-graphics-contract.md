@@ -702,3 +702,40 @@ Reverify this module from the full authenticated archive in the
 future device CI gate. BAR0 is 32-bit control memory; BAR1/2 are a
 64-bit non-prefetchable shared aperture. This confirms the guest
 module ABI, not that the new model is attached to the running VM.
+
+### Actual stock GLES version receipt and next physical device
+
+On [bb9000e stock GLES](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50972743411)
+the guest consumed the bounded experimental GLES2 version string
+(60 bytes) and GLSL ES 1.00 string (52 bytes). Both Ubuntu capability
+control and Debian positive context jobs
+([50972742982](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50972742982))
+concluded success under their distinct proof criteria. The actual-driver
+[visual gate](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50972742967)
+observed 16 glGetError and 12 integer receipts, no refused wire opcodes
+in the bounded log, and no actual completed scanout. It correctly
+failed without an image. This is evidence of progression in real
+Android, not a working display.
+
+The address-space model is now connected to KVM in two dedicated
+experimental lanes. Bus 0 slot 9 function 0 implements the documented
+607d:f153 Type-0 PCI endpoint. BAR0 is a 4KiB control range at
+0xd8100000, separate from the existing Goldfish pipe. BAR1/2 expose a
+64MiB non-prefetchable 64-bit aperture at 0xe0000000. The KVM memory
+slot is installed only while the PCI memory bit and fixed BAR address
+are valid, removed for sizing/disable/relocation, and owned by that
+VM only. Allocations and frees zero the actual bounded aperture while
+the vCPU is stopped; guest RAM registration validates a complete
+ordinary-RAM ping page and never treats a guest-supplied address as a
+host pointer. Unsupported host services fail closed.
+
+The independent Linux fixture `pci-address-space-smoke` maps only the
+specific discovered PCI resources, verifies two distinct live 4KiB
+allocation patterns, frees/reuses one and verifies real zeroing and
+the other page's unchanged content. The stock `aosp-address-space-probe`
+requires actual guest driver PAGE_SIZE/PHYS_START configuration,
+actual handle and validated ping-page registration echoes, and inherited
+stock init/encrypted-data/GPU proof; it must fail rather than fabricate
+a service or frame. These are separate gates: Linux aperture proof,
+Android driver registration, then actual supported gralloc ping,
+native-handle import/lifetime, SurfaceFlinger drawing and HWC post.
