@@ -55,3 +55,15 @@ did not observe a completed Android 2D transfer/flush. The original
 `libEGL` logged `eglInitialize(...) failed (EGL_SUCCESS)`; Android init
 reported SurfaceFlinger receiving SIGABRT. These logs establish the stage
 of failure, not a fully identified native call stack.
+
+The follow-up [stock loader diagnostic](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50945812197)
+reproduced the same EGL failure and did not capture a direct stock Gfxstream
+pipe error or a completed Android frame. Missing rendering compatibility is
+the leading architectural issue, not a verified diagnosis of the exact failed
+host operation.
+
+The [Linux PCI touch test](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50945892121)
+then proved that all six events in the fixed two-frame gesture reached Linux
+evdev on the native VirtIO touchscreen. The fixed alternate X coordinate
+reached the real guest but was rejected as positive evidence. This is not an
+Android touch, application, or MCP test. No host input device is connected.
