@@ -360,3 +360,18 @@ The selected host profile is explicitly nonconformant
 (`EGL_RENDERABLE_TYPE=0`, `EGL_CONFORMANT=0`) and only supplies the
 implemented RGBA8 pbuffer-style storage. This avoids advertising
 full GLES2, a window, or a successful EGL version to the stock loader.
+
+The [three-case hosted config-selection KVM matrix](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50959837363)
+passed. Each original Linux Goldfish guest made four real config queries,
+selected the RGBA8 profile and received no match for depth24, created
+the selected resources and drove two clears/one flush. A and B each
+read all 60 actual RGBA bytes and matched their independent expectations.
+The deliberate wrong-byte expectation was rejected after a genuine
+readback, with the exact expected error and exit status 1.
+
+The next meaningful integration gate is real bounded framebuffer/texture
+attachment and lifetime, framebuffer completeness and errors, and
+capability queries restricted to implemented limits, then a test using
+Android's actual libEGL and a real pbuffer/context. Stock QPR2's
+`eglMakeCurrent`/RenderEngine needs considerably more than a config table.
+No stock EGL success, SurfaceFlinger boot or Home has been demonstrated.
