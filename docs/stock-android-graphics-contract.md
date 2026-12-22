@@ -203,3 +203,21 @@ the guest, and subsequently consume the full 12-byte EGL-unavailable
 reply on the verified render pipe. Only a decoded 10001 counts, not an
 unrelated equal-sized string reply. No EGL initialization, GLES context,
 config, frame, or Android UI is claimed.
+
+The [hosted stock EGL diagnostic gate](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50952176489)
+passed all inherited storage/GPU checks and the complete ordered proof:
+extensions (1,028 bytes), process ID (8 bytes), control ABI (4 bytes),
+actual live process binding, and the full 12-byte explicit
+EGL-unavailable response read by the original Android guest.
+The stock system SHA remained unchanged. The
+[independent host diagnostic fixture](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50952176549)
+also passed 117 opt-in stdio commands. Neither gate proves a successful EGL
+display or Android rendering.
+
+The next positive rendering milestone is a separate Linux KVM fixture
+using authenticated Goldfish transport, real resource allocation and a small
+documented RenderControl/GLES wire subset. A genuine draw must change the
+expected RGBA pixels, with distinct read/draw targets and an independent
+holdout. It must not advertise stock EGL support until the implementation
+actually has usable EGL configs, context/surface lifecycle, shader/draw
+operations and buffer/fence integration.

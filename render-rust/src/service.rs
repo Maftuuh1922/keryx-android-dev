@@ -5,6 +5,8 @@ use std::io::{Read, Result, Write};
 const MAX_REQUEST:usize=64;
 const MAX_OPERATIONS:usize=128;
 const MAX_READ_PIXELS:usize=16383;
+const BIND_DRAW_READ:u8=9;
+const UNBIND_CONTEXT:u8=10;
 fn u16at(p:&[u8],n:usize)->u16{u16::from_le_bytes([p[n],p[n+1]])}
 fn u32at(p:&[u8],n:usize)->u32{u32::from_le_bytes(p[n..n+4].try_into().unwrap())}
 
@@ -40,6 +42,8 @@ fn execute(d:&mut Device,op:u8,p:&[u8])->Result<Vec<u8>>{
         }
         (7,4)=>d.destroy_context(u32at(p,0))?,
         (8,4)=>d.destroy_surface(u32at(p,0))?,
+        (BIND_DRAW_READ,12)=>d.bind_surfaces(u32at(p,0),u32at(p,4),u32at(p,8))?,
+        (UNBIND_CONTEXT,4)=>d.unbind_context(u32at(p,0))?,
         _=>return Err(invalid("wrong renderer payload length")),
     }
     Ok(out)
@@ -65,7 +69,7 @@ pub fn serve(mut source:impl Read,mut sink:impl Write)->Result<()>{
         if n>MAX_REQUEST{return Err(invalid("request exceeds frame budget"));}
         source.read_exact(&mut payload[..n])?;
         let op=frame[4];
-        let (status,out)=if !(1..=8).contains(&op){(2,Vec::new())} else {
+        let (status,out)=if !(1..=UNBIND_CONTEXT).contains(&op){(2,Vec::new())} else {
             match execute(&mut device,op,&payload[..n]){
                 Ok(out)=>(0,out),Err(_)=>(1,Vec::new())
             }
@@ -80,6 +84,51 @@ pub fn serve(mut source:impl Read,mut sink:impl Write)->Result<()>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn split_bindings_control_real_pixels_and_bound_surface_lifetimes(){
+        fn words(ids:&[u32])->Vec<u8>{ids.iter().flat_map(|id|id.to_le_bytes()).collect()}
+        fn frame(op:u8,status:u8,body:&[u8])->Vec<u8>{
+            let mut bytes=b"KRS1".to_vec();
+            bytes.extend([op,status]);
+            bytes.extend((body.len() as u16).to_le_bytes());
+            bytes.extend(body);
+            bytes
+        }
+        let mut requests=Vec::new();
+        let mut expected=Vec::new();
+        let mut add=|op:u8,payload:&[u8],status:u8,result:&[u8]|{
+            requests.extend(frame(op,0,payload));
+            expected.extend(frame(op,status,result));
+        };
+        let blue=[5,17,240,255];
+        let red=[249,12,6,255];
+        let sample=[0,0,0,0,1,0,1,0];
+        add(1,&[4,0,4,0],0,&words(&[1]));
+        add(1,&[2,0,2,0],0,&words(&[2]));
+        add(2,&[],0,&words(&[3]));
+        add(3,&words(&[3,2]),0,&[]);
+        add(4,&[blue.as_slice(),&[255,255]].concat(),0,&[]);
+        add(9,&words(&[3,1,2]),0,&[]);
+        add(4,&[red.as_slice(),&[255,255]].concat(),0,&[]);
+        add(6,&sample,0,&blue);
+        add(6,&[3,0,0,0,1,0,1,0],1,&[]); // inside draw target, outside read target
+        add(8,&words(&[2]),1,&[]); // cannot remove a read-only association
+        add(9,&words(&[3,1]),1,&[]);
+        add(9,&words(&[3,1,99]),1,&[]);
+        add(10,&words(&[99]),1,&[]);
+        add(10,&words(&[3,0]),1,&[]);
+        add(11,&[],2,&[]);
+        add(6,&sample,0,&blue); // all rejected frames left the original binding intact
+        add(9,&words(&[3,2,1]),0,&[]);
+        add(6,&sample,0,&red);  // original draw changed independently of original read
+        add(10,&words(&[3]),0,&[]);
+        add(6,&sample,1,&[]); // no current target after unbind
+        add(8,&words(&[1]),0,&[]);
+        add(8,&words(&[2]),0,&[]);
+        add(9,&words(&[3,1,2]),1,&[]); // reclaimed resource handles are invalid
+        let mut out=Vec::new();
+        serve(requests.as_slice(),&mut out).unwrap();
+        assert_eq!(out,expected);
+    }
     #[test] fn fragmented_input_and_bounded_failure(){
         struct One<'a>(&'a [u8]);
         impl Read for One<'_>{
