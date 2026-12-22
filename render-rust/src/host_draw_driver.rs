@@ -13,6 +13,16 @@ fn named(p:&[u8],word:usize)->R<&CStr>{
     CStr::from_bytes_with_nul(data).map_err(|_|fail("attribute name needs one terminal NUL"))
 }
 
+// EGL_KHR_get_all_proc_addresses/core dispatch. Fixed shared GLES1 symbols
+// fetched from EGL, not from an ES2 client library or any guest symbol name.
+macro_rules! legacy_symbol {
+    ($lib:expr,$n:literal,fn($($t:ty),*)->$o:ty)=>{{
+        let lookup=symbol!($lib,"eglGetProcAddress",fn(*const c_char)->P);
+        let p=unsafe{lookup(concat!($n,"\0").as_ptr().cast())};
+        if p.is_null(){return Err(fail("missing ES1 core entry point"));}
+        unsafe{std::mem::transmute::<P,unsafe extern "C" fn($($t),*)->$o>(p)}
+    }}
+}
 macro_rules! call{
     ($lib:expr,$n:literal,fn($($t:ty),*)->$o:ty; $($x:expr),*)=>{{
         let f=symbol!($lib,$n,fn($($t),*)->$o); unsafe{f($($x),*)}
@@ -20,7 +30,7 @@ macro_rules! call{
 }
 #[derive(Default)]
 struct Resources{
-    ctx:u32,surf:u32,buf:u32,w:u32,h:u32,bw:u32,bh:u32,attached:bool,current:bool,
+    api:u32,ctx:u32,surf:u32,buf:u32,w:u32,h:u32,bw:u32,bh:u32,attached:bool,current:bool,
     next:u32,dirty:bool,flushed:Option<Vec<u8>>,shaders:BTreeMap<u32,u32>,programs:BTreeSet<u32>,
     program:u32,vbo:u32,enabled:bool,vertices:bool, progress:Progress,
 }
@@ -29,7 +39,7 @@ impl Resources {fn id(&mut self)->R<u32>{
 }}
 pub(crate) struct Driver{
     // Drop Owned first: EGL symbols are still backed by the open libraries.
-    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,
+    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,es1:bool,
 }
 impl Driver{
     pub(crate) fn open()->R<Self>{
@@ -51,7 +61,37 @@ impl Driver{
                 return Err(fail("requires true non-multisampled RGBA8 backing"));
             }
         }
-        Ok(Self{d,cfg,egl,gl,r:Default::default()})
+        Ok(Self{d,cfg,egl,gl,r:Default::default(),es1:false})
+    }
+    // Other system loaders may omit ES1. Do not expose its bit without a
+    // genuine ES1 context, exact version, and verified readback on this config.
+    pub(crate) fn prove_es1(&mut self)->bool{
+        let result=(||->R<()>{
+            let mut mask=0;
+            if call!(self.egl,"eglGetConfigAttrib",fn(P,P,i32,*mut i32)->B;self.d.display,self.cfg,0x3040,&mut mask)==0 || mask&1==0{return Err(fail("no ES1 driver bit"));}
+            self.es1=true;
+            let pack=|v:&[u32]|v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+            let c=self.run(10008,&pack(&[0,0,1]))?;let s=self.run(10010,&pack(&[0,2,2]))?;
+            self.run(10017,&pack(&[w(&c,0),w(&s,0),w(&s,0)]))?;
+            let mut ver=0;
+            if call!(self.egl,"eglQueryContext",fn(P,P,i32,*mut i32)->B;self.d.display,self.d.context,0x3098,&mut ver)==0 || ver!=1{return Err(fail("wrong EGL client version"));}
+            let get=legacy_symbol!(self.egl,"glGetString",fn(u32)->*const c_char);
+            let version=unsafe{text(get(0x1f02))?};
+            if !version.starts_with("OpenGL ES-CM 1.") && !version.starts_with("OpenGL ES 1."){return Err(fail("driver did not bind ES1"));}
+            self.run(1025,&pack(&[1f32.to_bits(),0,0,1f32.to_bits()]))?;self.run(1069,&pack(&[0x4000]))?;
+            let got=self.run(1143,&pack(&[0,0,2,2,0x1908,0x1401,16]))?;
+            if got!=[255,0,0,255].repeat(4){return Err(fail("ES1 framebuffer mismatch"));}
+            Ok(())
+        })();
+        #[cfg(test)] if let Err(e)=&result {eprintln!("Optional driver ES1 proof: {e}");}
+        self.reset();self.es1=result.is_ok();self.es1
+    }
+    pub(crate) fn config_id(&self)->R<i32>{
+        let mut id=0;
+        if call!(self.egl,"eglGetConfigAttrib",fn(P,P,i32,*mut i32)->B;self.d.display,self.cfg,0x3028,&mut id)==0{
+            return Err(fail("cannot verify persistent config ID"));
+        }
+        Ok(id)
     }
     pub(crate) fn reset(&mut self){
         let z=ptr::null_mut();
@@ -72,10 +112,10 @@ impl Driver{
         let mut out=Vec::new();
         let z=ptr::null_mut();
         match op{
-            10008 if r.ctx==0 && a(0)==0 && a(1)==0 && a(2)==2=>{
-                let attrs=[0x3098,2,END]; let ctx=call!(egl,"eglCreateContext",fn(P,P,P,*const i32)->P;d.display,self.cfg,z,attrs.as_ptr());
+            10008 if r.ctx==0 && a(0)==0 && a(1)==0 && (a(2)==2 || self.es1&&a(2)==1)=>{
+                let attrs=[0x3098,a(2) as i32,END]; let ctx=call!(egl,"eglCreateContext",fn(P,P,P,*const i32)->P;d.display,self.cfg,z,attrs.as_ptr());
                 if ctx.is_null(){return Err(fail("actual guest EGL context creation failed"));}
-                d.context=ctx;r.ctx=r.id()?;return Ok(scalar(r.ctx));
+                d.context=ctx;r.api=a(2);r.ctx=r.id()?;return Ok(scalar(r.ctx));
             }
             10010 if r.surf==0 && a(0)==0 && sizes(a(1),a(2))=>{
                 let attrs=[0x3057,a(1) as i32,0x3056,a(2) as i32,END];
@@ -114,11 +154,44 @@ impl Driver{
                 r.progress.readbacks+=1;return Ok(out);
             }
             _ if !r.current=>return Err(fail("driver command needs current guest context")),
+            1025 if r.api==1=>{
+                let c=[0,1,2,3].map(|i|f32::from_bits(a(i)));if !c.iter().all(|n|n.is_finite()){return Err(fail("ES1 color"));}
+                let f=legacy_symbol!(egl,"glClearColor",fn(f32,f32,f32,f32)->());unsafe{f(c[0],c[1],c[2],c[3]);}
+            }
+            1069 if r.api==1&&a(0)==0x4000=>{
+                let f=legacy_symbol!(egl,"glClear",fn(u32)->());unsafe{f(0x4000);}r.dirty=true;r.progress.driver_clears+=1;r.progress.clears+=1;
+            }
+            1143 if r.api==1&&a(4)==0x1908&&a(5)==0x1401 && sizes(a(2),a(3)) && a(6)==4*a(2)*a(3)
+                && a(0).checked_add(a(2)).is_some_and(|v|v<=r.w)&&a(1).checked_add(a(3)).is_some_and(|v|v<=r.h)=>{
+                out.resize(a(6) as usize,0);let f=legacy_symbol!(egl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->());
+                unsafe{f(a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32,a(4),a(5),out.as_mut_ptr().cast());}
+            }
+            _ if op<10000 && r.api!=2=>return Err(fail("unsupported opcode for this context API")),
             10016 if a(0)==r.surf&&r.attached&&r.dirty=>{
                 let mut rgba=vec![0u8;(r.w*r.h*4) as usize];
-                call!(gl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->();0,0,r.w as i32,r.h as i32,0x1908,0x1401,rgba.as_mut_ptr().cast());
+                if r.api==1{let f=legacy_symbol!(egl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->());unsafe{f(0,0,r.w as i32,r.h as i32,0x1908,0x1401,rgba.as_mut_ptr().cast());}}
+                else{call!(gl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->();0,0,r.w as i32,r.h as i32,0x1908,0x1401,rgba.as_mut_ptr().cast());}
                 r.progress.driver_readback_bytes+=rgba.len() as u32;
                 r.flushed=Some(rgba);r.dirty=false;r.progress.flushes+=1;out=scalar(0);
+            }
+            2111 if p.len()==8 && a(1)==4 && matches!(a(0),0x8869|0x8b4d|0x0d33|0x851c|0x84e8)=>{
+                let mut value=0;
+                call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),&mut value);
+                // One position attribute in the permitted wire grammar and no
+                // texture/cube/renderbuffer dispatch in this bounded profile.
+                out=scalar(value.clamp(0,if a(0)==0x8869 {1}else{0}) as u32);
+            }
+            10003 if p.len()==12 && a(1)==a(2) && a(1)<=65536=>{
+                let cap=a(1) as usize; let name=a(0);
+                let value=match name {
+                    0x1f00|0x1f01=>{let raw=if r.api==1{let f=legacy_symbol!(egl,"glGetString",fn(u32)->*const c_char);unsafe{f(name)}}else{call!(gl,"glGetString",fn(u32)->*const c_char;name)};unsafe{text(raw)?}},
+                    // Raw GL_VERSION could claim ES3+ and unsupported extension
+                    // entry points. This narrow guest path does not relay either.
+                    _=>String::new(),
+                };
+                let n=value.len()+1; let status=if value.is_empty()&&name!=0x1f03{0}else if cap<n{-(n as i32)}else{n as i32};
+                out.resize(cap,0);if status>0{out[..value.len()].copy_from_slice(value.as_bytes());}
+                out.extend(status.to_le_bytes());
             }
             2064=>{
                 let c=[0,1,2,3].map(|i|f32::from_bits(a(i)));
@@ -203,7 +276,7 @@ impl Driver{
             2080 if r.shaders.remove(&a(0)).is_some()=>{call!(gl,"glDeleteShader",fn(u32)->();a(0));}
             _=>return Err(fail("unsupported guest driver command or invalid resource binding")),
         }
-        let err=call!(gl,"glGetError",fn()->u32;);
+        let err=if r.api==1{let f=legacy_symbol!(egl,"glGetError",fn()->u32);unsafe{f()}}else{call!(gl,"glGetError",fn()->u32;)};
         if err!=0{return Err(fail(&format!("GLES operation {op} failed with {err:#x}")));}
         Ok(out)
     }

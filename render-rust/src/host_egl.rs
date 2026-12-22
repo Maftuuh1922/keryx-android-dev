@@ -32,6 +32,14 @@ impl HostEgl {
         }
         #[cfg(not(target_os="linux"))] {let _=b;Err(io::Error::other("host EGL probe requires Linux"))}
     }
+    pub(crate) fn enable_live_es2_row(&mut self,es1:bool) {
+        // EGL_RENDERABLE_TYPE describes context creation; EGL_CONFORMANT stays
+        // zero. Only used after opening a real lane for this same driver row.
+        for (key,val) in [(0x3040,if es1 {5}else{4}),(0x302a,64),(0x302b,4096),(0x302c,64)]{
+            let v=&mut self.row[ATTRIBUTES.iter().position(|&a|a==key).unwrap()];
+            *v=if key==0x3040 {val}else{(*v).min(val)};
+        }
+    }
     pub(crate) fn egl_string(&self,name:u32)->Option<&str>{match name{
         0x3053=>Some(&self.vendor),0x3054=>Some(&self.version),
         // No guest-side extension dispatch or general client API in this lane.
@@ -39,6 +47,25 @@ impl HostEgl {
     }}
     pub(crate) fn config_words(&self)->impl Iterator<Item=i32>+'_ {
         ATTRIBUTES.iter().chain(self.row.iter()).copied()
+    }
+    pub(crate) fn choose_live(&self,attrs:&[u32])->i32 {
+        let mut normalized=Vec::with_capacity(attrs.len()+4);
+        let(mut surface,mut api,mut recordable,mut fb_target)=(false,false,false,false);
+        for pair in attrs.chunks_exact(2){
+            let(k,v)=(pair[0],pair[1]);
+            if matches!(k,0x3142|0x3147){
+                let slot=if k==0x3142{&mut recordable}else{&mut fb_target};
+                if *slot || !matches!(v,0|1|u32::MAX){return -0x3004;} *slot=true;
+                if v==1{return 0;} // unsupported Android capability, not malformed
+                continue;
+            }
+            surface|=k==0x3033;api|=k==0x3040;normalized.extend(pair);
+        }
+        // Upstream RenderControl overrides the implicit native-window match
+        // with zero when SURFACE_TYPE is missing. EGL's implicit client is ES1.
+        if !surface{normalized.extend([0x3033,0]);}
+        if !api{normalized.extend([0x3040,1]);}
+        self.choose(&normalized)
     }
     /// Match only explicit storage constraints. Defaults for surface/client
     /// API are native window/ES1, neither promised by this guest wire path.

@@ -65,6 +65,14 @@ impl StockRequests {
         eprintln!("AOSP host EGL evidence: real surfaceless driver initialized and pbuffer readback verified");
         Ok(Self {bootstrap:Some(bootstrap),..Self::default()})
     }
+    pub fn host_context() -> io::Result<Self> {
+        let session=Session::with_host_context()?;
+        let mut bootstrap=Bootstrap::with_session(session,true);
+        bootstrap.context_mode=true;
+        eprintln!("AOSP host EGL evidence: real surfaceless driver initialized and pbuffer readback verified");
+        Ok(Self {bootstrap:Some(bootstrap),..Self::default()})
+    }
+    pub fn host_context_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_current_read)}
     pub fn host_config_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_table_read)}
     pub fn egl_diagnostic_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.egl_read)}
     pub fn is_bootstrap(&self)->bool {self.bootstrap.is_some()}
@@ -73,6 +81,7 @@ impl StockRequests {
         if let Some(b)=&self.bootstrap {
             eprintln!("AOSP Rust bootstrap diagnostic: extension-reply-read={}, PUID-reply-read={}, ABI-read={}, live-binding={}, EGL-unavailable-read={}, refused={}", b.extension_read,b.process_read,b.version_read,b.binding_seen,b.egl_read,b.refused);
             if b.host {eprintln!("AOSP host EGL diagnostic: version-read={}, config-count-read={}, config-table-read={}",b.host_version_read,b.host_count_read,b.host_table_read);}
+            if b.context_mode {eprintln!("AOSP stock EGL context diagnostic: choose-read={}, context-read={}, pbuffer-read={}, current-read={}",b.host_choose_read,b.host_context_read,b.host_surface_read,b.host_current_read);}
         }
     }
     pub fn opengles_seen(&self)->bool { self.opengles }
@@ -145,6 +154,11 @@ struct Live {
     host_count_end: Option<u64>,
     host_dimensions: Option<(u32,u32)>,
     host_table_end: Option<u64>,
+    host_choose_end: Option<u64>,
+    host_context_end: Option<(u32,u64)>,
+    host_surface_end: Option<(u32,u64)>,
+    host_current_end: Option<u64>,
+
 }
 struct Bootstrap {
     session: Session,
@@ -162,6 +176,13 @@ struct Bootstrap {
     host_version_read:bool,
     host_count_read:bool,
     host_table_read:bool,
+    context_mode:bool,
+    host_choose_read:bool,
+    host_context_read:bool,
+    host_surface_read:bool,
+    host_current_read:bool,
+    host_table_puids:BTreeSet<u64>,
+
     refused: u64,
 }
 impl Bootstrap {
@@ -173,7 +194,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -188,6 +209,7 @@ impl Bootstrap {
             c.process_end.filter(|&end| progress.bytes_read>=end)?;
             c.process_id
         }).collect();
+        self.host_table_puids.retain(|id|consumed_processes.contains(id));
         for key in active {
             if !negotiated {
                 device.host_close(key)?;
@@ -201,10 +223,21 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
+            // A context proof cannot migrate an already-negotiated stream to
+            // a new process lease after the registration pipe disappears.
+            // Close the actual transport, rather than reusing old DMA offsets.
+            if self.context_mode && c.verified_binding.is_some_and(|id|
+                !consumed_processes.contains(&id) || self.session.bound_puid(c.pipe)!=Some(id)) {
+                self.session.close_pipe(c.pipe);
+                self.channels.remove(&key.guest_id());
+                device.host_close(key)?;
+                self.refused=self.refused.saturating_add(1);
+                continue;
+            }
             let progress=device.progress(key).expect("active device progress");
             if !self.extension_read && c.extension_end.is_some_and(|n|progress.bytes_read>=n) {
                 self.extension_read=true;
@@ -242,6 +275,39 @@ impl Bootstrap {
                     eprintln!("AOSP host EGL config table reply: guest read complete driver-backed table");
                 }
             }
+            // Context evidence is tied to consumed replies on the same live
+            // process lease. A table may have been negotiated on another
+            // render thread of that process; actual context/surface/current
+            // must be consumed on the same channel, not unrelated pipes.
+            if self.context_mode && has_extension && has_version {
+                if let Some(puid)=c.verified_binding.filter(|id|consumed_processes.contains(id)) {
+                    if has_host_version && has_host_count && c.host_table_end.is_some_and(|end|progress.bytes_read>=end) {
+                        self.host_table_puids.insert(puid);
+                    }
+                    if self.host_table_puids.contains(&puid) {
+                        let choose=c.host_choose_end.is_some_and(|end|progress.bytes_read>=end);
+                        let ctx=c.host_context_end.is_some_and(|(_,end)|progress.bytes_read>=end);
+                        let surf=c.host_surface_end.is_some_and(|(_,end)|progress.bytes_read>=end);
+                        let current=c.host_current_end.is_some_and(|end|progress.bytes_read>=end);
+                        if choose && !self.host_choose_read {
+                            self.host_choose_read=true;
+                            eprintln!("AOSP stock EGL choose reply: guest read matching driver configuration");
+                        }
+                        if ctx && !self.host_context_read {
+                            self.host_context_read=true;
+                            eprintln!("AOSP stock EGL context reply: guest read nonzero driver-backed context handle");
+                        }
+                        if surf && !self.host_surface_read {
+                            self.host_surface_read=true;
+                            eprintln!("AOSP stock EGL surface reply: guest read nonzero driver-backed pbuffer handle");
+                        }
+                        if ctx && surf && current && !self.host_current_read {
+                            self.host_current_read=true;
+                            eprintln!("AOSP stock EGL current reply: guest read successful driver binding");
+                        }
+                    }
+                }
+            }
             // Drain bounded blocks; no guest data is logged. Render decoder
             // owns selectors, stream flags, process confirmation and framing.
             let mut refused=false;
@@ -261,10 +327,21 @@ impl Bootstrap {
                     let before=self.session.diagnostics(c.pipe);
                     let host_before=self.session.host_egl_diagnostics(c.pipe);
                     let previous_binding=self.session.bound_puid(c.pipe);
-                    let Ok(reply)=self.session.feed(c.pipe,&[byte]) else {refused=true;break;};
+                    let reply=match self.session.feed(c.pipe,&[byte]) {
+                        Ok(reply)=>reply,
+                        Err(_err)=>{
+                            if self.context_mode && self.refused<16 {
+                                eprintln!("AOSP stock EGL decoder refused channel: opcode={:?}",self.session.last_refused_opcode(c.pipe));
+                            }
+                            refused=true;break;
+                        }
+                    };
                     let after=self.session.diagnostics(c.pipe);
                     let host_after=self.session.host_egl_diagnostics(c.pipe);
                     let binding=self.session.bound_puid(c.pipe);
+                    if self.context_mode && previous_binding.is_some() && binding!=previous_binding {
+                        refused=true;break;
+                    }
                     if binding!=previous_binding && has_extension && has_version {
                         if let Some(puid)=binding.filter(|id|consumed_processes.contains(id)) {
                             c.verified_binding=Some(puid);
@@ -303,6 +380,27 @@ impl Bootstrap {
                                 reply[4..8]==(new.driver_minor as i32).to_le_bytes() &&
                                 c.host_version_end.is_none() {
                                 c.host_version_end=Some(c.queued);
+                            }
+                            if self.context_mode && c.verified_binding.is_some_and(|id|self.host_table_puids.contains(&id)) {
+                                if new.config_matches>old.config_matches && reply.len()>=8
+                                    && u32::from_le_bytes(reply[reply.len()-4..].try_into().unwrap())>0 {
+                                    c.host_choose_end.get_or_insert(c.queued);
+                                }
+                                if reply.len()==4 && reply!=[0;4] {
+                                    if new.context_creates>old.context_creates {
+                                        c.host_current_end=None;
+                                        c.host_context_end=Some((u32::from_le_bytes(reply[..4].try_into().unwrap()),c.queued));
+                                    }
+                                    if new.surface_creates>old.surface_creates {
+                                        c.host_current_end=None;
+                                        c.host_surface_end=Some((u32::from_le_bytes(reply[..4].try_into().unwrap()),c.queued));
+                                    }
+                                    if new.make_currents>old.make_currents && reply==1u32.to_le_bytes()
+                                        && c.host_context_end.is_some_and(|(id,end)|id==new.current_context && progress.bytes_read>=end)
+                                        && c.host_surface_end.is_some_and(|(id,end)|id==new.current_draw && id==new.current_read && progress.bytes_read>=end) {
+                                        c.host_current_end.get_or_insert(c.queued);
+                                    }
+                                }
                             }
                             if has_host_version && new.config_counts>old.config_counts && reply.len()==8 {
                                 let attrs=u32::from_le_bytes(reply[..4].try_into().unwrap());
@@ -525,6 +623,94 @@ mod tests {
         assert!(!stock.egl_diagnostic_read());
         assert_eq!(read(&mut d,&mut r,&mut stock,1,1),[0]);
         assert!(stock.egl_diagnostic_read());
+    }
+
+    #[test]
+    #[ignore = "requires real system EGL and GLES libraries"]
+    fn host_context_gate_requires_complete_dma_receipt_for_exact_driver_binding() {
+        for revoke in [false,true] {
+        let mut d=Device::default();
+        let mut r=Ram(vec![0;0x9000]);
+        let mut stock=StockRequests::host_context().expect("real driver");
+        fn cmd(d:&mut Device,r:&mut Ram,id:u32,code:u32)->i32 {
+            let at=0x2000+id as usize*0x1000;
+            for (off,value) in [(0,code),(4,id),(8,u32::MAX)] {
+                r.0[at+off..at+off+4].copy_from_slice(&value.to_le_bytes());
+            }
+            d.access(r,0,true,&mut id.to_le_bytes()).unwrap();
+            i32::from_le_bytes(r.0[at+8..at+12].try_into().unwrap())
+        }
+        fn open(d:&mut Device,r:&mut Ram,id:u32) {
+            r.0[0x1000..0x1008].copy_from_slice(&(0x2000+id as u64*0x1000).to_le_bytes());
+            r.0[0x1008..0x100c].copy_from_slice(&336u32.to_le_bytes());
+            assert_eq!(cmd(d,r,id,1),0);
+        }
+        fn transfer(d:&mut Device,r:&mut Ram,id:u32,write:bool,n:usize)->i32 {
+            let at=0x2000+id as usize*0x1000;
+            r.0[at+16..at+20].copy_from_slice(&1u32.to_le_bytes());
+            r.0[at+24..at+32].copy_from_slice(&0x4000u64.to_le_bytes());
+            r.0[at+2712..at+2716].copy_from_slice(&(n as u32).to_le_bytes());
+            cmd(d,r,id,if write {4} else {6})
+        }
+        fn write(d:&mut Device,r:&mut Ram,s:&mut StockRequests,id:u32,bytes:&[u8]) {
+            r.0[0x4000..0x4000+bytes.len()].copy_from_slice(bytes);
+            assert_eq!(transfer(d,r,id,true,bytes.len()),bytes.len() as i32);
+            s.receive(d,true).unwrap();
+        }
+        fn read(d:&mut Device,r:&mut Ram,s:&mut StockRequests,id:u32,n:usize)->Vec<u8> {
+            assert_eq!(transfer(d,r,id,false,n),n as i32);
+            s.receive(d,true).unwrap();
+            r.0[0x4000..0x4000+n].to_vec()
+        }
+        fn words(w:&[u32])->Vec<u8> {w.iter().flat_map(|v|v.to_le_bytes()).collect()}
+        fn word(bytes:&[u8])->u32 {u32::from_le_bytes(bytes.try_into().unwrap())}
+        for (reg,value) in [(0x24,4u32),(8,0x1010),(12,64),(24,0x1000)] {
+            d.access(&mut r,reg,true,&mut value.to_le_bytes()).unwrap();
+        }
+        open(&mut d,&mut r,0);
+        open(&mut d,&mut r,1);
+        write(&mut d,&mut r,&mut stock,0,&[GL_PROCESS,&100u32.to_le_bytes()].concat());
+        let puid=read(&mut d,&mut r,&mut stock,0,8);
+        write(&mut d,&mut r,&mut stock,1,&[OPENGLES,&[0;4]].concat());
+        write(&mut d,&mut r,&mut stock,1,&words(&[10069,16,1024,1024]));
+        read(&mut d,&mut r,&mut stock,1,1028);
+        write(&mut d,&mut r,&mut stock,1,&words(&[10000,8]));
+        assert_eq!(word(&read(&mut d,&mut r,&mut stock,1,4)),1);
+        write(&mut d,&mut r,&mut stock,1,&[words(&[10033,16]),puid].concat());
+        write(&mut d,&mut r,&mut stock,1,&words(&[10001,16,4,4]));
+        let version=read(&mut d,&mut r,&mut stock,1,12);
+        assert_eq!(word(&version[8..]),1);
+        write(&mut d,&mut r,&mut stock,1,&words(&[10004,12,4]));
+        let counts=read(&mut d,&mut r,&mut stock,1,8);
+        let cap=4*word(&counts[..4])*(1+word(&counts[4..]));
+        write(&mut d,&mut r,&mut stock,1,&words(&[10005,16,cap,cap]));
+        let table=read(&mut d,&mut r,&mut stock,1,cap as usize+4);
+        assert_eq!(word(&table[cap as usize..]),word(&counts[4..]));
+        assert!(stock.host_config_read());
+        write(&mut d,&mut r,&mut stock,1,&words(&[10008,20,0,0,2]));
+        assert!(!stock.bootstrap.as_ref().unwrap().host_context_read);
+        let context=word(&read(&mut d,&mut r,&mut stock,1,4));
+        assert_ne!(context,0);assert!(stock.bootstrap.as_ref().unwrap().host_context_read);
+        write(&mut d,&mut r,&mut stock,1,&words(&[10010,20,0,8,6]));
+        let surface=word(&read(&mut d,&mut r,&mut stock,1,4));
+        assert_ne!(surface,0);assert!(stock.bootstrap.as_ref().unwrap().host_surface_read);
+        if revoke {
+            // Close the real registration transport; outstanding old context
+            // receipts must not be reusable for a subsequent process lease.
+            assert_eq!(cmd(&mut d,&mut r,0,2),0);
+            stock.receive(&mut d,true).unwrap();
+            assert!(!stock.host_context_read());
+            assert!(!stock.bootstrap.as_ref().unwrap().channels.contains_key(&1));
+            assert!(stock.bootstrap.as_ref().unwrap().host_table_puids.is_empty());
+            continue;
+        }
+        write(&mut d,&mut r,&mut stock,1,&words(&[10017,20,context,surface,surface]));
+        assert!(!stock.host_context_read());
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,3),[1,0,0]);
+        assert!(!stock.host_context_read());
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,1),[0]);
+        assert!(stock.host_context_read());
+        }
     }
 
     #[test]

@@ -500,3 +500,19 @@ Stock Android has independently consumed the host EGL version and
 config table, but this persistent guest drawing path is not yet wired
 into stock window/context/composer lifecycle and does not establish
 Android Home or physical GPU acceleration.
+
+### Experimental stock context gate
+
+The separate `aosp-host-context-probe` reuses the driver-backed EGL
+configuration and the persistent Rust-to-system-driver lane. It
+requires the stock guest to read a real nonzero context handle, a
+real pbuffer handle, and the successful make-current reply for
+those same resources on a live, verified guest process lease.
+The evidence is based on completed guest DMA reads, including
+partial-read rejection, not on the initial isolated Mesa probe.
+Only the new experimental lane offers additional context-creation
+capability; metadata-only and CPU Rust modes remain unchanged.
+The design is deliberately not a conformance claim: native window
+presentation, broad GLES protocol support, gralloc/HWC and
+SurfaceFlinger remain separate gates. A negative stock run records
+bounded opcode/refusal diagnostics, not a manufactured screenshot.

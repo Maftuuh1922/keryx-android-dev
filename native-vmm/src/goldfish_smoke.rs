@@ -129,6 +129,13 @@ impl Run {
         Ok(Self {stock:Some(aosp_goldfish::StockRequests::host_egl()?),..Self::new(false)})
     }
 
+    pub fn host_context()->Result<Self> {
+        Ok(Self {stock:Some(aosp_goldfish::StockRequests::host_context()?),..Self::new(false)})
+    }
+    pub fn host_context_read(&self)->bool {
+        self.stock.as_ref().is_some_and(|s|s.host_context_read())
+    }
+
     pub fn host_config_read(&self)->bool {
         self.stock.as_ref().is_some_and(|s|s.host_config_read())
     }

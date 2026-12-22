@@ -22,7 +22,8 @@ const PROCESS_SELECTOR: &[u8] = b"pipe:GLProcessPipe\0";
 const SELECTOR_MAX: usize = PROCESS_SELECTOR.len();
 const HEADER_SIZE: usize = 8;
 const MAX_ATTR_WORDS: usize = 32; // up to 16 explicit (name,value) pairs
-const MAX_REQUEST: usize = 24+4*(MAX_ATTR_WORDS+1);
+const MAX_CHOOSE:usize=24+4*(MAX_ATTR_WORDS+1);
+const MAX_REQUEST:usize=crate::fixture_triangle::MAX_PACKET;
 const PROCESS_CONFIRM: [u8; 4] = 100u32.to_le_bytes();
 
 const GET_RENDERER_VERSION: u32 = 10000;
@@ -44,8 +45,27 @@ pub enum Entry {
     ConnectedProcess,
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub struct HostCommand {opcode:u32,len:u16,bytes:[u8;MAX_REQUEST-8]}
+impl HostCommand{
+    pub fn opcode(&self)->u32{self.opcode}
+    pub(crate) fn body(&self)->&[u8]{&self.bytes[..self.len as usize]}
+}
+impl fmt::Debug for HostCommand{
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.debug_struct("HostCommand").field("opcode",&self.opcode).field("bytes",&self.len).finish()}
+}
+fn live_size(op:u32,n:usize)->Option<usize>{
+    match op{
+        1025=>Some(24),1069=>Some(12),1143=>Some(36),
+        10008|10010|10012|10017=>Some(20),10015=>Some(16),10023=>Some(40),
+        10009|10011|10014|10016|2063|2086|2090=>Some(12),
+        2064|2144=>Some(24),2111=>Some(16),
+        _=>crate::fixture_triangle::packet_size(op,n,false),
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request {
+    HostCommand(HostCommand),
     RendererVersion,
     EglVersion,
     EglString { name: u32, capacity: u32 },
@@ -56,6 +76,12 @@ pub enum Request {
     HostExtensions { capacity: u32 },
     SetProcessId { guest_claimed_puid: u64 },
 }
+
+impl Request {pub fn opcode(self)->u32{match self{
+    Self::HostCommand(c)=>c.opcode,Self::ConfigChoice{..}=>10006,Self::RendererVersion=>10000,Self::EglVersion=>10001,
+    Self::EglString{..}=>10002,Self::GlString{..}=>10003,Self::ConfigCount=>10004,Self::Configs{..}=>10005,
+    Self::HostExtensions{..}=>10069,Self::SetProcessId{..}=>10033,
+}}}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -112,7 +138,7 @@ enum Stage {
 }
 
 pub struct Ingress {
-    host_configs:bool,
+    host_configs:bool,host_live:bool,last_header:Option<u32>,
     stage: Stage,
     used: usize,
     // All accepted initial requests fit this fixed stack buffer. No guest
@@ -127,10 +153,13 @@ impl Ingress {
             Entry::ConnectedRender => Stage::RenderFlags,
             Entry::ConnectedProcess => Stage::ProcessConfirm,
         };
-        Self { host_configs:false,stage, used: 0, packet: [0; MAX_REQUEST] }
+        Self { host_live:false,last_header:None,host_configs:false,stage, used: 0, packet: [0; MAX_REQUEST] }
     }
 
     pub(crate) fn host_configs(entry:Entry)->Self {Self{host_configs:true,..Self::new(entry)}}
+
+    pub(crate) fn host_live(entry:Entry)->Self {Self{host_live:true,..Self::host_configs(entry)}}
+    pub(crate) fn last_opcode(&self)->Option<u32>{self.last_header}
 
     /// Delivers completed, fully validated events in order. A later error
     /// closes the decoder permanently; earlier completed events remain delivered.
@@ -212,8 +241,10 @@ impl Ingress {
                 self.used += 1;
                 if self.used == HEADER_SIZE {
                     let opcode = self.word(0);
+                    self.last_header=Some(opcode);
                     let reported = self.word(4);
-                    let limit=if self.host_configs && opcode==10006 {MAX_REQUEST as u32}else{20};
+                    let limit=if self.host_live && live_size(opcode,reported as usize).is_some(){MAX_REQUEST as u32}
+                        else if self.host_configs && opcode==10006 {MAX_CHOOSE as u32}else{20};
                     if !(HEADER_SIZE as u32..=limit).contains(&reported) {
                         return Err(Fault::PacketLength { reported });
                     }
@@ -223,6 +254,7 @@ impl Ingress {
                         GET_CONFIG_COUNT => 12,
                         GET_EGL_VERSION | GET_CONFIGS | GET_HOST_EXTENSIONS | SET_PUID => 16,
                         QUERY_EGL_STRING | GET_GL_STRING => 20,
+                        _ if self.host_live => live_size(opcode,reported as usize).ok_or(Fault::UnsupportedOpcode{opcode})? as u32,
                         _ => return Err(Fault::UnsupportedOpcode { opcode }),
                     };
                     if reported != expected {
@@ -300,6 +332,11 @@ impl Ingress {
             SET_PUID => Request::SetProcessId {
                 guest_claimed_puid: u64::from_le_bytes(self.packet[8..16].try_into().unwrap()),
             },
+            _ if self.host_live && live_size(opcode,self.used)==Some(self.used)=>{
+                let mut bytes=[0;MAX_REQUEST-8];let len=self.used-8;
+                bytes[..len].copy_from_slice(&self.packet[8..self.used]);
+                Request::HostCommand(HostCommand{opcode,len:len as u16,bytes})
+            }
             _ => return Err(invalid),
         };
         self.stage = Stage::Header;

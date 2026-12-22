@@ -62,6 +62,7 @@ pub struct PipeId(u64);
 pub enum Fault {
     Wire(wire::Fault),
     Unsupported,
+    RendererOpcode{opcode:u32},
     OwnerRequired,
     InvalidPuid,
     DuplicateProcess,
@@ -73,6 +74,7 @@ impl Fault {
     pub fn code(self) -> &'static str {
         match self {
             Self::Wire(_) => "WIRE",
+            Self::RendererOpcode{..}=>"RENDERER_OPCODE",
             Self::Unsupported => "UNSUPPORTED",
             Self::OwnerRequired => "OWNER_REQUIRED",
             Self::InvalidPuid => "INVALID_PUID",
@@ -85,6 +87,7 @@ impl Fault {
 }
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::RendererOpcode{opcode}=self{return write!(f,"RENDERER_OPCODE {opcode}");}
         f.write_str(self.code())
     }
 }
@@ -109,6 +112,8 @@ struct Owner {
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct HostEglDiagnostics {
     pub driver_major:i32,pub driver_minor:i32,
+    pub config_matches:u32,pub context_creates:u32,pub surface_creates:u32,pub make_currents:u32,
+    pub current_context:u32,pub current_draw:u32,pub current_read:u32,
     pub egl_versions:u32,pub egl_strings:u32,pub config_counts:u32,pub config_tables:u32,pub config_choices:u32,
 }
 struct Pipe {
@@ -124,6 +129,8 @@ struct Pipe {
 
 #[derive(Default)]
 pub struct Session {
+    context:Option<crate::host_context::Host>,
+    last_refusal:Option<(PipeId,u32)>,
     host:Option<crate::host_egl::HostEgl>,
     mode: BootstrapMode,
     owners: BTreeMap<OwnerId, Owner>,
@@ -137,6 +144,18 @@ impl Session {
     pub fn with_host_egl()->std::io::Result<Self>{
         let host=crate::host_egl::HostEgl::probe()?;
         Ok(Self{host:Some(host),mode:BootstrapMode::ControlDiagnostics,..Self::default()})
+    }
+    /// Experimental, non-conformant real context/pbuffer path. A Mesa display
+    /// must back the same verified config ID. No Android Home/display claim.
+    pub fn with_host_context()->std::io::Result<Self>{
+        let mut host=crate::host_egl::HostEgl::probe()?;
+        let context=crate::host_context::Host::new(host.config_id)?;
+        host.enable_live_es2_row(context.es1);
+        Ok(Self{host:Some(host),context:Some(context),mode:BootstrapMode::ControlDiagnostics,..Default::default()})
+    }
+    /// Only the latest refusal is retained; no untrusted payload or PUID.
+    pub fn last_refused_opcode(&self,id:PipeId)->Option<u32>{
+        self.last_refusal.filter(|(pipe,_)|*pipe==id).map(|(_,op)|op)
     }
     pub fn host_egl_diagnostics(&self,pipe:PipeId)->Option<HostEglDiagnostics>{
         self.host.as_ref()?;
@@ -164,7 +183,7 @@ impl Session {
         if self.pipes.len() >= MAX_PIPES {return Err(Fault::Limit);}
         let id = PipeId(next_id()?);
         self.pipes.insert(id, Pipe {
-            owner, ingress: if self.host.is_some(){Ingress::host_configs(Entry::VirtioGpuPipe)}else{Ingress::new(Entry::VirtioGpuPipe)},
+            owner, ingress: if self.context.is_some(){Ingress::host_live(Entry::VirtioGpuPipe)}else if self.host.is_some(){Ingress::host_configs(Entry::VirtioGpuPipe)}else{Ingress::new(Entry::VirtioGpuPipe)},
             host_progress:self.host.as_ref().map(|h|HostEglDiagnostics{driver_major:h.major,driver_minor:h.minor,..Default::default()}).unwrap_or_default(),
             bound: None, events: 0, output_bytes: 0,
             diagnostics:ControlProgress::default(), last_render_request:None,
@@ -189,12 +208,14 @@ impl Session {
     /// clear existing same-owner bindings. A later handshake gets a fresh PUID.
     pub fn close_pipe(&mut self, id: PipeId) -> bool {
         let Some(pipe) = self.pipes.remove(&id) else {return false;};
+        if let Some(h)=&mut self.context{h.close_pipe(id);}
         self.revoke_if_registration_pipe(id, pipe.owner);
         true
     }
 
     pub fn close_owner(&mut self, owner: OwnerId) -> bool {
-        if self.owners.remove(&owner).is_none() {return false;}
+        let Some(state)=self.owners.remove(&owner) else{return false;};
+        if let Some(h)=&mut self.context {for &puid in state.processes.keys(){h.release(puid);}}
         self.pipes.retain(|_, pipe| pipe.owner != owner);
         true
     }
@@ -204,8 +225,10 @@ impl Session {
             let matching=owner.processes.iter().find_map(|(&puid,&pipe)|(pipe==id).then_some(puid));
             if let Some(puid)=matching {
                 owner.processes.remove(&puid);
+                if let Some(h)=&mut self.context{h.release(puid);}
                 for pipe in self.pipes.values_mut().filter(|pipe| pipe.owner==owner_id && pipe.bound==Some(puid)) {
                     pipe.bound=None;
+                    pipe.host_progress.current_context=0;pipe.host_progress.current_draw=0;pipe.host_progress.current_read=0;
                 }
             }
         }
@@ -222,6 +245,10 @@ impl Session {
         if result.is_ok() {
             self.pipes.insert(id, pipe);
         } else {
+            if let Some(h)=&mut self.context{
+                let op=if matches!(result,Err(Fault::Wire(_))){pipe.ingress.last_opcode()}else{pipe.last_render_request.map(Request::opcode)};
+                self.last_refusal=op.map(|n|(id,n)); h.close_pipe(id);
+            }
             self.revoke_if_registration_pipe(id, pipe.owner);
         }
         result
@@ -319,13 +346,44 @@ impl Session {
                             pipe.host_progress.config_tables+=1;
                         }
                         Request::ConfigChoice{words,used,output_bytes}=>{
-                            let status=host.choose(&words[..used as usize]);
+                            let attrs=&words[..used as usize];
+                            let status=if self.context.is_some(){host.choose_live(attrs)}else{host.choose(attrs)};
                             // A single actual host row was selected and proven;
                             // its guest-visible index is zero, not EGL_CONFIG_ID.
                             append_status(&mut reply,pipe.output_bytes,output_bytes as usize,status)?;
                             pipe.host_progress.config_choices+=1;
+                            if output_bytes>0 && status>0{pipe.host_progress.config_matches+=1;}
                         }
                         _=>unreachable!()
+                    }
+                }
+                Event::RenderRequest(req @ (Request::HostCommand(_)|Request::GlString{..})) if self.context.is_some()=>{
+                    let puid=pipe.bound.filter(|puid|owner.processes.contains_key(puid)).ok_or(Fault::OwnerRequired)?;
+                    let tmp;let (op,body)=match req{
+                        Request::HostCommand(c)=>{tmp=c; (tmp.opcode(),tmp.body())}
+                        Request::GlString{name,capacity}=>{
+                            let mut payload=Vec::with_capacity(12);
+                            for v in [name,capacity,capacity]{payload.extend(v.to_le_bytes());}
+                            let out=self.context.as_mut().unwrap().execute(puid,id,10003,&payload)?;
+                            append_bytes(&mut reply,pipe.output_bytes,&out)?;
+                            continue;
+                        }
+                        _=>unreachable!(),
+                    };
+                    let out=self.context.as_mut().unwrap().execute(puid,id,op,body)?;
+                    append_bytes(&mut reply,pipe.output_bytes,&out)?;
+                    let value=||if out.len()==4 {u32::from_le_bytes(out[..4].try_into().unwrap())}else{0};
+                    let d=&mut pipe.host_progress;
+                    match op{
+                        10008 if value()!=0=>d.context_creates+=1,
+                        10010 if value()!=0=>d.surface_creates+=1,
+                        10017 if value()==1=>{
+                            d.current_context=u32::from_le_bytes(body[0..4].try_into().unwrap());
+                            d.current_draw=u32::from_le_bytes(body[4..8].try_into().unwrap());
+                            d.current_read=u32::from_le_bytes(body[8..12].try_into().unwrap());
+                            if d.current_context!=0{d.make_currents+=1;}
+                        }
+                        _=>{},
                     }
                 }
                 Event::RenderRequest(Request::EglVersion)
@@ -359,6 +417,12 @@ impl Session {
         pipe.output_bytes += reply.len();
         Ok(reply)
     }
+}
+
+fn append_bytes(output:&mut Vec<u8>,prior:usize,bytes:&[u8])->Result<(),Fault>{
+    let end=output.len().checked_add(bytes.len()).ok_or(Fault::Limit)?;
+    if end>MAX_OUTPUT_PER_FEED || end>MAX_TOTAL_OUTPUT_PER_PIPE-prior{return Err(Fault::Limit);}
+    output.extend(bytes);Ok(())
 }
 
 fn append_status(output:&mut Vec<u8>,prior:usize,padding:usize,status:i32)->Result<(),Fault> {
@@ -603,6 +667,71 @@ mod tests {
         assert_eq!((d.egl_versions,d.egl_strings,d.config_counts,d.config_tables,d.config_choices),(1,3,1,2,2));
         s.close_pipe(registration);
         assert_eq!(s.feed(id,EGL_VERSION),Err(Fault::OwnerRequired));
+    }
+
+    #[test]
+    #[cfg(target_os="linux")]
+    #[ignore="requires actual system EGL; no emulation fallback"]
+    fn stock_context_lease_wire_chooser_and_mesa_pixels(){
+        fn packet(op:u32,a:&[u32])->Vec<u8>{
+            let mut p=op.to_le_bytes().to_vec();p.extend(((8+4*a.len()) as u32).to_le_bytes());
+            for n in a{p.extend(n.to_le_bytes());}p
+        }
+        fn scalar(s:&mut Session,id:PipeId,op:u32,a:&[u32])->u32{
+            u32::from_le_bytes(s.feed(id,&packet(op,a)).unwrap().try_into().unwrap())
+        }
+        fn choose(s:&mut Session,id:PipeId,attrs:&[u32])->i32{
+            let n=4*(attrs.len() as u32+1); let mut a=vec![n];a.extend(attrs);a.extend([0x3038,n,4,1]);
+            let r=s.feed(id,&packet(10006,&a)).unwrap();i32::from_le_bytes(r[4..].try_into().unwrap())
+        }
+        let mut s=Session::with_host_context().unwrap();
+        let es1=s.context.as_ref().unwrap().es1;
+        eprintln!("real ES1 context + pbuffer + clear/readback available: {es1}");
+        let (owner,reg,puid)=baseline(&mut s);
+        let open=|s:&mut Session|{let id=s.open_pipe(owner).unwrap();s.feed(id,RENDER).unwrap();s.feed(id,&set(puid)).unwrap();id};
+        let id=open(&mut s);let other=open(&mut s);
+        assert_eq!(choose(&mut s,id,&[]),es1 as i32);
+        assert_eq!(choose(&mut s,id,&[0x3142,1]),0);
+        assert_eq!(choose(&mut s,id,&[0x3147,1]),0);
+        assert_eq!(choose(&mut s,id,&[0x3033,4,0x3040,4]),0);
+        assert_eq!(choose(&mut s,id,&[0x3040,4]),1); // missing surface matched to zero
+        assert_eq!(scalar(&mut s,id,10008,&[0,0,3]),0);
+        assert_eq!(scalar(&mut s,id,10010,&[0,256,256]),0);
+        for api in [2,1] {
+            if api==1 && !es1{assert_eq!(scalar(&mut s,id,10008,&[0,0,1]),0);continue;}
+            let ctx=scalar(&mut s,id,10008,&[0,0,api]);
+            let surf=scalar(&mut s,id,10010,&[0,2,2]);
+            let buf=scalar(&mut s,id,10012,&[2,2,0x1908]);
+            assert!(ctx>0 && surf>0 && buf>0);
+            s.feed(id,&packet(10015,&[surf,buf])).unwrap();
+            assert_eq!(scalar(&mut s,id,10017,&[ctx,surf,surf]),1);
+            assert_eq!(scalar(&mut s,other,10017,&[ctx,surf,surf]),0,"cannot steal binding");
+            let d=s.host_egl_diagnostics(id).unwrap();
+            assert_eq!((d.current_context,d.current_draw,d.current_read),(ctx,surf,surf));
+            let col=if api==2{[1f32.to_bits(),0,0,1f32.to_bits()]}else{[0,1f32.to_bits(),0,1f32.to_bits()]};
+            s.feed(id,&packet(if api==2{2064}else{1025},&col)).unwrap();
+            s.feed(id,&packet(if api==2{2063}else{1069},&[0x4000])).unwrap();
+            assert_eq!(scalar(&mut s,id,10016,&[surf]),0);
+            let rgba=s.feed(id,&packet(10023,&[buf,0,0,2,2,0x1908,0x1401,16])).unwrap();
+            assert_eq!(rgba,if api==2{[255,0,0,255]}else{[0,255,0,255]}.repeat(4));
+            if api==2 {
+                assert_eq!(scalar(&mut s,id,2111,&[0x8869,4]),1);
+                for name in [0x8b4d,0x0d33,0x851c,0x84e8]{assert_eq!(scalar(&mut s,id,2111,&[name,4]),0);}
+                assert_eq!(scalar(&mut s,id,10003,&[0x1f03,0,0]),u32::MAX);
+            }
+            assert_eq!(scalar(&mut s,id,10017,&[0,0,0]),1);
+            let d=s.host_egl_diagnostics(id).unwrap();
+            assert_eq!((d.current_context,d.current_draw,d.current_read),(0,0,0));
+            for(op,n)in[(10009,ctx),(10011,surf),(10014,buf)]{s.feed(id,&packet(op,&[n])).unwrap();}
+        }
+        let d=s.host_egl_diagnostics(id).unwrap();
+        let total=1+es1 as u32;
+        assert_eq!((d.config_matches,d.context_creates,d.surface_creates,d.make_currents),(total,total,total,total));
+        assert!(s.close_pipe(reg));
+        assert_eq!(s.feed(id,&packet(10008,&[0,0,2])),Err(Fault::OwnerRequired));
+        assert_eq!(s.last_refused_opcode(id),Some(10008));
+        assert!(s.feed(other,&packet(0x4711,&[])).is_err());
+        assert_eq!(s.last_refused_opcode(other),Some(0x4711));
     }
 
 }

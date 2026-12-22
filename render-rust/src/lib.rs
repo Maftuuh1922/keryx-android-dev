@@ -3,6 +3,7 @@
 
 pub mod host_egl;
 mod host_draw;
+mod host_context;
 
 pub mod bootstrap;
 pub mod fixture_gl;
