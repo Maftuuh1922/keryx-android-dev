@@ -2,7 +2,7 @@
 //! It starts no emulator, opens no VM or network endpoint, and serves no apps.
 #![forbid(unsafe_code)]
 
-use keryx_render_rust::{bootstrap::{OwnerId, PipeId, Session}, wire::MAX_INPUT_CHUNK};
+use keryx_render_rust::{bootstrap::{BootstrapMode, OwnerId, PipeId, Session}, wire::MAX_INPUT_CHUNK};
 use std::{collections::BTreeMap, io::{self, BufRead, Write}, process::ExitCode};
 
 const LINE_MAX: usize = 2 * MAX_INPUT_CHUNK + 64;
@@ -129,8 +129,8 @@ fn read_line(input:&mut impl BufRead, out:&mut Vec<u8>) -> io::Result<bool> {
         if newline.is_some() {return Ok(true);}
     }
 }
-fn run(mut input:impl BufRead, mut out:impl Write) -> io::Result<()> {
-    let mut driver=Driver::default();
+fn run(mut input:impl BufRead, mut out:impl Write, mode:BootstrapMode) -> io::Result<()> {
+    let mut driver=Driver {bootstrap:Session::with_mode(mode),..Driver::default()};
     let mut bytes=Vec::new();
     let mut lines=0;
     while read_line(&mut input,&mut bytes)? {
@@ -144,12 +144,16 @@ fn run(mut input:impl BufRead, mut out:impl Write) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let mut args=std::env::args_os().skip(1);
-    if !matches!(args.next(),Some(ref a) if a=="--stdio-fixture") || args.next().is_some() {
-        eprintln!("usage: android-agent-gfxstream-bootstrap-fixture --stdio-fixture");
-        return ExitCode::FAILURE;
-    }
-    match run(io::stdin().lock(),io::stdout().lock()) {
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    let mode=match args.as_slice() {
+        [flag] if flag=="--stdio-fixture" => BootstrapMode::RegistrationOnly,
+        [flag,mode] if flag=="--stdio-fixture" && mode=="--control-diagnostics" => BootstrapMode::ControlDiagnostics,
+        _=>{
+            eprintln!("usage: android-agent-gfxstream-bootstrap-fixture --stdio-fixture [--control-diagnostics]");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(io::stdin().lock(),io::stdout().lock(),mode) {
         Ok(())=>ExitCode::SUCCESS,
         Err(e)=>{
             eprintln!("Gfxstream bootstrap fixture: {e}");

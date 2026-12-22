@@ -1,0 +1,68 @@
+name: Native Rust RenderControl diagnostics byte evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/rust-gfxstream-control-smoke.yml"
+      - "tests/rust-gfxstream-control-smoke.py"
+      - "tests/rust-gfxstream-bootstrap-smoke.py"
+      - "render-rust/**"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-control-diagnostics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Independently verify the actual native control ABI and explicit EGL failure bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$PWD/evidence-gfxstream-control"
+          mkdir "$evidence"
+          fixture=$(mktemp -d "$RUNNER_TEMP/rust-gfxstream-control.XXXXXXXX")
+          manifest="$PWD/render-rust/Cargo.toml"
+          target="$fixture/target"
+          cargo test --locked --offline --manifest-path "$manifest" --target-dir "$target"
+          cargo build --locked --offline --manifest-path "$manifest" --target-dir "$target" --release \
+            --bin android-agent-gfxstream-bootstrap-fixture
+          status=0
+          timeout --kill-after=5s 65s python3 -I tests/rust-gfxstream-control-smoke.py \
+            --binary "$target/release/android-agent-gfxstream-bootstrap-fixture" \
+            > "$evidence/control-byte-proof.json" 2> "$evidence/control-errors.txt" || status=$?
+          if (( status != 0 )); then
+            tail -n 45 "$evidence/control-errors.txt" | sed 's/^/control fixture | /' >&2
+            exit "$status"
+          fi
+          cat "$evidence/control-byte-proof.json"
+          {
+            echo '### Exact opt-in Rust control protocol and unavailable EGL replies verified'
+            echo 'The original registration-only mode still refuses control/version/EGL requests. Opt-in mode returned control ABI 1, validated a live PUID, and returned zero EGL version, EGL_FALSE, and no EGL strings.'
+            echo 'This verifies host-side bytes and isolation only. It does not prove EGL/GLES, KVM integration, Android rendering or an Android frame.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save text-only control diagnostics evidence
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rust-gfxstream-control-evidence
+          path: evidence-gfxstream-control/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save text-only failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rust-gfxstream-control-failure
+          path: evidence-gfxstream-control/
+          if-no-files-found: ignore
+          retention-days: 7

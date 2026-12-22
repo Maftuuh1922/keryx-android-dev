@@ -182,3 +182,24 @@ The [independent native Rust host protocol test](https://github.com/Maftuuh1922/
 also passed 160 checks. The [first-party dependency/KVM regression](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50951486485)
 passed after updating the dependency gate to allow only the exact two
 local Rust crates with no registry dependencies.
+
+### Explicit control and EGL-unavailable diagnostic
+
+The next opt-in `aosp-egl-bootstrap-probe` preserves the previous
+reply-free and extension-only modes. In the diagnostic mode, command
+10000 returns the legacy RenderControl ABI value 1; it is a control
+round trip, not a claim that a GPU renderer is ready. Command 10033
+binds a real outstanding process registration scoped to the VM.
+Command 10001 returns initialized major=0, minor=0, status=EGL_FALSE
+when no actual EGL backend is available. Command 10002 likewise returns
+zero-filled capacity and status 0; it is not a successful empty EGL
+string. These layouts follow the
+[QPR2 host implementation](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/host/render_control.cpp#281)
+and [original guest EGL display initialization](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/egl/eglDisplay.cpp#144).
+
+The stock gate requires the guest to consume the initial extensions and
+version replies, bind a live process registration whose ID was read by
+the guest, and subsequently consume the full 12-byte EGL-unavailable
+reply on the verified render pipe. Only a decoded 10001 counts, not an
+unrelated equal-sized string reply. No EGL initialization, GLES context,
+config, frame, or Android UI is claimed.

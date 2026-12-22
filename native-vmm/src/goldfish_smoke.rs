@@ -74,6 +74,14 @@ impl Run {
         Self {stock:Some(aosp_goldfish::StockRequests::bootstrap()),..Self::new(false)}
     }
 
+    pub fn egl_bootstrap() -> Self {
+        Self {stock:Some(aosp_goldfish::StockRequests::egl_bootstrap()),..Self::new(false)}
+    }
+
+    pub fn egl_diagnostic_read(&self)->bool {
+        self.stock.as_ref().is_some_and(|s|s.egl_diagnostic_read())
+    }
+
     pub fn bootstrap_extension_read(&self)->bool {
         self.stock.as_ref().is_some_and(|s|s.bootstrap_extension_read())
     }

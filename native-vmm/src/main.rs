@@ -45,6 +45,7 @@ Android Agent native VMM (Linux x86-64)
           Verify an exact successful /data mount logged by stock vold over output-only HVC1.
   aosp-gpu-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
           Verify stock AOSP HVC1 /data and actual GPU control I/O; observe bounded graphics diagnostics.
+  aosp-egl-bootstrap-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-render-bootstrap-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-goldfish-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
           Add ACPI and observe the exact stock opengles pipe request with zero service replies.
@@ -140,7 +141,8 @@ fn dual_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr, _scratch: &Os
 fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,mode:&str)->Result<(),String> {
     linux_kvm::arm_deadline(194);
     let [k,i,d,m,u,c]=[k,i,d,m,u,c].map(Path::new);
-    if mode=="render-bootstrap" {linux_kvm::boot_aosp_render_bootstrap_probe(k,i,d,m,u,c)}
+    if mode=="egl-bootstrap" {linux_kvm::boot_aosp_egl_bootstrap_probe(k,i,d,m,u,c)}
+    else if mode=="render-bootstrap" {linux_kvm::boot_aosp_render_bootstrap_probe(k,i,d,m,u,c)}
     else if mode=="goldfish" {linux_kvm::boot_aosp_goldfish_probe(k,i,d,m,u,c)}
     else if mode=="gpu" {linux_kvm::boot_aosp_gpu_probe(k,i,d,m,u,c)}
     else {linux_kvm::boot_aosp_data_probe(k,i,d,m,u,c,mode=="hvc")}
@@ -339,6 +341,7 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     if userdata_flag != "--userdata" || cache_flag != "--cache" { return Err(err()); }
     let (k,i,d,m) = dual_args(fixed).map_err(|_|err())?;
     let worker=match mode {
+        "egl-bootstrap"=>"--internal-aosp-egl-bootstrap-probe-worker",
         "render-bootstrap"=>"--internal-aosp-render-bootstrap-probe-worker",
         "goldfish"=>"--internal-aosp-goldfish-probe-worker",
         "gpu"=>"--internal-aosp-gpu-probe-worker",
@@ -352,7 +355,11 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     println!("AOSP_SECOND_STAGE_INIT=SEEN");
     println!("AOSP_PCI_USERDATA_IO=SEEN");
     println!("AOSP_DATA_MOUNT=SEEN");
-    if mode=="render-bootstrap" {
+    if mode=="egl-bootstrap" {
+        println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
+        println!("AOSP_GPU_CONTROL_QUEUE=PASS");
+        println!("AOSP_EGL_DIAGNOSTIC_READ=PASS");
+    } else if mode=="render-bootstrap" {
         println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
         println!("AOSP_GPU_CONTROL_QUEUE=PASS");
         println!("AOSP_RENDER_BOOTSTRAP_EXTENSION_READ=PASS");
@@ -420,11 +427,13 @@ fn main() -> process::ExitCode {
         [p,k,i,d,s] if p=="--internal-aosp-second-stage-probe-worker" => dual_worker(k,i,d,s,"second"),
         [p,tail @ ..] if p=="aosp-data-probe" => data_bounded(tail,"serial"),
         [p,tail @ ..] if p=="aosp-hvc-data-probe" => data_bounded(tail,"hvc"),
+        [p,tail @ ..] if p=="aosp-egl-bootstrap-probe" => data_bounded(tail,"egl-bootstrap"),
         [p,tail @ ..] if p=="aosp-render-bootstrap-probe" => data_bounded(tail,"render-bootstrap"),
         [p,tail @ ..] if p=="aosp-goldfish-probe" => data_bounded(tail,"goldfish"),
         [p,tail @ ..] if p=="aosp-gpu-probe" => data_bounded(tail,"gpu"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" =>data_worker(k,i,d,m,u,c,"serial"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-hvc-data-probe-worker" =>data_worker(k,i,d,m,u,c,"hvc"),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-egl-bootstrap-probe-worker" =>data_worker(k,i,d,m,u,c,"egl-bootstrap"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-render-bootstrap-probe-worker" =>data_worker(k,i,d,m,u,c,"render-bootstrap"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-goldfish-probe-worker" =>data_worker(k,i,d,m,u,c,"goldfish"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-gpu-probe-worker" =>data_worker(k,i,d,m,u,c,"gpu"),

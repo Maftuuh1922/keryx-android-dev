@@ -56,11 +56,15 @@ impl StockRequests {
     pub fn bootstrap() -> Self {
         Self { bootstrap:Some(Bootstrap::new()), ..Self::default() }
     }
+    pub fn egl_bootstrap() -> Self {
+        Self { bootstrap:Some(Bootstrap::with_mode(BootstrapMode::ControlDiagnostics)), ..Self::default() }
+    }
+    pub fn egl_diagnostic_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.egl_read)}
     pub fn is_bootstrap(&self)->bool {self.bootstrap.is_some()}
     pub fn bootstrap_extension_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.extension_read)}
     pub fn report_bootstrap(&self) {
         if let Some(b)=&self.bootstrap {
-            eprintln!("AOSP Rust bootstrap diagnostic: extension-reply-read={}, PUID-reply-read={}, refused={}", b.extension_read,b.process_read,b.refused);
+            eprintln!("AOSP Rust bootstrap diagnostic: extension-reply-read={}, PUID-reply-read={}, ABI-read={}, live-binding={}, EGL-unavailable-read={}, refused={}", b.extension_read,b.process_read,b.version_read,b.binding_seen,b.egl_read,b.refused);
         }
     }
     pub fn opengles_seen(&self)->bool { self.opengles }
@@ -114,7 +118,8 @@ impl StockRequests {
 
 // This separate, explicit probe routes real guest writes into the first-party
 // Rust bootstrap state machine. The passive probe above remains reply-free.
-use keryx_render_rust::bootstrap::{Session, OwnerId, PipeId};
+use keryx_render_rust::bootstrap::{BootstrapMode, Session, OwnerId, PipeId};
+use std::collections::BTreeSet;
 
 struct Live {
     key: ChannelKey,
@@ -124,6 +129,10 @@ struct Live {
     queued: u64,
     extension_end: Option<u64>,
     process_end: Option<u64>,
+    process_id: Option<u64>,
+    version_end: Option<u64>,
+    verified_binding: Option<u64>,
+    egl_end: Option<u64>,
 }
 struct Bootstrap {
     session: Session,
@@ -134,13 +143,19 @@ struct Bootstrap {
     render_seen: bool,
     process_seen: bool,
     extension_seen: bool,
+    version_read: bool,
+    binding_seen: bool,
+    egl_read: bool,
     refused: u64,
 }
 impl Bootstrap {
     fn new()->Self {
-        let mut session=Session::new();
+        Self::with_mode(BootstrapMode::RegistrationOnly)
+    }
+    fn with_mode(mode:BootstrapMode)->Self {
+        let mut session=Session::with_mode(mode);
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -150,6 +165,11 @@ impl Bootstrap {
             let old=self.channels.remove(&id).expect("detached channel");
             self.session.close_pipe(old.pipe);
         }
+        let consumed_processes:BTreeSet<_>=self.channels.values().filter_map(|c| {
+            let progress=device.progress(c.key)?;
+            c.process_end.filter(|&end| progress.bytes_read>=end)?;
+            c.process_id
+        }).collect();
         for key in active {
             if !negotiated {
                 device.host_close(key)?;
@@ -163,7 +183,7 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
@@ -175,6 +195,17 @@ impl Bootstrap {
             if !self.process_read && c.process_end.is_some_and(|n|progress.bytes_read>=n) {
                 self.process_read=true;
                 eprintln!("AOSP Rust bootstrap process reply: guest read all 8 PUID bytes");
+            }
+            let has_extension=c.extension_end.is_some_and(|end| progress.bytes_read>=end);
+            let has_version=c.version_end.is_some_and(|end| progress.bytes_read>=end);
+            if !self.version_read && has_extension && has_version {
+                self.version_read=true;
+                eprintln!("AOSP Rust control version reply: guest read all 4 ABI bytes");
+            }
+            if !self.egl_read && has_extension && has_version && c.verified_binding.is_some() &&
+                c.egl_end.is_some_and(|end|progress.bytes_read>=end) {
+                self.egl_read=true;
+                eprintln!("AOSP Rust EGL reply: guest read all 12 unavailable-status bytes");
             }
             // Drain bounded blocks; no guest data is logged. Render decoder
             // owns selectors, stream flags, process confirmation and framing.
@@ -192,7 +223,20 @@ impl Bootstrap {
                             _=>{},
                         }
                     }
+                    let before=self.session.diagnostics(c.pipe);
+                    let previous_binding=self.session.bound_puid(c.pipe);
                     let Ok(reply)=self.session.feed(c.pipe,&[byte]) else {refused=true;break;};
+                    let after=self.session.diagnostics(c.pipe);
+                    let binding=self.session.bound_puid(c.pipe);
+                    if binding!=previous_binding && has_extension && has_version {
+                        if let Some(puid)=binding.filter(|id|consumed_processes.contains(id)) {
+                            c.verified_binding=Some(puid);
+                            if !self.binding_seen {
+                                self.binding_seen=true;
+                                eprintln!("AOSP Rust control binding: live guest PUID accepted");
+                            }
+                        }
+                    }
                     if reply.is_empty() {continue;}
                     if device.enqueue_guest_output(key,&reply).is_err() {refused=true;break;}
                     c.queued=c.queued.checked_add(reply.len() as u64).ok_or_else(||
@@ -211,6 +255,22 @@ impl Bootstrap {
                     }
                     if c.kind==SelectorStatus::GlProcess && reply.len()==8 && c.process_end.is_none() {
                         c.process_end=Some(c.queued);
+                        c.process_id=Some(u64::from_le_bytes(reply.as_slice().try_into().expect("eight byte process id")));
+                    }
+                    if let (Some(before),Some(after))=(before,after) {
+                        if c.kind==SelectorStatus::Opengles && has_extension &&
+                            after.control_version_replies>before.control_version_replies &&
+                            reply==1i32.to_le_bytes() && c.version_end.is_none() {
+                            c.version_end=Some(c.queued);
+                        }
+                        // Identify the specific EGL version command semantically,
+                        // not merely by a coincidental equal-sized zero reply.
+                        if c.kind==SelectorStatus::Opengles && has_extension && has_version &&
+                            c.verified_binding.is_some() && c.verified_binding==binding &&
+                            after.egl_version_unavailable_replies>before.egl_version_unavailable_replies &&
+                            reply==[0;12] && c.egl_end.is_none() {
+                            c.egl_end=Some(c.queued);
+                        }
                     }
                 }
                 if refused {break;}
@@ -337,6 +397,69 @@ mod tests {
         assert!(device.channels().next().is_none());
         assert_eq!(device.progress(key).unwrap().bytes_read,0);
         assert!(!stock.bootstrap_extension_read());
+    }
+
+    #[test]
+    fn diagnostic_gate_requires_actual_version_binding_and_specific_complete_egl_read() {
+        let mut d=Device::default();
+        let mut r=Ram(vec![0;0x9000]);
+        let mut stock=StockRequests::egl_bootstrap();
+        fn cmd(d:&mut Device,r:&mut Ram,id:u32,code:u32)->i32 {
+            let at=0x2000+id as usize*0x1000;
+            for (off,value) in [(0,code),(4,id),(8,u32::MAX)] {
+                r.0[at+off..at+off+4].copy_from_slice(&value.to_le_bytes());
+            }
+            d.access(r,0,true,&mut id.to_le_bytes()).unwrap();
+            i32::from_le_bytes(r.0[at+8..at+12].try_into().unwrap())
+        }
+        fn open(d:&mut Device,r:&mut Ram,id:u32) {
+            r.0[0x1000..0x1008].copy_from_slice(&(0x2000+id as u64*0x1000).to_le_bytes());
+            r.0[0x1008..0x100c].copy_from_slice(&336u32.to_le_bytes());
+            assert_eq!(cmd(d,r,id,1),0);
+        }
+        fn transfer(d:&mut Device,r:&mut Ram,id:u32,write:bool,n:usize)->i32 {
+            let at=0x2000+id as usize*0x1000;
+            r.0[at+16..at+20].copy_from_slice(&1u32.to_le_bytes());
+            r.0[at+24..at+32].copy_from_slice(&0x4000u64.to_le_bytes());
+            r.0[at+2712..at+2716].copy_from_slice(&(n as u32).to_le_bytes());
+            cmd(d,r,id,if write {4} else {6})
+        }
+        fn write(d:&mut Device,r:&mut Ram,s:&mut StockRequests,id:u32,bytes:&[u8]) {
+            r.0[0x4000..0x4000+bytes.len()].copy_from_slice(bytes);
+            assert_eq!(transfer(d,r,id,true,bytes.len()),bytes.len() as i32);
+            s.receive(d,true).unwrap();
+        }
+        fn read(d:&mut Device,r:&mut Ram,s:&mut StockRequests,id:u32,n:usize)->Vec<u8> {
+            assert_eq!(transfer(d,r,id,false,n),n as i32);
+            s.receive(d,true).unwrap();
+            r.0[0x4000..0x4000+n].to_vec()
+        }
+        fn words(w:&[u32])->Vec<u8> {w.iter().flat_map(|v|v.to_le_bytes()).collect()}
+        for (reg,value) in [(0x24,4u32),(8,0x1010),(12,64),(24,0x1000)] {
+            d.access(&mut r,reg,true,&mut value.to_le_bytes()).unwrap();
+        }
+        open(&mut d,&mut r,0);
+        open(&mut d,&mut r,1);
+        write(&mut d,&mut r,&mut stock,0,&[GL_PROCESS,&100u32.to_le_bytes()].concat());
+        let puid=read(&mut d,&mut r,&mut stock,0,8);
+        write(&mut d,&mut r,&mut stock,1,&[OPENGLES,&[0;4]].concat());
+        write(&mut d,&mut r,&mut stock,1,&words(&[10069,16,1024,1024]));
+        assert!(!stock.egl_diagnostic_read());
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,1028),[vec![0;1024],1u32.to_le_bytes().to_vec()].concat());
+        write(&mut d,&mut r,&mut stock,1,&words(&[10000,8]));
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,4),1u32.to_le_bytes());
+        write(&mut d,&mut r,&mut stock,1,&[words(&[10033,16]),puid].concat());
+        assert!(stock.bootstrap.as_ref().unwrap().binding_seen);
+        // Same 12 zero bytes, but 10002 is an unavailable string, not EGL version.
+        write(&mut d,&mut r,&mut stock,1,&words(&[10002,20,0x3053,8,8]));
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,12),[0;12]);
+        assert!(!stock.egl_diagnostic_read());
+        write(&mut d,&mut r,&mut stock,1,&words(&[10001,16,4,4]));
+        assert!(!stock.egl_diagnostic_read());
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,11),[0;11]);
+        assert!(!stock.egl_diagnostic_read());
+        assert_eq!(read(&mut d,&mut r,&mut stock,1,1),[0]);
+        assert!(stock.egl_diagnostic_read());
     }
 
     #[test]

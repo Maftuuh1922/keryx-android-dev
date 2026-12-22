@@ -1,8 +1,10 @@
 //! A bounded subset of the stock Gfxstream Goldfish protocol, not a renderer.
 //!
 //! This implements real process-registration leases and the extension query
-//! for this backend's genuinely empty capability set. All EGL, GLES, renderer
-//! version and configuration requests are refused with no wire reply.
+//! for this backend's genuinely empty capability set. The default refuses
+//! version, EGL and configuration requests. An explicit diagnostics mode
+//! reports the control ABI, but returns unavailable for EGL version and strings.
+//! No mode implements or advertises EGL/GLES or returns a config or display.
 //!
 //! The caller MUST assign both pipes of a process the same trusted owner and
 //! give separate principals different owners. Raw Goldfish channel IDs and
@@ -16,6 +18,25 @@
 //! https://github.com/google/gfxstream/blob/main/host/renderControl_dec/renderControl_dec.cpp
 
 use crate::wire::{self, Entry, Event, Ingress, Request};
+
+/// The implemented RenderControl protocol ABI, not an EGL/GLES version.
+pub const CONTROL_ABI_VERSION: i32 = 1;
+/// Valid stock wire status when no real EGL display is available.
+pub const EGL_UNAVAILABLE: i32 = 0;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BootstrapMode {
+    #[default]
+    RegistrationOnly,
+    ControlDiagnostics,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ControlProgress {
+    pub control_version_replies: u32,
+    pub egl_version_unavailable_replies: u32,
+    pub egl_string_unavailable_replies: u32,
+}
 use std::{collections::BTreeMap, fmt, sync::atomic::{AtomicU64, Ordering}};
 
 pub const MAX_OWNERS: usize = 64;
@@ -89,15 +110,22 @@ struct Pipe {
     bound: Option<u64>,
     events: usize,
     output_bytes: usize,
+    diagnostics: ControlProgress,
+    last_render_request: Option<Request>,
 }
 
 #[derive(Default)]
 pub struct Session {
+    mode: BootstrapMode,
     owners: BTreeMap<OwnerId, Owner>,
     pipes: BTreeMap<PipeId, Pipe>,
 }
 impl Session {
     pub fn new() -> Self { Self::default() }
+
+    pub fn with_mode(mode: BootstrapMode) -> Self {
+        Self { mode, ..Self::default() }
+    }
 
     /// Defines a host-owned grouping before any untrusted graphics bytes arrive.
     pub fn create_owner(&mut self) -> Result<OwnerId, Fault> {
@@ -118,12 +146,22 @@ impl Session {
         self.pipes.insert(id, Pipe {
             owner, ingress: Ingress::new(Entry::VirtioGpuPipe),
             bound: None, events: 0, output_bytes: 0,
+            diagnostics:ControlProgress::default(), last_render_request:None,
         });
         Ok(id)
     }
 
     pub fn bound_puid(&self, pipe: PipeId) -> Option<u64> {
         self.pipes.get(&pipe)?.bound
+    }
+
+    /// Successful decoded control replies, not a transport-consumption receipt.
+    pub fn diagnostics(&self,pipe:PipeId)->Option<ControlProgress> {
+        self.pipes.get(&pipe).map(|p|p.diagnostics)
+    }
+
+    pub fn last_render_request(&self,pipe:PipeId)->Option<Request> {
+        self.pipes.get(&pipe)?.last_render_request
     }
 
     /// Close a pipe. If it owns a registration lease, revoke the lease and
@@ -185,6 +223,9 @@ impl Session {
         let mut registration = None;
         let total_events = events.len();
         for event in events {
+            if let Event::RenderRequest(request)=event {
+                pipe.last_render_request=Some(request);
+            }
             match event {
                 Event::ProcessRegistrationRequested => {
                     if owner.processes.values().any(|existing| *existing==id) {return Err(Fault::DuplicateProcess);}
@@ -195,19 +236,10 @@ impl Session {
                     registration = Some(puid);
                 }
                 Event::RenderRequest(Request::HostExtensions {capacity}) => {
-                    let capacity = capacity as usize;
-                    let out_len = reply.len().checked_add(capacity + 4)
-                        .filter(|&n| n <= MAX_OUTPUT_PER_FEED && n <= MAX_TOTAL_OUTPUT_PER_PIPE - pipe.output_bytes)
-                        .ok_or(Fault::Limit)?;
-                    if capacity == 0 {
-                        reply.extend_from_slice(&(-EXTENSION_NUL_BYTES).to_le_bytes());
-                    } else {
-                        // The actual backend capability list is empty. Emit
-                        // exactly the requested output slot size, zeroed, and
-                        // a signed LE result including the one NUL byte.
-                        reply.resize(out_len - 4, 0);
-                        reply.extend_from_slice(&EXTENSION_NUL_BYTES.to_le_bytes());
-                    }
+                    let status=if capacity==0 {-EXTENSION_NUL_BYTES} else {EXTENSION_NUL_BYTES};
+                    // Genuine empty backend capability list, padded to the
+                    // wire output slot. Includes one NUL if capacity is nonzero.
+                    append_status(&mut reply,pipe.output_bytes,capacity as usize,status)?;
                 }
                 Event::RenderRequest(Request::SetProcessId {guest_claimed_puid}) => {
                     if owner.processes.is_empty() {return Err(Fault::OwnerRequired);}
@@ -219,6 +251,38 @@ impl Session {
                     pipe.bound = Some(guest_claimed_puid);
                     // rcSetPuid is void: no traffic is returned.
                 }
+                Event::RenderRequest(Request::RendererVersion)
+                    if self.mode==BootstrapMode::ControlDiagnostics =>
+                {
+                    // Exactly the legacy RenderControl ABI, independent of
+                    // renderer or EGL availability. Also needed before stock
+                    // HostConnection emits its one-way rcSetPuid.
+                    append_status(&mut reply,pipe.output_bytes,0,CONTROL_ABI_VERSION)?;
+                    pipe.diagnostics.control_version_replies+=1;
+                }
+                Event::RenderRequest(Request::EglVersion)
+                    if self.mode==BootstrapMode::ControlDiagnostics =>
+                {
+                    if !pipe.bound.is_some_and(|puid|owner.processes.contains_key(&puid)) {
+                        return Err(Fault::OwnerRequired);
+                    }
+                    // rcGetEGLVersion reads major (4), minor (4), then status
+                    // (4). All initialized to zero in the unavailable case.
+                    append_status(&mut reply,pipe.output_bytes,8,EGL_UNAVAILABLE)?;
+                    pipe.diagnostics.egl_version_unavailable_replies+=1;
+                }
+                Event::RenderRequest(Request::EglString {capacity,..})
+                    if self.mode==BootstrapMode::ControlDiagnostics =>
+                {
+                    if !pipe.bound.is_some_and(|puid|owner.processes.contains_key(&puid)) {
+                        return Err(Fault::OwnerRequired);
+                    }
+                    // No real EGL string exists. The guest reads the entire
+                    // declared slot first, then integer 0 (not even a NUL string
+                    // "success" of length 1 as for host-extension responses).
+                    append_status(&mut reply,pipe.output_bytes,capacity as usize,EGL_UNAVAILABLE)?;
+                    pipe.diagnostics.egl_string_unavailable_replies+=1;
+                }
                 Event::RenderRequest(_) => return Err(Fault::Unsupported),
             }
         }
@@ -229,6 +293,15 @@ impl Session {
     }
 }
 
+fn append_status(output:&mut Vec<u8>,prior:usize,padding:usize,status:i32)->Result<(),Fault> {
+    let needed=output.len().checked_add(padding).and_then(|n|n.checked_add(4))
+        .filter(|&n|n<=MAX_OUTPUT_PER_FEED && n<=MAX_TOTAL_OUTPUT_PER_PIPE-prior)
+        .ok_or(Fault::Limit)?;
+    output.resize(needed-4,0);
+    output.extend_from_slice(&status.to_le_bytes());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +309,9 @@ mod tests {
     const PROCESS: &[u8] = b"pipe:GLProcessPipe\0\x64\0\0\0";
     const RENDER: &[u8] = b"pipe:opengles\0\0\0\0\0";
     const VERSION: &[u8] = &[0x10,0x27,0,0,8,0,0,0];
+    const EGL_VERSION: &[u8] = &[0x11,0x27,0,0,16,0,0,0,4,0,0,0,4,0,0,0];
+    const EGL_STRING_CAP8: &[u8] = &[0x12,0x27,0,0,20,0,0,0,0x55,0x30,0,0,8,0,0,0,8,0,0,0];
+    const EGL_CONFIG_COUNT: &[u8] = &[0x14,0x27,0,0,12,0,0,0,4,0,0,0];
 
     fn ext(cap:u32)->Vec<u8> {
         [&[0x55,0x27,0,0,16,0,0,0][..],&cap.to_le_bytes(),&cap.to_le_bytes()].concat()
@@ -338,6 +414,60 @@ mod tests {
         let c=u64::from_le_bytes(s.feed(lease_c,PROCESS).unwrap().try_into().unwrap());
         assert_ne!(b,c);
         assert_eq!(s.feed(second,&set(c)),Err(Fault::InvalidPuid));
+    }
+
+    #[test]
+    fn opt_in_reports_control_abi_before_binding_but_never_an_egl_version() {
+        let mut s=Session::with_mode(BootstrapMode::ControlDiagnostics);
+        let (owner,process,puid)=baseline(&mut s);
+        let pipe=s.open_pipe(owner).unwrap();
+        for &b in RENDER {assert!(s.feed(pipe,&[b]).unwrap().is_empty());}
+        assert_eq!(s.last_render_request(pipe),None);
+        for &b in &VERSION[..7] { assert!(s.feed(pipe,&[b]).unwrap().is_empty()); }
+        assert_eq!(s.last_render_request(pipe),None);
+        assert_eq!(s.feed(pipe,&VERSION[7..]).unwrap(),[1,0,0,0]);
+        assert_eq!(s.last_render_request(pipe),Some(Request::RendererVersion));
+        assert_eq!(s.bound_puid(pipe),None);
+        assert!(s.feed(pipe,&set(puid)).unwrap().is_empty());
+        assert_eq!(s.last_render_request(pipe),Some(Request::SetProcessId {guest_claimed_puid:puid}));
+        assert_eq!(s.feed(pipe,EGL_VERSION).unwrap(),[0;12]);
+        assert_eq!(s.last_render_request(pipe),Some(Request::EglVersion));
+        // Same wire length as 10001, distinct request type and metric.
+        assert_eq!(s.feed(pipe,EGL_STRING_CAP8).unwrap(),[0;12]);
+        assert_eq!(s.last_render_request(pipe),Some(Request::EglString {name:0x3055,capacity:8}));
+        assert_eq!(s.diagnostics(pipe),Some(ControlProgress {
+            control_version_replies:1,
+            egl_version_unavailable_replies:1,
+            egl_string_unavailable_replies:1,
+        }));
+        assert!(s.close_pipe(process));
+        assert_eq!(s.bound_puid(pipe),None);
+        assert_eq!(s.feed(pipe,EGL_VERSION),Err(Fault::OwnerRequired));
+        assert_eq!(s.diagnostics(pipe),None);
+    }
+
+    #[test]
+    fn unavailable_is_not_a_fallback_config_or_an_unbound_service() {
+        let mut s=Session::with_mode(BootstrapMode::ControlDiagnostics);
+        let (owner,_,puid)=baseline(&mut s);
+        for query in [EGL_VERSION,EGL_STRING_CAP8] {
+            let pipe=s.open_pipe(owner).unwrap();
+            s.feed(pipe,RENDER).unwrap();
+            assert_eq!(s.feed(pipe,query),Err(Fault::OwnerRequired));
+        }
+        let pipe=s.open_pipe(owner).unwrap();
+        s.feed(pipe,RENDER).unwrap();
+        s.feed(pipe,&set(puid)).unwrap();
+        let bad=[VERSION,EGL_CONFIG_COUNT].concat();
+        assert_eq!(s.feed(pipe,&bad),Err(Fault::Unsupported));
+        assert_eq!(s.last_render_request(pipe),None);
+
+        let mut original=Session::default();
+        let (owner,_,puid)=baseline(&mut original);
+        let pipe=original.open_pipe(owner).unwrap();
+        original.feed(pipe,RENDER).unwrap();
+        original.feed(pipe,&set(puid)).unwrap();
+        assert_eq!(original.feed(pipe,EGL_VERSION),Err(Fault::Unsupported));
     }
 
     #[test]
