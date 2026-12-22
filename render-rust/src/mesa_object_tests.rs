@@ -76,3 +76,28 @@ fn rejects_corrupt_transfer_shapes_before_ffi(){
 
 #[cfg(target_os="linux")]
 mod compiler { use super::*; include!("mesa_compiler_tests.rs"); }
+#[test]
+#[cfg(target_os="linux")]
+#[ignore="actual system EGL initialization required"]
+fn stock_shared_color_creation_transfer_ref_fd_and_close(){
+    let mut s=Session::with_host_color_buffers().unwrap();
+    fn process(s:&mut Session)->(PipeId,PipeId){
+        let owner=s.create_owner().unwrap();let reg=s.open_pipe(owner).unwrap();
+        let mut b=b"pipe:GLProcessPipe\0".to_vec();b.extend(100u32.to_le_bytes());
+        let puid=u64::from_le_bytes(s.feed(reg,&b).unwrap().try_into().unwrap());
+        let id=s.open_pipe(owner).unwrap();let mut b=b"pipe:opengles\0".to_vec();b.extend([0;4]);s.feed(id,&b).unwrap();
+        s.feed(id,&packet(10033,&[puid as u32,(puid>>32)as u32],&[])).unwrap();(reg,id)
+    }
+    let(reg,a)=process(&mut s);let(_,b)=process(&mut s);
+    // Allocator has no current EGL context. Storage belongs to this VM.
+    let cb=value(&mut s,a,10035,&[1024,1024,0x8058,0]);assert_ne!(cb,0);
+    let orphan=value(&mut s,a,10035,&[8,9,0x1908,0]);assert_ne!(cb,orphan);
+    s.bind_color_ref(31,cb).unwrap();
+    let region=[cb,1,2,2,1,0x1908,0x1401,8];let patch=[0x65,4,22,25,3,23,53,77];
+    let bytes=packet(10024,&region,&patch);let mut reply=vec![];
+    for frag in bytes.chunks(3){reply.extend(s.feed(a,frag).unwrap());}assert_eq!(reply,[0;4]);
+    assert!(s.close_pipe(reg));assert_eq!(send(&mut s,b,10023,&region),patch);
+    let p=s.color_buffer_progress().unwrap();assert_eq!((p.creates,p.storage_bytes,p.ref_binds,p.orphan_releases,p.live_buffers),(2,4*1024*1024,1,1,1));
+    assert!(s.close_color_ref(31));assert!(!s.close_color_ref(31));assert_eq!(s.color_buffer_progress().unwrap().storage_bytes,0);
+    assert!(s.feed(b,&packet(10023,&region,&[])).is_err());
+}

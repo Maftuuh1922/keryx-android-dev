@@ -8,12 +8,14 @@ use std::{collections::BTreeMap, io};
 
 const OPENGLES: &[u8] = b"pipe:opengles\0";
 const GL_PROCESS: &[u8] = b"pipe:GLProcessPipe\0";
+const REFCOUNT: &[u8] = b"pipe:refcount\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectorStatus {
     More,
     Opengles,
     GlProcess,
+    Refcount,
     Refused,
 }
 
@@ -31,7 +33,8 @@ impl Selector {
             let prefix=&self.bytes[..self.len];
             if prefix==OPENGLES {return SelectorStatus::Opengles;}
             if prefix==GL_PROCESS {return SelectorStatus::GlProcess;}
-            if !OPENGLES.starts_with(prefix) && !GL_PROCESS.starts_with(prefix) {
+            if prefix==REFCOUNT {return SelectorStatus::Refcount;}
+            if !OPENGLES.starts_with(prefix) && !GL_PROCESS.starts_with(prefix) && !REFCOUNT.starts_with(prefix) {
                 return SelectorStatus::Refused;
             }
         }
@@ -81,6 +84,19 @@ impl StockRequests {
         result.bootstrap.as_mut().expect("live context").gles_mode=true;
         Ok(result)
     }
+    pub fn host_colors()->io::Result<Self>{
+        let session=Session::with_host_color_buffers()?;
+        let es1=session.host_context_es1().expect("live host context mode");
+        let es1_error=session.host_context_es1_egl_error().unwrap_or(0);
+        let mut b=Bootstrap::with_session(session,true);b.context_mode=true;b.gles_mode=true;b.color_mode=true;
+        eprintln!("AOSP stock EGL driver ES1 pbuffer: verified={es1}");
+        eprintln!("AOSP stock EGL driver ES1 error: code={es1_error}");
+        eprintln!("AOSP host EGL evidence: real surfaceless driver initialized and pbuffer readback verified");
+        Ok(Self{bootstrap:Some(b),..Self::default()})
+    }
+    pub fn color_ref_proof(&self)->bool{
+        self.bootstrap.as_ref().is_some_and(|b|b.color_receipts>0&&b.color_bound>0)
+    }
     pub fn host_gles_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_gles_read)}
     pub fn host_context_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_current_read)}
     pub fn host_config_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_table_read)}
@@ -95,6 +111,10 @@ impl StockRequests {
                 eprintln!("AOSP stock EGL context diagnostic: choose-read={}, context-read={}, pbuffer-read={}, current-read={}",b.host_choose_read,b.host_context_read,b.host_surface_read,b.host_current_read);
                 eprintln!("AOSP stock EGL chooser counts: requests={} matched={} zero={} rejected={} output_matches={}",b.choose_requests,b.choose_matches,b.choose_zero,b.choose_errors,b.choose_output_matches);
             }
+            if b.color_mode {if let Some(p)=b.session.color_buffer_progress(){
+                eprintln!("AOSP stock color-buffer diagnostic: creates={} create-failures={} guest-id-reads={} ref-binds={} ref-closes={} ref-rejections={} live-buffers={} storage-bytes={}",
+                    p.creates,p.create_failures,b.color_receipts,p.ref_binds,p.ref_closes,p.ref_rejections,p.live_buffers,p.storage_bytes);
+            }}
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }
     }
@@ -175,6 +195,8 @@ struct Live {
     host_string_pending:VecDeque<(u64,u32,u32,i32)>,
     gles_pending:VecDeque<(u64,GlesReceipt)>,
     gles_error_read:bool,
+    color_pending:VecDeque<(u64,u32)>,
+    ref_handle:Option<u32>,
 
 }
 #[derive(Clone,Copy,Debug)]
@@ -197,6 +219,10 @@ struct Bootstrap {
     host_table_read:bool,
     context_mode:bool,
     gles_mode:bool,
+    color_mode:bool,
+    color_ids_read:BTreeSet<u32>,
+    color_receipts:u32,
+    color_bound:u32,
     host_gles_read:bool,
     gles_error_receipts:u32,
     gles_integer_receipts:u32,
@@ -224,7 +250,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -232,8 +258,10 @@ impl Bootstrap {
             (!active.contains(&c.key)).then_some(id)).collect();
         for id in detached {
             let old=self.channels.remove(&id).expect("detached channel");
+            if let Some(handle)=old.ref_handle{self.session.close_color_ref(id);self.color_ids_read.remove(&handle);}
             self.session.close_pipe(old.pipe);
         }
+        self.color_ids_read.retain(|id|self.session.color_buffer_live(*id));
         let consumed_processes:BTreeSet<_>=self.channels.values().filter_map(|c| {
             let progress=device.progress(c.key)?;
             c.process_end.filter(|&end| progress.bytes_read>=end)?;
@@ -253,7 +281,7 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),gles_pending:VecDeque::new(),gles_error_read:false,
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),gles_pending:VecDeque::new(),gles_error_read:false,color_pending:VecDeque::new(),ref_handle:None,
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
@@ -276,6 +304,15 @@ impl Bootstrap {
             if !self.process_read && c.process_end.is_some_and(|n|progress.bytes_read>=n) {
                 self.process_read=true;
                 eprintln!("AOSP Rust bootstrap process reply: guest read all 8 PUID bytes");
+            }
+            // A nonzero color buffer is not guest evidence until its exact
+            // reply was read by the guest through DMA.
+            while c.color_pending.front().is_some_and(|(end,_)|progress.bytes_read>=*end){
+                let (_,id)=c.color_pending.pop_front().unwrap();
+                if self.session.color_buffer_live(id)&&self.color_ids_read.len()<128&&self.color_ids_read.insert(id){
+                    self.color_receipts=self.color_receipts.saturating_add(1);
+                    if self.color_receipts==1{eprintln!("AOSP stock color buffer: guest read a real allocated handle");}
+                }
             }
             let has_extension=c.extension_end.is_some_and(|end| progress.bytes_read>=end);
             let has_version=c.version_end.is_some_and(|end| progress.bytes_read>=end);
@@ -384,7 +421,18 @@ impl Bootstrap {
             for _ in 0..16 {
                 let n=device.take_guest_input(key,&mut buffer)?;
                 if n==0 {break;}
-                for &byte in &buffer[..n] {
+                if c.kind==SelectorStatus::Refcount{
+                    // The real kernel delivers one scatter write per receive.
+                    // The stock refcount service accepts exactly one u32, no reply.
+                    if !self.color_mode||n!=4||c.ref_handle.is_some(){refused=true;break;}
+                    let handle=u32::from_le_bytes(buffer[..4].try_into().unwrap());
+                    if !self.color_ids_read.contains(&handle)||self.session.bind_color_ref(key.guest_id(),handle).is_err(){refused=true;break;}
+                    c.ref_handle=Some(handle);self.color_bound=self.color_bound.saturating_add(1);
+                    if self.color_bound==1{eprintln!("AOSP stock color buffer: guest bound the same handle on a separate refcount pipe");}
+                    continue;
+                }
+                for (index,&byte) in buffer[..n].iter().enumerate() {
+                    let mut selector_completed=false;
                     if c.kind==SelectorStatus::More {
                         c.kind=c.selector.inspect(&[byte]);
                         match c.kind {
@@ -392,11 +440,23 @@ impl Bootstrap {
                             SelectorStatus::GlProcess if !self.process_seen=>{self.process_seen=true;eprintln!("AOSP Goldfish bootstrap request: GLProcessPipe");},
                             _=>{},
                         }
+                        match c.kind{
+                            SelectorStatus::More=>continue,
+                            SelectorStatus::Refused=>{refused=true;break;},
+                            SelectorStatus::Refcount=>{
+                                if !self.color_mode||index+1!=n||device.set_write_only(key).is_err(){refused=true;}
+                                else{eprintln!("AOSP stock color buffer: guest opened refcount pipe");}
+                                break;
+                            },
+                            _=>selector_completed=true,
+                        }
                     }
                     let before=self.session.diagnostics(c.pipe);
+                    let colors_before=self.session.color_buffer_progress();
                     let host_before=self.session.host_egl_diagnostics(c.pipe);
                     let previous_binding=self.session.bound_puid(c.pipe);
-                    let reply=match self.session.feed(c.pipe,&[byte]) {
+                    let input=if selector_completed{&c.selector.bytes[..c.selector.len]}else{std::slice::from_ref(&byte)};
+                    let reply=match self.session.feed(c.pipe,input) {
                         Ok(reply)=>reply,
                         Err(_err)=>{
                             if self.context_mode && self.refused<16 {
@@ -444,6 +504,12 @@ impl Bootstrap {
                     if device.enqueue_guest_output(key,&reply).is_err() {refused=true;break;}
                     c.queued=c.queued.checked_add(reply.len() as u64).ok_or_else(||
                         io::Error::new(io::ErrorKind::InvalidData,"bootstrap reply counter overflow"))?;
+                    if let (Some(old),Some(now))=(colors_before,self.session.color_buffer_progress()){
+                        if now.creates>old.creates && now.last_created!=0 && reply==now.last_created.to_le_bytes(){
+                            if c.color_pending.len()>=128{refused=true;break;}
+                            c.color_pending.push_back((c.queued,now.last_created));
+                        }
+                    }
                     // The codec returns an entire validated reply in one feed.
                     // These evidence counters are populated only from bytes
                     // enqueued successfully, then gated by real DMA read counts.
@@ -565,6 +631,7 @@ impl Bootstrap {
                 if refused {break;}
             }
             if refused {
+                if let Some(handle)=c.ref_handle{self.session.close_color_ref(key.guest_id());self.color_ids_read.remove(&handle);}
                 self.session.close_pipe(c.pipe);
                 self.channels.remove(&key.guest_id());
                 device.host_close(key)?;
@@ -754,20 +821,26 @@ mod tests {
     #[test]
     #[ignore = "requires real system EGL and GLES libraries"]
     fn host_context_gate_requires_complete_dma_receipt_for_exact_driver_binding() {
-        exercise_driver_dma_gate(false);
+        exercise_driver_dma_gate(false,false);
     }
 
     #[test]
     #[ignore = "requires real system EGL and GLES libraries"]
     fn stock_gles_error_requires_completed_dma_on_live_current_driver() {
-        exercise_driver_dma_gate(true);
+        exercise_driver_dma_gate(true,false);
     }
 
-    fn exercise_driver_dma_gate(gles:bool) {
+    #[test]
+    #[ignore = "requires real system EGL and GLES libraries"]
+    fn stock_color_refcount_needs_dma_read_and_survives_creator_until_fd_close(){
+        exercise_driver_dma_gate(true,true);
+    }
+
+    fn exercise_driver_dma_gate(gles:bool,colors:bool) {
         for revoke in [false,true] {
         let mut d=Device::default();
         let mut r=Ram(vec![0;0x9000]);
-        let mut stock=if gles{StockRequests::host_gles()}else{StockRequests::host_context()}.expect("real driver");
+        let mut stock=if colors{StockRequests::host_colors()}else if gles{StockRequests::host_gles()}else{StockRequests::host_context()}.expect("real driver");
         fn cmd(d:&mut Device,r:&mut Ram,id:u32,code:u32)->i32 {
             let at=0x2000+id as usize*0x1000;
             for (off,value) in [(0,code),(4,id),(8,u32::MAX)] {
@@ -813,6 +886,31 @@ mod tests {
         write(&mut d,&mut r,&mut stock,1,&words(&[10000,8]));
         assert_eq!(word(&read(&mut d,&mut r,&mut stock,1,4)),1);
         write(&mut d,&mut r,&mut stock,1,&[words(&[10033,16]),puid].concat());
+        if colors{
+            open(&mut d,&mut r,3);
+            write(&mut d,&mut r,&mut stock,3,REFCOUNT);
+            write(&mut d,&mut r,&mut stock,1,&words(&[10035,24,4,4,0x1908,0]));
+            assert!(!stock.color_ref_proof());
+            let handle=stock.bootstrap.as_ref().unwrap().session.color_buffer_progress().unwrap().last_created;
+            assert_ne!(handle,0);
+            if revoke{
+                // Guessing a genuine token before the guest has read it still fails.
+                write(&mut d,&mut r,&mut stock,3,&handle.to_le_bytes());
+                assert!(!stock.color_ref_proof());
+                assert!(!stock.bootstrap.as_ref().unwrap().channels.contains_key(&3));
+                continue;
+            }
+            assert_eq!(word(&read(&mut d,&mut r,&mut stock,1,4)),handle);
+            write(&mut d,&mut r,&mut stock,3,&handle.to_le_bytes());
+            assert!(stock.color_ref_proof());
+            assert_eq!(cmd(&mut d,&mut r,0,2),0);
+            stock.receive(&mut d,true).unwrap();
+            assert!(stock.bootstrap.as_ref().unwrap().session.color_buffer_live(handle));
+            assert_eq!(cmd(&mut d,&mut r,3,2),0);
+            stock.receive(&mut d,true).unwrap();
+            assert!(!stock.bootstrap.as_ref().unwrap().session.color_buffer_live(handle));
+            continue;
+        }
         write(&mut d,&mut r,&mut stock,1,&words(&[10001,16,4,4]));
         let version=read(&mut d,&mut r,&mut stock,1,12);
         assert_eq!(word(&version[8..]),1);
@@ -904,7 +1002,7 @@ mod tests {
 
     #[test]
     fn only_exact_first_nul_terminated_selector_counts() {
-        for (selector,expected) in [(OPENGLES,SelectorStatus::Opengles),(GL_PROCESS,SelectorStatus::GlProcess)] {
+        for (selector,expected) in [(OPENGLES,SelectorStatus::Opengles),(GL_PROCESS,SelectorStatus::GlProcess),(REFCOUNT,SelectorStatus::Refcount)] {
             for cut in 0..selector.len() {
                 let mut state=Selector::default();
                 assert_eq!(state.inspect(&selector[..cut]),SelectorStatus::More);

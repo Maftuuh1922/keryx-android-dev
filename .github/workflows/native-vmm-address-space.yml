@@ -1,4 +1,4 @@
-name: Goldfish address-space PCI - independent Linux and actual Android driver
+name: Goldfish PCI - Linux allocation and stock disabled-allocator negative control
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ permissions:
 
 jobs:
   verify-stock-address-space:
-    name: Stock Android driver, real handle and validated ping page (Debian Mesa)
+    name: "Negative control: stock Android rejects disabled selector 5 (Debian Mesa)"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -139,7 +139,7 @@ jobs:
                 printf 'Signed Debian %s=%s\n' "$package" "$version"; \
               done
           DOCKER
-      - name: Require real stock driver aperture writes and validated guest ping-page echo
+      - name: Verify deliberate allocator refusal after actual stock driver registration
         shell: bash
         run: |
           set -euo pipefail
@@ -189,19 +189,19 @@ jobs:
           after=$(sha256sum "$stock" | cut -d' ' -f1)
           [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%a:%h' "$stock")" == 444:1 ]] || after=invalid
           verify=0
-          python3 -IB "$GITHUB_WORKSPACE/tests/native-vmm-address-space-evidence.py" --role stock --log "$log" --status "$status" \
+          python3 -IB "$GITHUB_WORKSPACE/tests/native-vmm-address-space-evidence.py" --role disabled-service-control --log "$log" --status "$status" \
             --before "$before" --after "$after" --output "$evidence/verified-guest-checkpoints.json" || verify=$?
           cat "$evidence/verified-guest-checkpoints.json"
           if (( verify != 0 )); then
-            echo 'Stock Android did not verify complete aperture configuration plus validated ping-page registration/echo. The artifact identifies partial progress; no service or frame is claimed.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Disabled-service control did not match every required stock checkpoint and exact UnsupportedPing termination. An unexplained crash or timeout is a failure.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo 'Stock Android configured the PCI aperture and read back validated ping-page registration. This is not proof of service completion or scanout.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Save only typed Android driver proof or bounded failure checkpoints
+          echo 'Expected negative control verified: the stock driver registered a real ping page, then the intentionally disabled host allocator rejected selector 5 before the encrypted /data mount. This is not a positive service, graphics or boot test; see the separate stock host allocator workflow for positive evidence.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save only typed negative-control checkpoints
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-vmm-stock-address-space-checkpoints
+          name: native-vmm-stock-disabled-allocator-control
           path: evidence-stock-address-space/verified-guest-checkpoints.json
           if-no-files-found: ignore
           retention-days: 7

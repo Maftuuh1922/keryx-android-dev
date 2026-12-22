@@ -1,0 +1,123 @@
+//! Real, bounded RGBA color storage shared across render threads of one VM.
+//! Creating storage does not initialize guest pixels or post to any display.
+//! Handles are guest tokens only, not GL names, GPAs, or host pointers.
+use std::collections::BTreeMap;
+use crate::bootstrap::Fault;
+const COUNT:usize=32;const MAX_SIDE:usize=4096;
+const IMAGE_BYTES:usize=32*1024*1024;const VM_BYTES:usize=96*1024*1024;
+const MAX_INLINE:usize=16*1024;
+const RGBA:u32=0x1908;const RGBA8:u32=0x8058;const BYTE:u32=0x1401;
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct ColorBufferProgress{
+    pub creates:u32,pub create_failures:u32,pub ref_binds:u32,pub ref_closes:u32,pub ref_rejections:u32,
+    pub live_buffers:u32,pub storage_bytes:u64,pub last_created:u32,pub last_bound:u32,pub last_closed:u32,
+    pub writes:u32,pub written_bytes:u64,pub reads:u32,pub read_bytes:u64,pub orphan_releases:u32,
+}
+struct Color{w:usize,h:usize,creator:u64,reference:Option<u32>,bytes:Vec<u8>,defined:Vec<u64>}
+#[derive(Default)]pub(crate) struct Registry{
+    last:u32,colors:BTreeMap<u32,Color>,refs:BTreeMap<u32,u32>,pub(crate) progress:ColorBufferProgress,
+}
+fn checked_vec<T:Default+Clone>(n:usize)->Option<Vec<T>>{let mut v=Vec::new();v.try_reserve_exact(n).ok()?;v.resize(n,T::default());Some(v)}
+fn word(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[4*i..4*i+4].try_into().unwrap())}
+impl Registry{
+    pub(crate) fn live(&self,id:u32)->bool{self.colors.contains_key(&id)}
+    fn create(&mut self,puid:u64,w:u32,h:u32,fmt:u32,fw:u32)->Option<u32>{
+        let(w,h)=(w as usize,h as usize);if !(1..=MAX_SIDE).contains(&w)||!(1..=MAX_SIDE).contains(&h)||
+            !matches!(fmt,RGBA|RGBA8)||fw!=0||self.colors.len()>=COUNT{return None;}
+        let px=w.checked_mul(h)?;let n=px.checked_mul(4)?;
+        if n>IMAGE_BYTES||(self.progress.storage_bytes as usize).checked_add(n)?>VM_BYTES{return None;}
+        let seq=self.last.checked_add(1)?.min(0x3fff_ffff);if seq==self.last{return None;}
+        let id=0x4000_0000|seq;let bytes=checked_vec(n)?;let defined=checked_vec(px.div_ceil(64))?;
+        self.colors.insert(id,Color{w,h,creator:puid,reference:None,bytes,defined});self.last=seq;
+        self.progress.creates=self.progress.creates.saturating_add(1);self.progress.live_buffers+=1;
+        self.progress.storage_bytes+=n as u64;self.progress.last_created=id;Some(id)
+    }
+    pub(crate) fn bind(&mut self,pipe:u32,id:u32)->Result<(),Fault>{
+        if self.refs.contains_key(&pipe)||self.colors.get(&id).map_or(true,|c|c.reference.is_some()){
+            self.progress.ref_rejections=self.progress.ref_rejections.saturating_add(1);return Err(Fault::Unsupported);
+        }
+        self.colors.get_mut(&id).unwrap().reference=Some(pipe);self.refs.insert(pipe,id);
+        self.progress.ref_binds=self.progress.ref_binds.saturating_add(1);self.progress.last_bound=id;Ok(())
+    }
+    pub(crate) fn close(&mut self,pipe:u32)->bool{
+        let Some(id)=self.refs.remove(&pipe)else{return false;};debug_assert_eq!(self.colors[&id].reference,Some(pipe));
+        self.remove(id);self.progress.ref_closes=self.progress.ref_closes.saturating_add(1);self.progress.last_closed=id;true
+    }
+    fn remove(&mut self,id:u32){
+        if let Some(c)=self.colors.remove(&id){self.progress.live_buffers-=1;self.progress.storage_bytes-=c.bytes.len() as u64;}
+    }
+    pub(crate) fn release_creator(&mut self,puid:u64){
+        // A transferred native fd can survive exit of its creating process.
+        let dead:Vec<_>=self.colors.iter().filter(|(_,c)|c.creator==puid&&c.reference.is_none()).map(|(&id,_)|id).collect();
+        for id in dead{self.remove(id);self.progress.orphan_releases=self.progress.orphan_releases.saturating_add(1);}
+    }
+    pub(crate) fn execute(&mut self,puid:u64,op:u32,b:&[u8])->Result<Vec<u8>,Fault>{
+        let fault=||Fault::RendererOpcode{opcode:op};let a=|i|word(b,i);
+        match op{
+            10012|10035=>{
+                if b.len()!=if op==10012{12}else{16}{return Err(fault());}
+                let res=self.create(puid,a(0),a(1),a(2),if op==10035{a(3)}else{0});
+                if res.is_none(){self.progress.create_failures=self.progress.create_failures.saturating_add(1);}
+                Ok(res.unwrap_or(0).to_le_bytes().to_vec())
+            }
+            10023|10024=>{
+                if b.len()<32{return Err(fault());}let n=a(7) as usize;
+                if n>MAX_INLINE||a(5)!=RGBA||a(6)!=BYTE||b.len()!=32+if op==10024{n}else{0}{return Err(fault());}
+                let c=self.colors.get_mut(&a(0)).ok_or_else(fault)?;
+                if c.creator!=puid&&c.reference.is_none(){return Err(fault());}
+                let(x,y,w,h)=(a(1)as usize,a(2)as usize,a(3)as usize,a(4)as usize);
+                if w==0||h==0||x.checked_add(w).map_or(true,|e|e>c.w)||y.checked_add(h).map_or(true,|e|e>c.h)||
+                    w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(n){return Err(fault());}
+                let mut out=Vec::new();
+                // Guest-visible readback is possible only after actual writes to
+                // EVERY requested pixel. Fresh zeroed host memory is not a frame.
+                for row in 0..h{
+                    let p=(y+row)*c.w+x;let end=p+w;let region=4*p..4*end;
+                    if op==10024{
+                        c.bytes[region].copy_from_slice(&b[32+row*w*4..32+(row+1)*w*4]);
+                        for i in p..end{c.defined[i/64]|=1<<(i%64);}
+                    }else{
+                        if !(p..end).all(|i|c.defined[i/64]&(1<<(i%64))!=0){return Err(fault());}
+                        out.extend(&c.bytes[region]);
+                    }
+                }
+                if op==10024{self.progress.writes=self.progress.writes.saturating_add(1);self.progress.written_bytes=self.progress.written_bytes.saturating_add(n as u64);out.extend(0i32.to_le_bytes());}
+                else{self.progress.reads=self.progress.reads.saturating_add(1);self.progress.read_bytes=self.progress.read_bytes.saturating_add(n as u64);}
+                Ok(out)
+            }
+            _=>Err(fault())
+        }
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    fn words(v:&[u32])->Vec<u8>{v.iter().flat_map(|n|n.to_le_bytes()).collect()}
+    fn create(r:&mut Registry,who:u64,w:u32,h:u32)->u32{
+        u32::from_le_bytes(r.execute(who,10035,&words(&[w,h,RGBA8,0])).unwrap().try_into().unwrap())
+    }
+    #[test]fn vm_color_ids_real_storage_survive_creator_only_if_ref_fd_stays_live(){
+        let mut r=Registry::default();let unbound=create(&mut r,1,2,2);let id=create(&mut r,1,2,2);assert!(id>unbound);
+        let rect=words(&[id,0,0,2,1,RGBA,BYTE,8]);let expected=[2,1,8,255,34,10,45,7];let mut wr=rect.clone();wr.extend(expected);
+        assert!(r.execute(2,10024,&wr).is_err(),"other PUID cannot update pre-transfer");
+        assert!(r.execute(1,10023,&rect).is_err(),"zeroed allocation not initialized pixels");
+        assert_eq!(r.execute(1,10024,&wr).unwrap(),0i32.to_le_bytes());
+        assert!(r.bind(6,id+1).is_err());r.bind(6,id).unwrap();assert!(r.bind(9,id).is_err());assert!(r.bind(6,unbound).is_err());
+        r.release_creator(1);assert_eq!((r.progress.orphan_releases,r.progress.live_buffers,r.progress.storage_bytes),(1,1,16));
+        assert_eq!(r.execute(2,10023,&rect).unwrap(),expected);
+        let full=words(&[id,0,0,2,2,RGBA,BYTE,16]);assert!(r.execute(2,10023,&full).is_err(),"reject partial definition");
+        assert!(!r.close(9));assert!(r.close(6));assert!(!r.close(6));assert!(r.execute(1,10023,&rect).is_err());
+        assert!(r.bind(6,id).is_err(),"stale IDs never resurrect");let next=create(&mut r,2,2,2);assert!(next>id);
+        assert_eq!((r.progress.ref_binds,r.progress.ref_closes,r.progress.writes,r.progress.reads),(1,1,1,1));
+    }
+    #[test]fn reject_oversized_color_and_spans_without_changing_pixels(){
+        let mut r=Registry::default();assert_eq!(create(&mut r,4,u32::MAX,7),0);assert_eq!(create(&mut r,4,4096,4096),0);
+        assert_eq!(r.execute(4,10035,&words(&[1,1,RGBA,2])).unwrap(),[0;4]);
+        let id=create(&mut r,4,2,1);let pixel=[44,55,66,77];let region=words(&[id,0,0,1,1,RGBA,BYTE,4]);
+        for bad in [vec![id,0,0,1,1,RGBA,BYTE,8],vec![id,2,0,1,1,RGBA,BYTE,4],vec![id,u32::MAX,0,1,1,RGBA,BYTE,4]]{
+            let mut wr=words(&bad);wr.extend(pixel);assert!(r.execute(4,10024,&wr).is_err());
+        }
+        assert!(r.execute(4,10023,&region).is_err());let mut wr=region.clone();wr.extend(pixel);
+        assert_eq!(r.execute(4,10024,&wr).unwrap(),[0;4]);assert_eq!(r.execute(4,10023,&region).unwrap(),pixel);
+        assert_eq!(r.progress.create_failures,3);assert_eq!(r.progress.storage_bytes,8);
+    }
+}

@@ -135,6 +135,10 @@ impl Run {
     pub fn host_gles()->Result<Self> {
         Ok(Self {stock:Some(aosp_goldfish::StockRequests::host_gles()?),..Self::new(false)})
     }
+    pub fn host_colors()->Result<Self> {
+        Ok(Self {stock:Some(aosp_goldfish::StockRequests::host_colors()?),..Self::new(false)})
+    }
+    pub fn color_ref_proof(&self)->bool{self.stock.as_ref().is_some_and(|s|s.color_ref_proof())}
     pub fn host_gles_read(&self)->bool {
         self.stock.as_ref().is_some_and(|s|s.host_gles_read())
     }

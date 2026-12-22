@@ -23,6 +23,7 @@ use crate::wire::{self, Entry, Event, Ingress, Request};
 
 /// The implemented RenderControl protocol ABI, not an EGL/GLES version.
 pub const CONTROL_ABI_VERSION: i32 = 1;
+pub use crate::color_registry::ColorBufferProgress;
 /// Valid stock wire status when no real EGL display is available.
 pub const EGL_UNAVAILABLE: i32 = 0;
 
@@ -166,6 +167,7 @@ struct Pipe {
 #[derive(Default)]
 pub struct Session {
     context:Option<crate::host_context::Host>,
+    colors:Option<crate::color_registry::Registry>,
     last_refusal:Option<(PipeId,u32)>,
     host:Option<crate::host_egl::HostEgl>,
     mode: BootstrapMode,
@@ -189,6 +191,13 @@ impl Session {
         host.enable_live_es2_row(context.es1);
         Ok(Self{host:Some(host),context:Some(context),mode:BootstrapMode::ControlDiagnostics,..Default::default()})
     }
+    pub fn with_host_color_buffers()->std::io::Result<Self>{
+        let mut s=Self::with_host_context()?;s.colors=Some(Default::default());Ok(s)
+    }
+    pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
+    pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}
+    pub fn bind_color_ref(&mut self,native_pipe:u32,color_handle:u32)->Result<(),Fault>{self.colors.as_mut().ok_or(Fault::Unsupported)?.bind(native_pipe,color_handle)}
+    pub fn close_color_ref(&mut self,native_pipe:u32)->bool{self.colors.as_mut().is_some_and(|r|r.close(native_pipe))}
     pub fn host_context_es1(&self)->Option<bool>{Some(self.context.as_ref()?.es1)}
     pub fn host_context_renderer(&self)->Option<&str>{self.context.as_ref()?;Some(&self.host.as_ref()?.renderer)}
     pub fn host_context_es1_egl_error(&self)->Option<u32>{Some(self.context.as_ref()?.es1_egl_error)}
@@ -222,7 +231,7 @@ impl Session {
         if self.pipes.len() >= MAX_PIPES {return Err(Fault::Limit);}
         let id = PipeId(next_id()?);
         self.pipes.insert(id, Pipe {
-            owner, ingress: if self.context.is_some(){Ingress::host_live(Entry::VirtioGpuPipe)}else if self.host.is_some(){Ingress::host_configs(Entry::VirtioGpuPipe)}else{Ingress::new(Entry::VirtioGpuPipe)},
+            owner, ingress: if self.colors.is_some(){Ingress::color_live(Entry::VirtioGpuPipe)}else if self.context.is_some(){Ingress::host_live(Entry::VirtioGpuPipe)}else if self.host.is_some(){Ingress::host_configs(Entry::VirtioGpuPipe)}else{Ingress::new(Entry::VirtioGpuPipe)},
             host_progress:self.host.as_ref().map(|h|HostEglDiagnostics{driver_major:h.major,driver_minor:h.minor,es1_verified:self.host_context_es1().unwrap_or(false),es1_egl_error:self.host_context_es1_egl_error().unwrap_or(0),..Default::default()}).unwrap_or_default(),
             bound: None, events: 0, output_bytes: 0,
             diagnostics:ControlProgress::default(), last_render_request:None,
@@ -255,6 +264,7 @@ impl Session {
     pub fn close_owner(&mut self, owner: OwnerId) -> bool {
         let Some(state)=self.owners.remove(&owner) else{return false;};
         if let Some(h)=&mut self.context {for &puid in state.processes.keys(){h.release(puid);}}
+        if let Some(r)=&mut self.colors{for &puid in state.processes.keys(){r.release_creator(puid);}}
         self.pipes.retain(|_, pipe| pipe.owner != owner);
         true
     }
@@ -265,6 +275,7 @@ impl Session {
             if let Some(puid)=matching {
                 owner.processes.remove(&puid);
                 if let Some(h)=&mut self.context{h.release(puid);}
+                if let Some(r)=&mut self.colors{r.release_creator(puid);}
                 for pipe in self.pipes.values_mut().filter(|pipe| pipe.owner==owner_id && pipe.bound==Some(puid)) {
                     pipe.bound=None;
                     pipe.host_progress.current_context=0;pipe.host_progress.current_draw=0;pipe.host_progress.current_read=0;
@@ -415,7 +426,9 @@ impl Session {
                         }
                         _=>unreachable!(),
                     };
-                    let out=self.context.as_mut().unwrap().execute(puid,id,op,body)?;
+                    let out=if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10012|10035|10023|10024)){
+                        r.execute(puid,op,body)?
+                    }else{self.context.as_mut().unwrap().execute(puid,id,op,body)?};
                     append_bytes(&mut reply,pipe.output_bytes,&out)?;
                     let value=||if out.len()==4 {u32::from_le_bytes(out[..4].try_into().unwrap())}else{0};
                     let d=&mut pipe.host_progress;

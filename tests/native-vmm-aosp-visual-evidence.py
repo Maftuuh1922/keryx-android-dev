@@ -69,6 +69,19 @@ def markers(lines, status, before, after):
                   stock_opengles_request=bool(egl["stock_opengles_pipe_request"]),
                   guest_scanout_marker_seen=bool(caps), bounded_no_frame_marker=NO_FRAME in lines,
                   timeout_observed=status in (124,137,142), **fields)
+    # Typed optional diagnostics, never sufficient for positive frame proof.
+    color_fields=("creates","create-failures","guest-id-reads","ref-binds","ref-closes","ref-rejections","live-buffers","storage-bytes")
+    color_prefix="AOSP stock color-buffer diagnostic: "
+    pat=re.compile(re.escape(color_prefix)+" ".join(k+r"=(0|[1-9][0-9]{0,19})" for k in color_fields))
+    snapshots=[pat.fullmatch(line) for line in lines if line.startswith(color_prefix)]
+    numbers=tuple(map(int,snapshots[0].groups())) if len(snapshots)==1 and snapshots[0] else ()
+    report.update(
+        stock_allocator_open_observed="AOSP Goldfish host allocator: guest selector5 opened with actual mailbox reply" in lines,
+        stock_allocator_map_observed="AOSP Goldfish host allocator: guest mapped an exclusive BAR1 allocation with actual mailbox reply" in lines,
+        stock_allocator_guest_write_observed="AOSP Goldfish host allocator: guest wrote initialized mapped BAR1 storage" in lines,
+        stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
+        stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
+        stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

@@ -5,6 +5,7 @@ pub mod host_egl;
 mod host_draw;
 mod host_context;
 mod gl_objects;
+mod color_registry;
 mod shader_wire;
 
 pub mod bootstrap;

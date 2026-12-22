@@ -48,6 +48,12 @@ jobs:
           python3 -IB tests/native-vmm-aosp-visual-controls-tests.py
           test -c /dev/kvm
           cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          # Explicitly exercise actual MMIO DMA and independent refcount FD.
+          tlog=$(mktemp "$RUNNER_TEMP/color-transport.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target \
+              stock_color_refcount_needs_dma_read_and_survives_creator_until_fd_close -- --include-ignored | tee "$tlog"
+          grep -Eq '^test ([[:alnum:]_]+::)*stock_color_refcount_needs_dma_read_and_survives_creator_until_fd_close \.\.\. ok$' "$tlog"
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
           fixture=$(mktemp -d "$RUNNER_TEMP/aosp-visual.XXXXXXXX")
           printf 'AOSP_VISUAL_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"

@@ -98,6 +98,7 @@ struct Channel {
     wanted: u32,
     signalled: u32,
     closed: bool,
+    write_only: bool,
     read_was_empty: bool,
     progress: Progress,
 }
@@ -107,7 +108,7 @@ impl Channel {
         if self.closed {
             POLL_HUP
         } else {
-            (if self.rx.is_empty() { 0 } else { POLL_IN })
+            (if self.write_only || self.rx.is_empty() { 0 } else { POLL_IN })
                 | (if self.tx.len() < MAX_STAGED_PER_DIRECTION { POLL_OUT } else { 0 })
         }
     }
@@ -167,10 +168,21 @@ impl Device {
         Ok(count)
     }
 
+    /// A local write-only endpoint never publishes read readiness or read data.
+    pub fn set_write_only(&mut self,key:ChannelKey)->io::Result<()>{
+        let c=self.channel(key)?;
+        if !c.rx.is_empty(){return Err(invalid("write-only service already has queued output"));}
+        c.write_only=true;
+        c.wanted &= !WAKE_READ;
+        c.signalled &= !WAKE_READ;
+        Ok(())
+    }
+
     /// Queue bytes actually produced by a separately scoped local service. A
     /// full queue returns WouldBlock without partially enqueueing a response.
     pub fn enqueue_guest_output(&mut self, key: ChannelKey, bytes: &[u8]) -> io::Result<()> {
         let channel = self.channel(key)?;
+        if channel.write_only{return Err(invalid("output on write-only Goldfish channel"));}
         if bytes.len() > MAX_STAGED_PER_DIRECTION - channel.rx.len() {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "Goldfish guest output queue is full"));
         }
@@ -302,6 +314,7 @@ impl Device {
         let channel = self.channels.get_mut(&id).expect("existing channel");
         let status = match opcode {
             CMD_POLL => channel.readiness(),
+            CMD_WAKE_READ if channel.write_only => ERR_IO,
             CMD_WAKE_READ | CMD_WAKE_WRITE if channel.closed => {
                 channel.signalled = WAKE_CLOSED;
                 ERR_IO
@@ -362,6 +375,7 @@ impl Device {
         };
         let channel = self.channels.get_mut(&id).expect("existing channel");
         let is_write = opcode == CMD_WRITE;
+        if !is_write && channel.write_only{return complete(m,command,ERR_IO,Some(0));}
         let capacity = if is_write {
             MAX_STAGED_PER_DIRECTION - channel.tx.len()
         } else {
@@ -557,6 +571,28 @@ mod tests {
         assert!(d.access(&mut r, 0x24, false, &mut [0]).is_err());
         assert!(d.access(&mut r, 0x25, false, &mut [0; 4]).is_err());
         assert!(d.access(&mut r, 0x1000, false, &mut [0; 4]).is_err());
+    }
+
+    #[test]
+    fn write_only_service_refuses_reads_and_preserves_exact_scatter_write(){
+        let (mut d,mut r)=hooked(64);
+        let key=open(&mut d,&mut r,0,COMMAND);
+        d.set_write_only(key).unwrap();
+        assert_eq!(cmd(&mut d,&mut r,0,COMMAND,CMD_POLL),POLL_OUT);
+        assert!(d.enqueue_guest_output(key,b"no").is_err());
+        r.write(0x4000,&[0x11,0x22]).unwrap();
+        r.write(0x5000,&[0x33,0x44]).unwrap();
+        sg(&mut r,COMMAND,&[(0x4000,2),(0x5000,2)]);
+        assert_eq!(cmd(&mut d,&mut r,0,COMMAND,CMD_WRITE),4);
+        let mut bytes=[0u8;4];assert_eq!(d.take_guest_input(key,&mut bytes).unwrap(),4);
+        assert_eq!(bytes,[0x11,0x22,0x33,0x44]);
+        sg(&mut r,COMMAND,&[(0x6000,4)]);
+        assert_eq!(cmd(&mut d,&mut r,0,COMMAND,CMD_READ),ERR_IO);
+        assert_eq!(get(&r,COMMAND+20),0);
+        assert_eq!(cmd(&mut d,&mut r,0,COMMAND,CMD_WAKE_READ),ERR_IO);
+        assert_eq!(read::<4>(&r,0x6000).unwrap(),[0;4]);
+        assert_eq!(cmd(&mut d,&mut r,0,COMMAND,CMD_CLOSE),0);
+        assert!(d.progress(key).is_none());
     }
 
     #[test]

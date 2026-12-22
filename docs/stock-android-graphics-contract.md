@@ -760,3 +760,28 @@ plus genuine selector-5 open and map receipts with cumulative
 mailbox counts. An observed guest write in a mapped range is additional
 diagnostic evidence, not a rendered Android frame. This gate is not
 a claim that SurfaceFlinger or Launcher works.
+
+The stock selector-5 allocator passed
+[CI 50974978609](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50974978609):
+the real guest opened two services, mapped two exclusive BAR ranges,
+freed one, consumed five mailbox responses and wrote into a mapped
+range. Encrypted userdata and the GPU queue passed; stock image hash
+was unchanged. The earlier registration-only mode disables selector 5
+on purpose and now tests the exact unsupported-selector failure as a
+separate negative control. It cannot pass on an unrelated fault or
+claim a completed allocator or userdata mount.
+
+The actual-driver visual lane now includes that allocator and a first-
+party Rust VM-scoped color-buffer registry for compatible RGBA8
+formats. The QPR2 stock allocator opens `pipe:refcount` before
+rcCreateColorBufferDMA (10035), reads the actual returned buffer
+handle, and writes its four little-endian bytes to the separate pipe.
+The write-only endpoint rejects reads; a handle must first have been
+read through guest DMA before the refcount can be bound. A bound
+buffer survives its creator process until final pipe close; the
+unbound allocations and total image storage are bounded. This is a
+real allocated buffer, not a frame. Visual CI still requires an
+actual complete nonuniform guest scanout, not merely an initialized
+buffer, successful EGL, or a receipt message. Native-handle import,
+pixel provenance, HWC posting, and Android Launcher remain separate
+requirements.

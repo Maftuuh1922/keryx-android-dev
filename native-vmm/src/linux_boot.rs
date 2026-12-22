@@ -1706,9 +1706,9 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     // Declare the isolated backing before VM/vCPU fds, so it remains
     // valid until the VM is closed. No KVM slot is installed until BAR1
     // has been assigned and PCI memory decoding enabled by this guest.
-    let mut address=if matches!(goal,Goal::PciAddressSpace|Goal::AospAddressSpace|Goal::AospAddressService){
+    let mut address=if matches!(goal,Goal::PciAddressSpace|Goal::AospAddressSpace|Goal::AospAddressService|Goal::AospHostVisual){
         let mut a=AddressRun::new(goal==Goal::PciAddressSpace)?;
-        if goal==Goal::AospAddressService{a.model.enable_host_allocator();a.service=true;}
+        if matches!(goal,Goal::AospAddressService|Goal::AospHostVisual){a.model.enable_host_allocator();a.service=true;}
         Some(a)
     }else{None};
     let vm=new_fd(&kvm,KVM_CREATE_VM,0).map_err(|e|at("KVM_CREATE_VM",e))?;
@@ -1757,7 +1757,8 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Goal::AospEglBootstrap|Goal::AospVisual=>Some(goldfish_smoke::Run::egl_bootstrap()),
         Goal::AospHostEgl=>Some(goldfish_smoke::Run::host_egl()?),
         Goal::AospHostContext=>Some(goldfish_smoke::Run::host_context()?),
-        Goal::AospHostGles|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospAddressService=>Some(goldfish_smoke::Run::host_gles()?),
+        Goal::AospHostVisual=>Some(goldfish_smoke::Run::host_colors()?),
+        Goal::AospHostGles|Goal::AospAddressSpace|Goal::AospAddressService=>Some(goldfish_smoke::Run::host_gles()?),
         _=>None,
     };
     let mut touch = match goal {

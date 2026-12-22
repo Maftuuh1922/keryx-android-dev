@@ -138,7 +138,7 @@ enum Stage {
 }
 
 pub struct Ingress {
-    host_configs:bool,host_live:bool,last_header:Option<u32>,
+    host_configs:bool,host_live:bool,colors:bool,last_header:Option<u32>,
     stage: Stage,
     used: usize,
     // Small bootstrap records stay small. Oversized payloads allocate on the
@@ -147,13 +147,21 @@ pub struct Ingress {
 }
 
 impl Ingress {
+    fn command_size(&self,op:u32,n:usize)->Option<usize>{
+        if self.colors{
+            if op==10035{return Some(24);}
+            if op==10024{return (40..=40+16*1024).contains(&n).then_some(n);}
+        }
+        live_size(op,n)
+    }
+    pub(crate) fn color_live(entry:Entry)->Self{Self{colors:true,..Self::host_live(entry)}}
     pub fn new(entry: Entry) -> Self {
         let stage = match entry {
             Entry::VirtioGpuPipe => Stage::Selector,
             Entry::ConnectedRender => Stage::RenderFlags,
             Entry::ConnectedProcess => Stage::ProcessConfirm,
         };
-        Self { host_live:false,last_header:None,host_configs:false,stage, used: 0, packet: vec![0;SELECTOR_MAX.max(HEADER_SIZE)] }
+        Self { host_live:false,colors:false,last_header:None,host_configs:false,stage, used: 0, packet: vec![0;SELECTOR_MAX.max(HEADER_SIZE)] }
     }
 
     pub(crate) fn host_configs(entry:Entry)->Self {Self{host_configs:true,..Self::new(entry)}}
@@ -243,7 +251,7 @@ impl Ingress {
                     let opcode = self.word(0);
                     self.last_header=Some(opcode);
                     let reported = self.word(4);
-                    let limit=if self.host_live && live_size(opcode,reported as usize).is_some(){MAX_REQUEST as u32}
+                    let limit=if self.host_live && self.command_size(opcode,reported as usize).is_some(){MAX_REQUEST as u32}
                         else if self.host_configs && opcode==10006 {MAX_CHOOSE as u32}else{20};
                     if !(HEADER_SIZE as u32..=limit).contains(&reported) {
                         return Err(Fault::PacketLength { reported });
@@ -254,7 +262,7 @@ impl Ingress {
                         GET_CONFIG_COUNT => 12,
                         GET_EGL_VERSION | GET_CONFIGS | GET_HOST_EXTENSIONS | SET_PUID => 16,
                         QUERY_EGL_STRING | GET_GL_STRING => 20,
-                        _ if self.host_live => live_size(opcode,reported as usize).ok_or(Fault::UnsupportedOpcode{opcode})? as u32,
+                        _ if self.host_live => self.command_size(opcode,reported as usize).ok_or(Fault::UnsupportedOpcode{opcode})? as u32,
                         _ => return Err(Fault::UnsupportedOpcode { opcode }),
                     };
                     if reported != expected {
@@ -333,7 +341,7 @@ impl Ingress {
             SET_PUID => Request::SetProcessId {
                 guest_claimed_puid: u64::from_le_bytes(self.packet[8..16].try_into().unwrap()),
             },
-            _ if self.host_live && live_size(opcode,self.used)==Some(self.used)=>{
+            _ if self.host_live && self.command_size(opcode,self.used)==Some(self.used)=>{
                 let bytes=std::sync::Arc::from(&self.packet[8..self.used]);
                 Request::HostCommand(HostCommand{opcode,bytes})
             }
