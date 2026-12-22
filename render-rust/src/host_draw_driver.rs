@@ -191,7 +191,7 @@ impl Driver{
     pub(crate) fn execute(&mut self,op:u32,p:&[u8])->R<(Vec<u8>,Progress)>{
         // EGLImage siblings in separate contexts are synchronized with glFinish;
         // rebind using guest-selected names for visibility without changing tracked state.
-        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2088|2251|2140){
+        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2072|2088|2251|2140){
             let o=&self.r.objects;let tex=o.tex_id(o.tex)?;let fb=o.fb_id(o.fb)?;
             call!(self.gl,"glBindTexture",fn(u32,u32)->();obj::TEX,tex);
             call!(self.gl,"glBindFramebuffer",fn(u32,u32)->();obj::FBO,fb);actual_ok(&self.gl)?;

@@ -1,18 +1,158 @@
 use super::*;
 use crate::gl_objects::{self as obj,TEX,FBO,COLOR,RGBA,BYTE};
+#[test]
+fn copy2072_exact_body(){
+    let raw=packet(2072,&[TEX,0,0,0,0,0,1,1],&[]);assert_eq!(raw.len(),40);
+    for n in 0..=64 {let mut body=raw[8..].to_vec();body.resize(n,0);
+        assert_eq!(obj::decode(2072,&body).is_ok(),n==32); }
+}
+#[cfg(target_os="linux")]
+#[test]
+#[ignore="real Mesa"]
+fn copy2072_differential(){
+    let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/native-vmm-mesa-copy-reference.py");
+    let oracle=std::process::Command::new("python3").arg("-IB").arg(path).output().unwrap();
+    assert!(oracle.status.success(),"{:?}",oracle.stderr);
+    assert_eq!(oracle.stdout.len(),44);
+    let mut s=Session::with_host_context().unwrap();
+    let id=open(&mut s);
+    let (src,_)=create_target(&mut s,id,4,2);
+    let data:Vec<u8>=(0..32).collect();
+    s.feed(id,&packet(2158,&[TEX,0,0,0,4,2,RGBA,BYTE,32],&data)).unwrap();
+    let dst=value(&mut s,id,2101,&[1,4]);
+    send(&mut s,id,2054,&[TEX,dst]);
+    s.feed(id,&packet(2153,&[TEX,0,RGBA,4,2,0,RGBA,BYTE,32],&[211;32])).unwrap();
+    let mut bytes=packet(2083,&[],&[1]);
+    bytes.extend(packet(2072,&[TEX,0,0,0,1,1,2,1],&[]));
+    bytes.extend(packet(2108,&[],&[]));
+    for b in &bytes[..48]{assert!(s.feed(id,&[*b]).unwrap().is_empty());}
+    assert_eq!(s.feed(id,&bytes[48..]).unwrap(),[0;4]);
+    let mut got=Vec::new();
+    for (dx,w) in [(3,2),(0,u32::MAX),(0,0)]{
+        let mut q=packet(2072,&[TEX,0,dx,0,0,0,w,1],&[]);
+        q.extend(packet(2108,&[],&[]));
+        got.extend(s.feed(id,&q).unwrap());
+        assert_eq!(value(&mut s,id,2108,&[]),0);
+    }
+    let c=s.copy_progress();assert_eq!((c.copies,c.noops,c.errors,c.pixels,c.known_pixels),(1,1,2,2,2));
+    send(&mut s,id,2081,&[1,4,src]);
+    send(&mut s,id,2095,&[FBO,COLOR,TEX,dst,0]);
+    got.extend(send(&mut s,id,2140,&[0,0,4,2,RGBA,BYTE,32]));
+    assert_eq!(got,oracle.stdout);
+    // Negative comparison differs only in one copied texel; a request count cannot pass it.
+    let mut holdout=oracle.stdout.clone();holdout[12]^=1;assert_ne!(got,holdout);
+    assert!(s.feed(id,&packet(2072,&[TEX,0,0,0,0,0,1,1],&[])).is_err());
+}
+#[cfg(target_os="linux")]
+#[test]
+#[ignore="real Mesa"]
+fn copy2072_provenance(){
+    for case in 0..5 {
+        let mut s=Session::with_host_context().unwrap();
+        let id=open(&mut s);
+        let (src,_)=create_target(&mut s,id,4,2);
+        if case==0 {
+            let other=open(&mut s);
+            assert!(s.feed(other,&packet(2054,&[TEX,src],&[])).is_err());
+            continue;
+        }
+        if case!=1 {send(&mut s,id,2064,&[1f32.to_bits(),0,1f32.to_bits(),1f32.to_bits()]);send(&mut s,id,2063,&[0x4000]);}
+        let dst=value(&mut s,id,2101,&[1,4]);
+        send(&mut s,id,2054,&[TEX,dst]);
+        send(&mut s,id,2153,&[TEX,0,RGBA,4,2,0,RGBA,BYTE,0]);
+        if case==2 {send(&mut s,id,2081,&[1,4,dst]);}
+        let mut q=packet(2072,&[TEX,0,1,0,0,0,1,1],&[]);
+        if case==3 {q[4]=39;}
+        let reply=s.feed(id,&q);
+        if case==2||case==3 {assert!(reply.is_err());continue;}
+        assert!(reply.unwrap().is_empty());
+        send(&mut s,id,2095,&[FBO,COLOR,TEX,dst,0]);
+        if case==1 {assert!(s.feed(id,&packet(2140,&[1,0,1,1,RGBA,BYTE,4],&[])).is_err());continue;}
+        assert_eq!(send(&mut s,id,2140,&[1,0,1,1,RGBA,BYTE,4]),[255,0,255,255]);
+        assert!(s.feed(id,&packet(2140,&[0,0,2,1,RGBA,BYTE,8],&[])).is_err());
+    }
+}
+#[cfg(target_os="linux")]
+#[test]
+#[ignore="actual Mesa and guest EGLImage siblings"]
+fn copy2072_default_surface_sibling_and_coverage(){
+    let mut s=Session::with_host_color_buffers_for_display(DisplayProfile::new(384,384,160,160).unwrap()).unwrap();
+    let a=open_size(&mut s,384,384);let b=open(&mut s);
+    let color=value(&mut s,a,10035,&[384,384,0x8058,0]);assert_ne!(color,0);s.bind_color_ref(83,color).unwrap();
+    let mut reader_texture=0;
+    for p in [a,b]{
+        let t=value(&mut s,p,2101,&[1,4]);send(&mut s,p,2054,&[TEX,t]);send(&mut s,p,2156,&[TEX,0x2801,0x2600]);
+        assert!(send(&mut s,p,10020,&[color]).is_empty());assert_eq!(value(&mut s,p,2108,&[]),0);
+        if p==b{reader_texture=t;}
+    }
+    let fb=value(&mut s,b,2099,&[1,4]);send(&mut s,b,2052,&[FBO,fb]);send(&mut s,b,2095,&[FBO,COLOR,TEX,reader_texture,0]);
+    assert_eq!(value(&mut s,b,2062,&[FBO]),0x8cd5);
+    assert_eq!(value(&mut s,a,2111,&[0x8ca6,4]),0,"source really is the bound default framebuffer");
+    let one=1f32.to_bits();send(&mut s,a,2064,&[0,0,one,one]);send(&mut s,a,2063,&[0x4000]);
+    send(&mut s,a,2090,&[0xc11]);send(&mut s,a,2144,&[112,79,4,2]);send(&mut s,a,2064,&[0,one,0,one]);send(&mut s,a,2063,&[0x4000]);
+    // Both 384x384 sibling textures were bound before either copy. Drop the original handle
+    // between two copies; no rebind, native upload or fabricated readback is permitted.
+    let mut previous=vec![];
+    for shift in 0..2{
+        if shift==1{assert!(s.close_color_ref(83));}
+        let q=packet(2072,&[TEX,0,337,379,110+shift,78,8,3],&[]);
+        for c in q.chunks(3){assert!(s.feed(a,c).unwrap().is_empty());}
+        assert_eq!(value(&mut s,a,2108,&[]),0);
+        let mut expect=vec![];
+        for y in 78..81{for x in (110+shift)..(118+shift){expect.extend(
+            if (112..116).contains(&x)&&(79..81).contains(&y){[0,255,0,255]}else{[0,0,255,255]});}}
+        let actual=send(&mut s,b,2140,&[337,379,8,3,RGBA,BYTE,96]);assert_eq!(actual,expect);
+        if shift==0{assert_eq!(send(&mut s,b,10023,&[color,337,379,8,3,RGBA,BYTE,96]),expect);}
+        else{assert_ne!(actual,previous,"moving the source must move the stripe");}
+        previous=actual;
+    }
+    let count=s.copy_progress();assert_eq!((count.copies,count.pixels,count.known_pixels),(2,48,48));
+    assert!(s.feed(b,&packet(2140,&[336,379,2,1,RGBA,BYTE,8],&[])).is_err(),"untouched destination neighbors remain undefined");
+}
+#[cfg(target_os="linux")]
+#[test]
+#[ignore="actual partial copy, coverage replacement and incomplete Mesa framebuffer"]
+fn copy2072_replaces_coverage_and_preserves_invalid_destination(){
+    for unknown in [false,true]{
+        let mut s=Session::with_host_context().unwrap();let p=open(&mut s);
+        let (_src,_)=create_target(&mut s,p,4,2);
+        let distinct=[1,17,231,255];s.feed(p,&packet(2158,&[TEX,0,1,0,1,1,RGBA,BYTE,4],&distinct)).unwrap();
+        let dest=value(&mut s,p,2101,&[1,4]);send(&mut s,p,2054,&[TEX,dest]);
+        let old=[79,29,101,255];s.feed(p,&packet(2153,&[TEX,0,RGBA,4,2,0,RGBA,BYTE,32],&old.repeat(8))).unwrap();
+        if unknown{
+            // Source x=0 is unknown, x=1 is known. Copy overrides a *previously defined*
+            // destination. Merely ORing new coverage would admit an uninitialized texel.
+            assert!(send(&mut s,p,2072,&[TEX,0,1,1,0,0,2,1]).is_empty());assert_eq!(value(&mut s,p,2108,&[]),0);
+            let c=s.copy_progress();assert_eq!((c.copies,c.pixels,c.known_pixels),(1,2,1));
+            send(&mut s,p,2095,&[FBO,COLOR,TEX,dest,0]);
+            assert_eq!(send(&mut s,p,2140,&[2,1,1,1,RGBA,BYTE,4]),distinct);
+            assert_eq!(send(&mut s,p,2140,&[0,1,1,1,RGBA,BYTE,4]),old);
+            assert!(s.feed(p,&packet(2140,&[1,1,1,1,RGBA,BYTE,4],&[])).is_err());
+        }else{
+            let empty=value(&mut s,p,2099,&[1,4]);send(&mut s,p,2052,&[FBO,empty]);
+            assert_eq!(value(&mut s,p,2062,&[FBO]),0x8cd7);
+            assert!(send(&mut s,p,2072,&[TEX,0,0,0,0,0,1,1]).is_empty());
+            assert_eq!(value(&mut s,p,2108,&[]),0x506);assert_eq!(value(&mut s,p,2108,&[]),0);
+            send(&mut s,p,2095,&[FBO,COLOR,TEX,dest,0]);
+            assert_eq!(send(&mut s,p,2140,&[0,0,4,2,RGBA,BYTE,32]),old.repeat(8));
+        }
+    }
+}
 fn packet(op:u32,args:&[u32],data:&[u8])->Vec<u8>{
     let mut b=op.to_le_bytes().to_vec();b.extend((8+4*args.len() as u32+data.len() as u32).to_le_bytes());
     for v in args{b.extend(v.to_le_bytes());}b.extend(data);b
 }
 fn send(s:&mut Session,id:PipeId,op:u32,a:&[u32])->Vec<u8>{s.feed(id,&packet(op,a,&[])).unwrap()}
 fn value(s:&mut Session,id:PipeId,op:u32,a:&[u32])->u32{u32::from_le_bytes(send(s,id,op,a).try_into().unwrap())}
-fn open(s:&mut Session)->PipeId{
+fn open(s:&mut Session)->PipeId{open_size(s,4,2)}
+fn open_size(s:&mut Session,w:u32,h:u32)->PipeId{
     let owner=s.create_owner().unwrap();let reg=s.open_pipe(owner).unwrap();
     let mut b=b"pipe:GLProcessPipe\0".to_vec();b.extend(100u32.to_le_bytes());
     let puid=u64::from_le_bytes(s.feed(reg,&b).unwrap().try_into().unwrap());
     let id=s.open_pipe(owner).unwrap();let mut b=b"pipe:opengles\0".to_vec();b.extend([0;4]);
     s.feed(id,&b).unwrap();s.feed(id,&packet(10033,&[puid as u32,(puid>>32) as u32],&[])).unwrap();
-    let c=value(s,id,10008,&[0,0,2]);let f=value(s,id,10010,&[0,4,2]);assert!(c!=0&&f!=0);
+    let c=value(s,id,10008,&[0,0,2]);let f=value(s,id,10010,&[0,w,h]);assert!(c!=0&&f!=0);
     assert_eq!(value(s,id,10017,&[c,f,f]),1);id
 }
 fn create_target(s:&mut Session,id:PipeId,w:u32,h:u32)->(u32,u32){

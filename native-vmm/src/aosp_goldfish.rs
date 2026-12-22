@@ -144,6 +144,8 @@ impl StockRequests {
                 eprintln!("AOSP stock geometry diagnostic: gen-calls={} generated-names={} binds={} allocs={} subuploads={} upload-bytes={} attribs={} draws={}",g.gen_calls,g.generated_names,g.binds,g.allocs,g.subuploads,g.upload_bytes,g.attribs,g.draws);
                 let q=b.session.state_query_progress();
                 eprintln!("AOSP stock GLES state query diagnostic: integer={} boolean={} float={}",q.integer,q.boolean,q.float);
+                let c=b.session.copy_progress();
+                eprintln!("AOSP stock GLES copy diagnostic: copies={} noops={} errors={} pixels={} known-pixels={}",c.copies,c.noops,c.errors,c.pixels,c.known_pixels);
             }
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }

@@ -119,6 +119,17 @@ def query_diagnostic(lines):
                 stock_state_query_command_status="valid" if ok else "invalid_or_ambiguous" if rows else "absent",
                 stock_refused_queries_first_16=refused,stock_framebuffer_query_receipts_first_16=receipts)
 
+COPY_PREFIX="AOSP stock GLES copy diagnostic: "
+COPY_KEYS=("copies","noops","errors","pixels","known-pixels")
+COPY_RE=re.compile(re.escape(COPY_PREFIX)+" ".join(k+r"=(0|[1-9][0-9]{0,19})" for k in COPY_KEYS))
+def copy_diagnostic(lines):
+    rows=[COPY_RE.fullmatch(line) for line in lines if line.startswith(COPY_PREFIX)]
+    vals=tuple(map(int,rows[0].groups())) if len(rows)==1 and rows[0] else ()
+    valid=(bool(vals) and max(vals)<1<<64 and vals[4]<=vals[3] and
+           ((vals[0]==vals[3]==0) or 0<vals[0]<=vals[3]<=vals[0]*1024*1024))
+    return dict(stock_copy_commands=dict(zip(COPY_KEYS,vals)) if valid else None,
+                stock_copy_command_status="valid" if valid else "invalid_or_ambiguous" if rows else "absent")
+
 FB_PREFIX="AOSP stock framebuffer diagnostic: "
 FB_REPLY_PREFIX="AOSP stock framebuffer param reply: "
 FB_NUM=r"(0|[1-9][0-9]{0,9})"
@@ -286,7 +297,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
-    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **raster_diagnostic(lines), **geometry_diagnostic(lines), **query_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
+    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **raster_diagnostic(lines), **geometry_diagnostic(lines), **query_diagnostic(lines), **copy_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

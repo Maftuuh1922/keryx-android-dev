@@ -14,12 +14,14 @@ pub(crate) const RGBA:u32=0x1908;
 pub(crate) const BYTE:u32=0x1401;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub(crate) enum Kind{Texture,Framebuffer,Renderbuffer}
 pub(crate) enum Command<'a>{
+    Copy2D([u32;8]),
     Gen(Kind,usize),Delete(Kind,Vec<u32>),Active,Bind(Kind,u32),Parameter(u32,u32),
     Image(u32,u32,Option<&'a[u8]>),Sub(u32,u32,u32,u32,&'a[u8]),
     Attach(u32),RbStorage(u32,u32,u32),RbAttach(u32,u32),RbQuery(u32),IsRb(u32),Status,Read(u32,u32,u32,u32),
 }
 pub(crate) fn size(op:u32,n:usize)->Option<usize>{
     match op{
+        2072=>Some(40),
         2048|2062|2133=>Some(12),2052|2053|2054|2099|2100|2101=>Some(16),2156|2114=>Some(20),2094|2142=>Some(24),2095=>Some(28),2140=>Some(36),
         2077|2079|2081 if (16..=16+4*NAMES).contains(&n)&&n%4==0=>Some(n),
         2153|2158 if (44..=MAX_PACKET).contains(&n)&&n%4==0=>Some(n),
@@ -38,6 +40,7 @@ pub(crate) fn decode_with_side(op:u32,p:&[u8],side:u32)->Result<Command<'_>>{
     let dims=|w,h|(1..=side).contains(&w)&&(1..=side).contains(&h);
     if !matches!(side,SIDE|PANEL)||side==SIDE&&matches!(op,2053|2079|2094|2100|2114|2133|2142){return Err(err());}
     Ok(match op{
+        2072=>Copy2D(std::array::from_fn(a)),
         2142 if a(0)==0x8d41&&matches!(a(1),0x8051|0x8058|0x8056|0x8057|0x8d62|0x81a5|0x8d48)&&dims(a(2),a(3))=>RbStorage(a(1),a(2),a(3)),
         2094 if a(0)==FBO&&matches!(a(1),COLOR|0x8d00|0x8d20)&&a(2)==0x8d41=>RbAttach(a(1),a(3)),
         2114 if a(0)==0x8d41&&matches!(a(1),0x8d42..=0x8d44|0x8d50..=0x8d55)&&a(2)==4=>RbQuery(a(1)),

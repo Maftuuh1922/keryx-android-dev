@@ -2,7 +2,7 @@
 //! One ES2 context/pbuffer per lease, four live leases max. Guest thread
 //! bindings cannot steal another thread's current context; no machine or
 //! host-pointer handles are exposed to the guest.
-use crate::{bootstrap::{PipeId,Fault},host_draw::{Lane,SharedImage,Coverage}};
+use crate::{bootstrap::{PipeId,Fault,CopyProgress},host_draw::{Lane,SharedImage,Coverage}};
 use std::{io,collections::BTreeMap};
 const MAX_LEASES:usize=4;
 struct Lease{lane:Lane, key:PipeId, binding:Option<PipeId>}
@@ -11,9 +11,10 @@ pub(crate) struct Host {
     spare:Option<Lane>,keeper:Option<Lane>,images:BTreeMap<u32,SharedImage>,
     retired:Vec<(std::sync::Weak<std::sync::Mutex<Coverage>>,usize)>,
     leases:BTreeMap<u64,Lease>,
+    pub(crate) copy_progress:CopyProgress,
 }
 impl Host{
-    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{panel:false,window_sizes:false,config,es1:spare.es1,es1_egl_error:spare.es1_egl_error,spare:Some(spare),keeper:None,images:BTreeMap::new(),retired:Vec::new(),leases:BTreeMap::new()})}
+    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{panel:false,window_sizes:false,config,es1:spare.es1,es1_egl_error:spare.es1_egl_error,spare:Some(spare),keeper:None,images:BTreeMap::new(),retired:Vec::new(),leases:BTreeMap::new(),copy_progress:CopyProgress::default()})}
     pub(crate) fn release(&mut self,puid:u64){self.leases.remove(&puid);}
     pub(crate) fn close_pipe(&mut self,id:PipeId){
         for l in self.leases.values_mut(){
@@ -93,12 +94,21 @@ impl Host{
             return Ok(u32::from(unbind).to_le_bytes().to_vec());
         }
         if (op<10000 || op==10003 || op==10016) && l.binding!=Some(id){return Err(reject());}
-        let (reply,_)=match l.lane.command(l.key,op,body){
+        let (reply,progress)=match l.lane.command(l.key,op,body){
             Ok(v)=>v,
             Err(_) if matches!(op,10008|10010|10012|10017)=>return Ok(vec![0;4]),
             Err(_)=>return Err(reject()),
         };
         if op==10017 && reply==1u32.to_le_bytes(){l.binding=(!unbind).then_some(id);}
+        if op==2072{
+            let p=&mut self.copy_progress;
+            match (progress.copy_last_outcome,progress.copy_last_pixels,progress.copy_last_known_pixels){
+                (1,n,k) if n>0&&k<=n=>{p.copies=p.copies.saturating_add(1);p.pixels=p.pixels.saturating_add(n);p.known_pixels=p.known_pixels.saturating_add(k);}
+                (2,0,0)=>p.noops=p.noops.saturating_add(1),
+                (3,0,0)=>p.errors=p.errors.saturating_add(1),
+                _=>return Err(reject()),
+            }
+        }
         Ok(reply)
     }
 }

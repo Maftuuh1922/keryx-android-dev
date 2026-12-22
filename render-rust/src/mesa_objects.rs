@@ -133,6 +133,68 @@ fn object_op(gl:&Lib,r:&mut Resources,c:Obj<'_>)->R<Vec<u8>>{
             if let Some(bytes)=bytes{r.progress.texture_uploads+=1;r.progress.texture_upload_bytes+=bytes.len() as u32;}
             else{r.progress.fbo_texture_allocations+=1;}
         }
+        Obj::Copy2D([target,level,dx,dy,x,y,width,height])=>{
+            r.progress.copy_last_outcome=0;r.progress.copy_last_pixels=0;r.progress.copy_last_known_pixels=0;
+            if target!=TEX || level!=0{return Err(fail("copy outside 2D level-zero profile"));}
+            let tex=o.textures.get(&o.tex).filter(|t|t.created)
+                .ok_or_else(||fail("copy needs an owned bound texture"))?;
+            let dst=tex.storage.clone();let dim=dst.lock().unwrap().dim;
+            if dim.0==0||dim.1==0{return Err(fail("copy needs allocated destination storage"));}
+            // A physical binding mismatch must never authorize writing or
+            // updating coverage for the wrong guest texture, unit or read FBO.
+            let(mut native_tex,mut native_fb,mut unit)=(0,0,0);
+            call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();0x8069,&mut native_tex);
+            call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();0x8ca6,&mut native_fb);
+            call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();0x84e0,&mut unit);
+            actual_ok(gl)?;
+            if native_tex as u32!=tex.native||native_fb as u32!=o.fb_id(o.fb)?||unit!=0x84c0{
+                return Err(fail("physical and guest copy bindings differ"));
+            }
+            let (sx,sy,dxi,dyi,wi,hi)=(x as i32,y as i32,dx as i32,dy as i32,width as i32,height as i32);
+            // Reject only geometry which would overflow a signed coordinate
+            // inside a native driver. Modest invalid sizes/offsets still run
+            // the original GL call and preserve its *actual* error.
+            if [dxi.checked_add(wi),dyi.checked_add(hi),sx.checked_add(wi),sy.checked_add(hi)].contains(&None){
+                return Err(fail("copy exceeds signed coordinate arithmetic"));
+            }
+            let nonempty=wi>0&&hi>0;
+            let valid=wi>=0&&hi>=0&&dxi>=0&&dyi>=0&&contains_rect(Some(dim),dx,dy,width,height);
+            let status=call!(gl,"glCheckFramebufferStatus",fn(u32)->u32;FBO);actual_ok(gl)?;
+            let copy=if valid&&nonempty&&status==0x8cd5{
+                Some(if o.fb==0{
+                    r.back.copied_rect(sx,sy,width,height)
+                }else{
+                    let (_,src)=o.fbos.get(&o.fb).and_then(|f|f.color.as_ref())
+                        .ok_or_else(||fail("copy lacks tracked color attachment"))?;
+                    if std::sync::Arc::ptr_eq(src,&dst){return Err(fail("copy storage feedback"));}
+                    src.lock().unwrap().copied_rect(sx,sy,width,height)
+                })
+            }else{None};
+            call!(gl,"glCopyTexSubImage2D",fn(u32,i32,i32,i32,i32,i32,i32,i32)->();target,0,dxi,dyi,sx,sy,wi,hi);
+            let e=call!(gl,"glGetError",fn()->u32;);
+            if e!=0{
+                // OUT_OF_MEMORY/context loss do not guarantee previously defined data.
+                if matches!(e,0x0505|0x0507){dst.lock().unwrap().invalidate();}
+                r.pending_guest_errors.insert(e);r.progress.copy_last_outcome=3;return Ok(out);
+            }
+            if !valid||status!=0x8cd5{
+                // Unexpected native success where a mutation was not validated.
+                // Revoke previous provenance; never let a surviving sibling
+                // export the destination using a stale "initialized" bit.
+                dst.lock().unwrap().invalidate();return Err(fail("native copy disagrees with validated geometry/target"));
+            }
+            if let Some(copy)=copy{
+                if r.has_siblings{
+                    call!(gl,"glFinish",fn()->(););
+                    if let Err(e)=actual_ok(gl){dst.lock().unwrap().invalidate();return Err(e);}
+                }
+                // Unknown source data is legal input to a GPU copy, but is
+                // never a license to read it later. Replace, don't OR, so only
+                // the corresponding defined texels become observable.
+                r.progress.copy_last_known_pixels=dst.lock().unwrap().replace_rect(dx,dy,&copy);
+                r.progress.copy_last_pixels=u64::from(width)*u64::from(height);r.progress.copy_last_outcome=1;
+            }else{r.progress.copy_last_outcome=2;}
+        }
         Obj::Sub(x,y,w,h,bytes)=>{
             if !contains_rect(o.textures.get(&o.tex).map(|t|t.storage.lock().unwrap().dim),x,y,w,h){return Err(fail("subimage outside owned allocated texture"));}
             call!(gl,"glTexSubImage2D",fn(u32,i32,i32,i32,i32,i32,u32,u32,*const c_void)->();TEX,0,x as i32,y as i32,w as i32,h as i32,RGBA,BYTE,bytes.as_ptr().cast());

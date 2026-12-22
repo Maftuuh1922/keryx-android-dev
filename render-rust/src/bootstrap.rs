@@ -250,6 +250,9 @@ pub struct GeometryProgress {
 /// Successfully dispatched fixed-arity query APIs, not a frame receipt.
 #[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
 pub struct StateQueryProgress {pub integer:u32,pub boolean:u32,pub float:u32}
+/// Real driver outcomes for complete 2072 requests; coverage is not scanout.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct CopyProgress {pub copies:u64,pub noops:u64,pub errors:u64,pub pixels:u64,pub known_pixels:u64}
 #[derive(Default)]
 pub struct Session {
     context:Option<crate::host_context::Host>,
@@ -292,6 +295,7 @@ impl Session {
     pub fn raster_state_progress(&self)->RasterStateProgress{self.raster}
     pub fn geometry_progress(&self)->GeometryProgress{self.geometry}
     pub fn state_query_progress(&self)->StateQueryProgress{self.state_queries}
+    pub fn copy_progress(&self)->CopyProgress{self.context.as_ref().map_or(CopyProgress::default(),|h|h.copy_progress)}
     pub fn primary_display_progress(&self)->Option<PrimaryDisplayProgress>{self.display.map(|_|self.display_state.progress)}
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
     pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}

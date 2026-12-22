@@ -47,6 +47,10 @@ pub struct Progress {
     pub driver_clears:u32,
     pub driver_draws:u32,
     pub driver_readback_bytes:u32,
+    // Last completed 2072 call only: 1 copy, 2 no-op, 3 actual GL error.
+    pub copy_last_outcome:u8,
+    pub copy_last_pixels:u64,
+    pub copy_last_known_pixels:u64,
 }
 
 #[derive(Clone)]

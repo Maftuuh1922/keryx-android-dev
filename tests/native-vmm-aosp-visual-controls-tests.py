@@ -74,6 +74,17 @@ class VisualControls(unittest.TestCase):
         self.assertEqual(d([b+" private",b.replace("2111","2000"),"AOSP guest log: "+b])["stock_refused_queries_first_16"],[])
         self.assertEqual(d([c.replace("35739","1"),c.replace("=6408","=4294967296")])["stock_framebuffer_query_receipts_first_16"],[])
         self.assertEqual(len(d([c.replace("=6408","="+str(i)) for i in range(90)])["stock_framebuffer_query_receipts_first_16"]),16)
+    def test_gpu_copy_coverage_is_not_guest_scanout(self):
+        row=V["COPY_PREFIX"]+"copies=2 noops=1 errors=3 pixels=32 known-pixels=11"
+        rows=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
+        rc,png,rep=run(rows+[row,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,rep["verified"],rep["stock_copy_commands"]["known-pixels"]),(1,False,False,11))
+        d=V["copy_diagnostic"]
+        for bad in ([row,row],[row+" extra"],[row.replace("known-pixels=11","known-pixels=33")],
+                    [row.replace("copies=2","copies=0")],[row.replace("pixels=32","pixels=99999999")]):
+            self.assertIsNone(d(bad)["stock_copy_commands"])
+        self.assertEqual(d(["AOSP guest log: "+row])["stock_copy_command_status"],"absent")
+        self.assertEqual(d([V["COPY_PREFIX"]+"copies=0 noops=0 errors=0 pixels=0 known-pixels=0"])["stock_copy_command_status"],"valid")
     def test_guest_buffer_commands_are_not_a_screen(self):
         pre=V["GEOMETRY_PREFIX"];row=pre+"gen-calls=1 generated-names=2 binds=3 allocs=1 subuploads=0 upload-bytes=8 attribs=1 draws=1"
         rows=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]

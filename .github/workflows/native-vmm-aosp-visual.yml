@@ -98,6 +98,14 @@ jobs:
             cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
               stock_mesa_indexed_buffers_match_direct_driver -- --ignored | tee "$buffer_log"
           grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_indexed_buffers_match_direct_driver \.\.\. ok$' "$buffer_log"
+          # Genuine Mesa copy + exact wire length, real sibling mutation, coverage and errors.
+          copy_log=$(mktemp "$RUNNER_TEMP/mesa-copy.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
+              copy2072_ -- --include-ignored | tee "$copy_log"
+          for case_name in copy2072_bitmap_matches_scalar_at_word_edges_and_source_clipping copy2072_exact_body copy2072_differential copy2072_provenance copy2072_default_surface_sibling_and_coverage copy2072_replaces_coverage_and_preserves_invalid_destination; do
+            grep -Eq "^test ([[:alnum:]_]+::)*${case_name} [.]\.[.] ok$" "$copy_log"
+          done
           # Validate the actual current FBO, bounded query arity, guest object names and read format.
           query_log=$(mktemp "$RUNNER_TEMP/mesa-query.XXXXXXXX")
           LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
