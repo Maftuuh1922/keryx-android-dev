@@ -146,3 +146,27 @@ through the original Goldfish driver (version 4→2). GPU control and encrypted
 bytes were sent. SurfaceFlinger still received SIGABRT and no Android frame
 was observed. The subsequent Rust protocol work must use the real wire
 semantics; no synthetic EGL version/config or capability claims.
+
+### Rust protocol bootstrap (experimental)
+
+The separate `aosp-render-bootstrap-probe` uses the same original stock
+boot inputs, disks, GPU control and Goldfish hardware. The Rust crate owns
+the named-service selector and stream decoder: it accepts the four zero
+client-flag bytes for the supported legacy stream, handles the process
+registration confirmation (little-endian 100), and supplies a host-owned
+process ID for the life of the matching pipe. The owner boundary is a VM
+session, not guest process authentication.
+
+The first supported RenderControl query is
+`rcGetHostExtensionsString` (10069): an actual empty feature list,
+with the requested output capacity initialized to zero and a signed
+little-endian result of one (NUL) or minus one for a zero-capacity probe.
+This does not claim any EGL extensions or renderer version, capabilities,
+configurations or rendered pixels. Unsupported requests close the relevant
+transport; they must not return invented successful EGL responses.
+
+The independent host process fixture and stock KVM gate are distinct:
+the first exercises the wire library, and the second requires the real
+Android guest to consume a complete 1028-byte reply via Goldfish DMA,
+in addition to encrypted data and GPU control. Enqueueing bytes alone
+does not count. The older reply-free probe remains unchanged in scope.

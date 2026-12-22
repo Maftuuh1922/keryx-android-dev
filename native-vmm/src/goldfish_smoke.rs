@@ -70,12 +70,24 @@ impl Run {
         Self {stock:Some(aosp_goldfish::StockRequests::default()),..Self::new(false)}
     }
 
+    pub fn bootstrap() -> Self {
+        Self {stock:Some(aosp_goldfish::StockRequests::bootstrap()),..Self::new(false)}
+    }
+
+    pub fn bootstrap_extension_read(&self)->bool {
+        self.stock.as_ref().is_some_and(|s|s.bootstrap_extension_read())
+    }
+
     pub fn stock_opengles_seen(&self)->bool {
         self.stock.as_ref().is_some_and(|s|s.opengles_seen())
     }
 
     pub fn report_stock_state(&self) {
         if let Some(stock)=&self.stock {
+            if stock.is_bootstrap() {
+                stock.report_bootstrap();
+                return;
+            }
             eprintln!("AOSP Goldfish diagnostic: driver-negotiated={}, opengles={}, GLProcessPipe={}, refused-unrecognized-channels={}, reply-bytes=0",
                 self.negotiated,stock.opengles_seen(),stock.process_seen(),stock.refused_channels());
         }

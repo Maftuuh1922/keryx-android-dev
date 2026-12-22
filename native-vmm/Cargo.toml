@@ -6,6 +6,9 @@ rust-version = "1.74"
 license = "MIT"
 description = "Independent Linux x86-64 KVM virtual machine smoke driver"
 
+[dependencies]
+keryx-render-rust = { path = "../render-rust" }
+
 [profile.release]
 strip = true
 opt-level = "s"

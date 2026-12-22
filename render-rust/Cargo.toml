@@ -13,3 +13,7 @@ path = "src/main.rs"
 [[bin]]
 name = "keryx-render-session"
 path = "src/session_main.rs"
+
+[[bin]]
+name = "android-agent-gfxstream-bootstrap-fixture"
+path = "src/bootstrap_fixture_main.rs"

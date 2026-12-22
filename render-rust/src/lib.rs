@@ -1,6 +1,7 @@
 //! Deterministic, bounded CPU rasterization. Not an EGL/GLES implementation.
 #![forbid(unsafe_code)]
 
+pub mod bootstrap;
 pub mod session;
 pub mod service;
 pub mod wire;

@@ -1,6 +1,6 @@
-//! Fixed, observation-only Goldfish service selectors for the stock AOSP lane.
-//! No executable services, EGL replies, PUIDs, renderer, or arbitrary logging.
-//! The original guest routes these exact NUL-terminated names through its pipe:
+//! Stock passive selector observer plus a separate opt-in Rust protocol bootstrap.
+//! Passive mode produces no replies. Bootstrap remains bounded and does not
+//! claim EGL, GLES or rendered Android content.
 //! https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/OpenglSystemCommon/QemuPipeStream.cpp
 
 use super::goldfish_pipe::{ChannelKey, Device};
@@ -50,13 +50,25 @@ pub struct StockRequests {
     opengles: bool,
     process: bool,
     refused: u64,
+    bootstrap: Option<Bootstrap>,
 }
 impl StockRequests {
+    pub fn bootstrap() -> Self {
+        Self { bootstrap:Some(Bootstrap::new()), ..Self::default() }
+    }
+    pub fn is_bootstrap(&self)->bool {self.bootstrap.is_some()}
+    pub fn bootstrap_extension_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.extension_read)}
+    pub fn report_bootstrap(&self) {
+        if let Some(b)=&self.bootstrap {
+            eprintln!("AOSP Rust bootstrap diagnostic: extension-reply-read={}, PUID-reply-read={}, refused={}", b.extension_read,b.process_read,b.refused);
+        }
+    }
     pub fn opengles_seen(&self)->bool { self.opengles }
     pub fn process_seen(&self)->bool { self.process }
     pub fn refused_channels(&self)->u64 { self.refused }
 
     pub fn receive(&mut self, device:&mut Device, negotiated:bool)->io::Result<()> {
+        if let Some(bootstrap)=&mut self.bootstrap {return bootstrap.receive(device,negotiated);}
         let active:Vec<_>=device.channels().collect();
         // Device limits the number of simultaneously open channels regardless of guest id.
         self.channels.retain(|id,entry| active.iter().any(|key| key.guest_id()==*id && *key==entry.key));
@@ -95,6 +107,120 @@ impl StockRequests {
                 eprintln!("AOSP Goldfish pipe closure: opengles (transport CLOSED; zero reply bytes)");
             }
             self.channels.remove(&key.guest_id());
+        }
+        Ok(())
+    }
+}
+
+// This separate, explicit probe routes real guest writes into the first-party
+// Rust bootstrap state machine. The passive probe above remains reply-free.
+use keryx_render_rust::bootstrap::{Session, OwnerId, PipeId};
+
+struct Live {
+    key: ChannelKey,
+    pipe: PipeId,
+    selector: Selector,
+    kind: SelectorStatus,
+    queued: u64,
+    extension_end: Option<u64>,
+    process_end: Option<u64>,
+}
+struct Bootstrap {
+    session: Session,
+    owner: OwnerId,
+    channels: BTreeMap<u32,Live>,
+    extension_read: bool,
+    process_read: bool,
+    render_seen: bool,
+    process_seen: bool,
+    extension_seen: bool,
+    refused: u64,
+}
+impl Bootstrap {
+    fn new()->Self {
+        let mut session=Session::new();
+        let owner=session.create_owner().expect("new isolated VM bootstrap owner");
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,refused:0}
+    }
+    fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
+        let active:Vec<_>=device.channels().collect();
+        let detached:Vec<_>=self.channels.iter().filter_map(|(&id,c)|
+            (!active.contains(&c.key)).then_some(id)).collect();
+        for id in detached {
+            let old=self.channels.remove(&id).expect("detached channel");
+            self.session.close_pipe(old.pipe);
+        }
+        for key in active {
+            if !negotiated {
+                device.host_close(key)?;
+                continue;
+            }
+            if !self.channels.contains_key(&key.guest_id()) {
+                let Ok(pipe)=self.session.open_pipe(self.owner) else {
+                    device.host_close(key)?;
+                    self.refused=self.refused.saturating_add(1);
+                    continue;
+                };
+                self.channels.insert(key.guest_id(),Live {
+                    key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
+                    queued:0,extension_end:None,process_end:None,
+                });
+            }
+            let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
+            let progress=device.progress(key).expect("active device progress");
+            if !self.extension_read && c.extension_end.is_some_and(|n|progress.bytes_read>=n) {
+                self.extension_read=true;
+                eprintln!("AOSP Rust bootstrap extension reply: guest read all 1028 bytes");
+            }
+            if !self.process_read && c.process_end.is_some_and(|n|progress.bytes_read>=n) {
+                self.process_read=true;
+                eprintln!("AOSP Rust bootstrap process reply: guest read all 8 PUID bytes");
+            }
+            // Drain bounded blocks; no guest data is logged. Render decoder
+            // owns selectors, stream flags, process confirmation and framing.
+            let mut refused=false;
+            let mut buffer=[0;4096];
+            for _ in 0..16 {
+                let n=device.take_guest_input(key,&mut buffer)?;
+                if n==0 {break;}
+                for &byte in &buffer[..n] {
+                    if c.kind==SelectorStatus::More {
+                        c.kind=c.selector.inspect(&[byte]);
+                        match c.kind {
+                            SelectorStatus::Opengles if !self.render_seen=>{self.render_seen=true;eprintln!("AOSP Goldfish bootstrap request: opengles");},
+                            SelectorStatus::GlProcess if !self.process_seen=>{self.process_seen=true;eprintln!("AOSP Goldfish bootstrap request: GLProcessPipe");},
+                            _=>{},
+                        }
+                    }
+                    let Ok(reply)=self.session.feed(c.pipe,&[byte]) else {refused=true;break;};
+                    if reply.is_empty() {continue;}
+                    if device.enqueue_guest_output(key,&reply).is_err() {refused=true;break;}
+                    c.queued=c.queued.checked_add(reply.len() as u64).ok_or_else(||
+                        io::Error::new(io::ErrorKind::InvalidData,"bootstrap reply counter overflow"))?;
+                    // The codec returns an entire validated reply in one feed.
+                    // These evidence counters are populated only from bytes
+                    // enqueued successfully, then gated by real DMA read counts.
+                    if c.kind==SelectorStatus::Opengles && reply.len()==1028 &&
+                        reply[..1024].iter().all(|&b| b==0) && reply[1024..]==1i32.to_le_bytes() &&
+                        c.extension_end.is_none() {
+                        c.extension_end=Some(c.queued);
+                        if !self.extension_seen {
+                            self.extension_seen=true;
+                            eprintln!("AOSP Rust bootstrap extension request: rcGetHostExtensionsString capacity=1024");
+                        }
+                    }
+                    if c.kind==SelectorStatus::GlProcess && reply.len()==8 && c.process_end.is_none() {
+                        c.process_end=Some(c.queued);
+                    }
+                }
+                if refused {break;}
+            }
+            if refused {
+                self.session.close_pipe(c.pipe);
+                self.channels.remove(&key.guest_id());
+                device.host_close(key)?;
+                self.refused=self.refused.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -161,6 +287,56 @@ mod tests {
         assert_eq!(device.progress(key).unwrap().bytes_read,0);
         assert_eq!(command(&mut device,&mut ram,6),-4);
         assert_eq!(&ram.0[0x4000..0x4007],&OPENGLES[7..]);
+    }
+
+    #[test]
+    fn bootstrap_counts_real_guest_reads_not_just_queued_bytes() {
+        let mut device=Device::default();
+        let mut ram=Ram(vec![0;0x9000]);
+        let mut stock=StockRequests::bootstrap();
+        for (reg,value) in [(0x24,4u32),(8,0x1010),(12,64),(24,0x1000)] {
+            device.access(&mut ram,reg,true,&mut value.to_le_bytes()).unwrap();
+        }
+        ram.0[0x1000..0x1008].copy_from_slice(&0x2000u64.to_le_bytes());
+        ram.0[0x1008..0x100c].copy_from_slice(&336u32.to_le_bytes());
+        assert_eq!(command(&mut device,&mut ram,1),0);
+        let frame=[10069u32,16,1024,1024].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        for bytes in [OPENGLES, &[0;4], &frame[..5], &frame[5..]] {
+            assert_eq!(write_device(&mut device,&mut ram,bytes),bytes.len() as i32);
+            stock.receive(&mut device,true).unwrap();
+        }
+        assert!(!stock.bootstrap_extension_read());
+        ram.0[0x2a98..0x2a9c].copy_from_slice(&1027u32.to_le_bytes());
+        assert_eq!(command(&mut device,&mut ram,6),1027);
+        assert!(ram.0[0x4000..0x4400].iter().all(|&b|b==0));
+        assert_eq!(&ram.0[0x4400..0x4403],&[1,0,0]);
+        stock.receive(&mut device,true).unwrap();
+        assert!(!stock.bootstrap_extension_read());
+        ram.0[0x2a98..0x2a9c].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(command(&mut device,&mut ram,6),1);
+        assert_eq!(ram.0[0x4000],0);
+        stock.receive(&mut device,true).unwrap();
+        assert!(stock.bootstrap_extension_read());
+    }
+
+    #[test]
+    fn bootstrap_rejects_unknown_wire_and_never_counts_it_as_evidence() {
+        let mut device=Device::default();
+        let mut ram=Ram(vec![0;0x9000]);
+        let mut stock=StockRequests::bootstrap();
+        for (reg,value) in [(0x24,4u32),(8,0x1010),(12,64),(24,0x1000)] {
+            device.access(&mut ram,reg,true,&mut value.to_le_bytes()).unwrap();
+        }
+        ram.0[0x1000..0x1008].copy_from_slice(&0x2000u64.to_le_bytes());
+        ram.0[0x1008..0x100c].copy_from_slice(&336u32.to_le_bytes());
+        assert_eq!(command(&mut device,&mut ram,1),0);
+        let key=device.channels().next().unwrap();
+        let request=[OPENGLES,&[0;4],&10000u32.to_le_bytes(),&8u32.to_le_bytes()].concat();
+        assert_eq!(write_device(&mut device,&mut ram,&request),request.len() as i32);
+        stock.receive(&mut device,true).unwrap();
+        assert!(device.channels().next().is_none());
+        assert_eq!(device.progress(key).unwrap().bytes_read,0);
+        assert!(!stock.bootstrap_extension_read());
     }
 
     #[test]
