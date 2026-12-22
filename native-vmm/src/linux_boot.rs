@@ -11,6 +11,12 @@ mod virtio_console;
 mod virtio_gpu_2d;
 #[path = "virtio_gpu_transport.rs"]
 mod virtio_gpu_transport;
+#[path = "goldfish_acpi.rs"]
+mod goldfish_acpi;
+#[path = "goldfish_pipe.rs"]
+mod goldfish_pipe;
+#[path = "goldfish_smoke.rs"]
+mod goldfish_smoke;
 #[path = "virtio_touch.rs"]
 mod virtio_touch;
 #[path = "gpu_frame_proof.rs"]
@@ -36,6 +42,7 @@ const LOW_BOUNDARY: usize = 0x100000;
 const BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
 // The first-phase smoke uses the real init image supplied by the trusted fixture.
 const AOSP_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 androidboot.hardware=android_agent_native androidboot.force_normal_boot=1\0";
+const GOLDFISH_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=6\0";
 const STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=off i8042.nokbd i8042.noaux panic=0 loglevel=5 virtio_mmio.device=4K@0xd0000000:5\0";
 const PCI_STORAGE_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=5\0";
 const AOSP_PCI_BOOT_ARGS: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init nokaslr acpi=off noapic pci=conf1,nomsi i8042.nokbd i8042.noaux panic=0 loglevel=7 printk.time=1 8250.nr_uarts=1 clocksource=pit androidboot.hardware=ranchu androidboot.force_normal_boot=1\0";
@@ -65,11 +72,13 @@ enum Goal {
     PciConsole,
     PciGpu,
     PciTouch(virtio_touch::FixtureGesture),
+    GoldfishPipe { holdout: bool },
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
         match self {
             Self::LinuxPid1 => BOOT_ARGS,
+            Self::GoldfishPipe { .. } => GOLDFISH_BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
@@ -87,6 +96,7 @@ impl Goal {
     fn description(self) -> &'static str {
         match self {
             Self::LinuxPid1 => "Linux PID 1 proof",
+            Self::GoldfishPipe { .. } => "Goldfish guest IRQ, exact pipe reading, and guest receipt",
             Self::AospFirstStage => "AOSP first-stage init log",
             Self::VirtioStorage => "guest VirtIO MMIO block proof",
             Self::PciStorage => "guest VirtIO PCI block proof",
@@ -244,12 +254,31 @@ impl Layout {
         put32(&mut zero,0x228,CMDLINE)?;
         put32(&mut zero,0x218,init_location)?;
         put32(&mut zero,0x21c,initrd.len())?;
-        zero[0x1e8]=3;
-        for (n,(addr,len,kind)) in [
+        let ordinary = [
             (0u64,LEGACY_RAM_END,1u32),
             (LEGACY_RAM_END,LOW_BOUNDARY as u64-LEGACY_RAM_END,2),
             (LOW_BOUNDARY as u64,(ram-LOW_BOUNDARY) as u64,1),
-        ].into_iter().enumerate() {
+        ];
+        let acpi = [
+            ordinary[0],
+            (LEGACY_RAM_END,goldfish_acpi::ACPI_BASE-LEGACY_RAM_END,2),
+            (goldfish_acpi::ACPI_BASE,goldfish_acpi::ACPI_TABLE_SIZE,3),
+            (goldfish_acpi::ACPI_NVS_BASE,goldfish_acpi::ACPI_NVS_SIZE,4),
+            (
+                goldfish_acpi::ACPI_NVS_BASE+goldfish_acpi::ACPI_NVS_SIZE,
+                LOW_BOUNDARY as u64-goldfish_acpi::ACPI_NVS_BASE-goldfish_acpi::ACPI_NVS_SIZE,
+                2,
+            ),
+            ordinary[2],
+        ];
+        let entries: &[_] = if matches!(goal,Goal::GoldfishPipe { .. }) {
+            zero[0x70..0x78].copy_from_slice(&goldfish_acpi::ACPI_BASE.to_le_bytes());
+            &acpi
+        } else {
+            &ordinary
+        };
+        zero[0x1e8]=entries.len() as u8;
+        for (n,&(addr,len,kind)) in entries.iter().enumerate() {
             let row=0x2d0+n*20;
             zero[row..row+8].copy_from_slice(&addr.to_le_bytes());
             zero[row+8..row+16].copy_from_slice(&len.to_le_bytes());
@@ -817,6 +846,9 @@ struct Devices {
     gpu_trace_bytes: usize,
     touch_goal: bool,
     touch_failure: Option<String>,
+    goldfish_goal: bool,
+    goldfish_failure: Option<String>,
+    goldfish_trace_bytes: usize,
     storage_failure: Option<String>,
     storage_wrong_len: usize,
     storage_wrong_sector: bool,
@@ -844,6 +876,25 @@ impl Devices {
                             label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
                             self.gpu_failure=Some(line.to_owned());
                         }
+                    }
+                }
+            }
+        }
+        if self.goldfish_goal && byte == b'\n' && self.goldfish_failure.is_none() {
+            let mut tail: Vec<_> = self.trace.iter().rev().skip(1).take(384)
+                .take_while(|b| **b != b'\n').copied().collect();
+            tail.reverse();
+            if let Ok(line)=std::str::from_utf8(&tail) {
+                let line=line.trim_end_matches('\r');
+                if line.bytes().all(|b| (b' '..=b'~').contains(&b))
+                    && self.goldfish_trace_bytes + line.len()+32 <= 32*1024 {
+                    eprintln!("Goldfish fixture COM1: {line}");
+                    self.goldfish_trace_bytes += line.len()+32;
+                }
+                if let Some((label,errno))=line.strip_prefix("GOLDFISH_FIXTURE_FAIL=").and_then(|v|v.split_once(" errno=")) {
+                    if !label.is_empty() && label.len()<=64 && errno.parse::<i32>().is_ok() &&
+                        label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+                        self.goldfish_failure=Some(line.to_owned());
                     }
                 }
             }
@@ -927,6 +978,7 @@ impl Devices {
         console: Option<&mut ConsoleRun>,
         gpu: Option<&mut GpuRun>,
         mut touch: Option<&mut TouchRun>,
+        mut goldfish: Option<&mut goldfish_smoke::Run>,
     )->Result<()> {
         let [dir,width,pl,ph,c0,c1,c2,c3]=run.read(RUN_IO_FIELDS)?;
         let width=usize::from(width);
@@ -961,6 +1013,18 @@ impl Devices {
             };
             if handled {
                 if !out {run.put(off,&data)?;}
+                return Ok(());
+            }
+        }
+        if let Some(goldfish)=goldfish.as_mut().filter(|_|goldfish_smoke::handles_port(port)) {
+            let mut data=if dir==KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
+            let handled=match dir {
+                KVM_EXIT_IO_OUT => goldfish.out_port(port,width,&data)?,
+                0 => goldfish.in_port(port,width,&mut data),
+                _ => return Err(invalid("unknown Linux PIO direction")),
+            };
+            if handled {
+                if dir==0 {run.put(off,&data)?;}
                 return Ok(());
             }
         }
@@ -1004,6 +1068,7 @@ fn exit_mmio(
     console: Option<&mut ConsoleRun>,
     gpu: Option<&mut GpuRun>,
     touch: Option<&mut TouchRun>,
+    goldfish: Option<&mut goldfish_smoke::Run>,
 ) -> Result<()> {
     let addr = u64::from_le_bytes(run.read(MMIO_ADDR)?);
     let len = u32::from_le_bytes(run.read(MMIO_LEN)?) as usize;
@@ -1011,6 +1076,17 @@ fn exit_mmio(
     let end = addr.checked_add(len as u64).ok_or_else(|| invalid("MMIO address overflow"))?;
     if !(1..=8).contains(&len) || write>1 {
         return Err(invalid("bad MMIO transfer header"));
+    }
+    if let Some(goldfish)=goldfish {
+        let base=goldfish_smoke::MMIO as u64;
+        let limit=base+goldfish_pipe::MMIO_BYTES as u64;
+        if (base..limit).contains(&addr) {
+            if end>limit {return Err(invalid("Goldfish MMIO crosses its resource boundary"));}
+            let mut data=run.read::<8>(MMIO_DATA)?;
+            goldfish.mmio(ram,(addr-base) as usize,write!=0,&mut data[..len])?;
+            if write==0 {run.put(MMIO_DATA,&data[..len])?;}
+            return Ok(());
+        }
     }
     if let Some(touch) = touch {
         let base=touch.pci.base();
@@ -1113,6 +1189,10 @@ pub fn boot_fixture(image_path:&Path, initrd_path:&Path)->Result<()> {
 
 pub fn boot_pci_gpu_smoke(image_path:&Path,initrd_path:&Path,output:Option<&Path>)->Result<()> {
     run_linux_fixture_with_output(image_path,initrd_path,Goal::PciGpu,None,vec![],output)
+}
+
+pub fn boot_goldfish_pipe_smoke(image_path:&Path,initrd_path:&Path,holdout:bool)->Result<()> {
+    run_linux_fixture(image_path,initrd_path,Goal::GoldfishPipe {holdout},None,vec![])
 }
 
 pub fn boot_pci_touch_smoke(image_path:&Path,initrd_path:&Path,holdout:bool)->Result<()> {
@@ -1228,6 +1308,10 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     let mut ram=Mapping::new(goal.ram_size(),MAP_PRIVATE|MAP_ANONYMOUS,-1).map_err(|e|at("allocate Linux guest RAM",e))?;
     ram.put(layout.load,&image[layout.file_start..layout.file_start+layout.payload_bytes])?;
     ram.put(layout.initrd,&initrd)?;
+    if matches!(goal,Goal::GoldfishPipe { .. }) {
+        let acpi = goldfish_acpi::tables(goldfish_smoke::MMIO,goldfish_smoke::IRQ as u8)?;
+        ram.put(goldfish_acpi::ACPI_BASE as usize,&acpi)?;
+    }
     ram.put(PARAMS,&layout.zero)?;
     ram.put(CMDLINE,goal.cmdline())?;
     ram.put(GDT,&mock_gdt())?;
@@ -1257,12 +1341,17 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         console_goal: goal == Goal::PciConsole,
         gpu_goal: goal == Goal::PciGpu,
         touch_goal: matches!(goal,Goal::PciTouch(_)),
+        goldfish_goal: matches!(goal,Goal::GoldfishPipe { .. }),
         ..Devices::default()
     };
     let mut block_irq = false;
     let mut console_irq = false;
     let mut gpu_irq = false;
     let mut touch_irq = false;
+    let mut goldfish = match goal {
+        Goal::GoldfishPipe {holdout}=>Some(goldfish_smoke::Run::new(holdout)),
+        _=>None,
+    };
     let mut touch = match goal {
         Goal::PciTouch(fixture)=>Some(TouchRun::new(fixture)),
         _=>None,
@@ -1295,11 +1384,17 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
             }
             match u32::from_le_bytes(run.read(RUN_EXIT_REASON)?) {
                 KVM_EXIT_IO=>devices.exit_io(&vm,&mut run,pci.as_mut().zip(disk.as_ref()),
-                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut(),goldfish.as_mut())?,
                 KVM_EXIT_MMIO=>exit_mmio(&mut run, &mut ram, disk.as_mut(), pci.as_mut(),
-                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut())?,
+                    &mut companions,console.as_mut(),gpu.as_mut(),touch.as_mut(),goldfish.as_mut())?,
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
+            }
+            if let Some(goldfish)=&mut goldfish {
+                if let Some(reason)=&devices.goldfish_failure {
+                    return Err(invalid(format!("guest Goldfish fixture reported {reason}")));
+                }
+                if goldfish.observe(&vm)? {return Ok(());}
             }
             if let Some(touch)=&mut touch {
                 if let Some(reason)=&devices.touch_failure {
@@ -1387,7 +1482,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                 }
             }
-            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)) {
+            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)|Goal::GoldfishPipe { .. }) {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {
@@ -1557,6 +1652,33 @@ mod tests {
         assert!(Layout::parse(&bad,b"070701 fixture", Goal::LinuxPid1).is_err());
         assert!(Layout::parse(&synthetic(),b"not cpio", Goal::LinuxPid1).is_err());
     }
+    #[test]
+    fn acpi_goldfish_tables_are_scoped_and_excluded_from_ordinary_guest_ram() {
+        let old = Layout::parse(&synthetic(), b"070701fixture", Goal::LinuxPid1).ok().unwrap();
+        assert_eq!(u64_at(&old.zero, 0x70).unwrap(), 0);
+        assert_eq!(old.zero[0x1e8], 3);
+        assert!(Goal::LinuxPid1.cmdline().windows(b"acpi=off".len()).any(|s|s==b"acpi=off"));
+        for holdout in [false,true] {
+            let goal=Goal::GoldfishPipe {holdout};
+            let x = Layout::parse(&synthetic(), b"070701fixture", goal).ok().unwrap();
+            assert_eq!(u64_at(&x.zero, 0x70).unwrap(), goldfish_acpi::ACPI_BASE);
+            assert_eq!(x.zero[0x1e8], 6);
+            assert!(!goal.cmdline().windows(b"acpi=off".len()).any(|s|s==b"acpi=off"));
+            assert!(goal.cmdline().windows(b" noapic ".len()).any(|s|s==b" noapic "));
+            let map:Vec<_>=(0..usize::from(x.zero[0x1e8])).map(|i|{
+                let off=0x2d0+i*20;
+                (u64_at(&x.zero,off).unwrap(),u64_at(&x.zero,off+8).unwrap(),u32_at(&x.zero,off+16).unwrap())
+            }).collect();
+            assert_eq!(map[2],(goldfish_acpi::ACPI_BASE,goldfish_acpi::ACPI_TABLE_SIZE,3));
+            assert_eq!(map[3],(goldfish_acpi::ACPI_NVS_BASE,goldfish_acpi::ACPI_NVS_SIZE,4));
+            assert!(map.windows(2).all(|rows|rows[0].0+rows[0].1==rows[1].0));
+            let tables=goldfish_acpi::tables(goldfish_smoke::MMIO,goldfish_smoke::IRQ as u8).unwrap();
+            assert_eq!(tables.len() as u64,map[2].1+map[3].1);
+            assert_eq!(&tables[..8],b"RSD PTR ");
+            assert!(u64::from(goldfish_smoke::MMIO)>goal.ram_size() as u64);
+        }
+    }
+
     #[test]
     fn checks_cpuid_pit_and_irq_abi(){
         assert_eq!(size_of::<CpuIdEntry>(),40);

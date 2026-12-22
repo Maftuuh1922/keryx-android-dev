@@ -80,6 +80,15 @@ impl ChannelKey {
     }
 }
 
+/// Evidence from actual guest transfer commands and IRQ acknowledgement, not
+/// guest proof strings or the presence of bytes in the emulated host queue.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Progress {
+    pub waited_after_empty_read: bool,
+    pub read_wake_signals: u32,
+    pub bytes_read: u64,
+}
+
 #[derive(Default)]
 struct Channel {
     generation: u64,
@@ -89,6 +98,8 @@ struct Channel {
     wanted: u32,
     signalled: u32,
     closed: bool,
+    read_was_empty: bool,
+    progress: Progress,
 }
 
 impl Channel {
@@ -137,6 +148,12 @@ impl Device {
     fn channel(&mut self, key: ChannelKey) -> io::Result<&mut Channel> {
         self.channels.get_mut(&key.id).filter(|p| p.generation == key.generation && !p.closed)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "inactive Goldfish channel"))
+    }
+
+    pub fn progress(&self, key: ChannelKey) -> Option<Progress> {
+        self.channels.get(&key.id)
+            .filter(|p| p.generation == key.generation)
+            .map(|p|p.progress)
     }
 
     /// Drain genuine guest-written stream bytes, not command-block metadata.
@@ -290,6 +307,10 @@ impl Device {
                 ERR_IO
             }
             CMD_WAKE_READ | CMD_WAKE_WRITE => {
+                if opcode == CMD_WAKE_READ && channel.read_was_empty {
+                    channel.progress.waited_after_empty_read = true;
+                    channel.read_was_empty = false;
+                }
                 channel.wanted |= if opcode == CMD_WAKE_READ { WAKE_READ } else { WAKE_WRITE };
                 channel.notice_ready();
                 0
@@ -348,7 +369,9 @@ impl Device {
         };
         let n = len.min(capacity);
         if n == 0 {
-            return complete(m, command, ERR_AGAIN, Some(0));
+            complete(m, command, ERR_AGAIN, Some(0))?;
+            channel.read_was_empty |= !is_write;
+            return Ok(());
         }
         let mut bytes = if is_write { vec![0; n] } else { channel.rx.iter().take(n).copied().collect() };
         let mut done = 0;
@@ -367,6 +390,7 @@ impl Device {
             channel.tx.extend(bytes);
         } else {
             channel.rx.drain(..n);
+            channel.progress.bytes_read = channel.progress.bytes_read.saturating_add(n as u64);
         }
         Ok(())
     }
@@ -386,7 +410,11 @@ impl Device {
         m.write(signal.start, &bytes[..count * 8])?;
         fence(Ordering::Release);
         for id in &ids[..count] {
-            self.channels.get_mut(id).expect("signalled channel").signalled = 0;
+            let channel=self.channels.get_mut(id).expect("signalled channel");
+            if channel.signalled & WAKE_READ != 0 {
+                channel.progress.read_wake_signals = channel.progress.read_wake_signals.saturating_add(1);
+            }
+            channel.signalled = 0;
         }
         Ok(count as u32)
     }
@@ -562,7 +590,11 @@ mod tests {
         let (mut d, mut r) = hooked(1);
         let left = open(&mut d, &mut r, 0, COMMAND);
         let right = open(&mut d, &mut r, 1, COMMAND_2);
+        sg(&mut r, COMMAND, &[(0x4000, 1)]);
+        assert_eq!(cmd(&mut d, &mut r, 0, COMMAND, 6), ERR_AGAIN);
+        assert_eq!(d.progress(left), Some(Progress::default()));
         assert_eq!(cmd(&mut d, &mut r, 0, COMMAND, 7), 0);
+        assert!(d.progress(left).unwrap().waited_after_empty_read);
         assert_eq!(cmd(&mut d, &mut r, 1, COMMAND_2, 7), 0);
         assert!(!d.irq_asserted());
         d.enqueue_guest_output(left, b"A").unwrap();
@@ -571,6 +603,10 @@ mod tests {
         assert_eq!(rd(&mut d, &mut r, 0x30), 1);
         assert_eq!(get(&r, SIGNAL), 0);
         assert_eq!(get(&r, SIGNAL + 4), WAKE_READ);
+        assert_eq!(d.progress(left).unwrap().read_wake_signals, 1);
+        assert_eq!(cmd(&mut d, &mut r, 0, COMMAND, 6), 1);
+        assert_eq!(d.progress(left).unwrap().bytes_read, 1);
+        assert_eq!(read::<1>(&r, 0x4000).unwrap(), *b"A");
         assert!(d.irq_asserted());
         assert_eq!(rd(&mut d, &mut r, 0x30), 1);
         assert_eq!(get(&r, SIGNAL), 1);

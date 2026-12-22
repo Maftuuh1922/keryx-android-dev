@@ -91,3 +91,27 @@ Use the [x86 boot-parameters RSDP pointer](https://docs.kernel.org/arch/x86/zero
 validated reserved table placements, and a truthful interrupt model. Existing
 boot lanes disable ACPI; don't modify their defaults. An ACPI device node or
 a successful transfer isn't proof of EGL, GLES, or Android Home.
+
+### Goldfish discovery fixture
+
+The new opt-in `goldfish-pipe-smoke` lane constructs ACPI RSDP/XSDT/RSDT,
+FADT, DSDT and separate FACS NVS. It reserves those pages in the x86 memory
+map and announces the Goldfish platform endpoint `GFSH0003`, a 4 KiB MMIO
+region at `0xd8000000` and a distinct IRQ 10. Normal Android and Linux
+fixtures retain their existing ACPI-off behavior.
+
+The fixture can extract the exact original `goldfish_pipe.ko` from
+`x86_64/vendor.img` in the SHA256-pinned official Android 17 r8 archive.
+The local read-only extraction yielded 28,008 bytes with SHA256
+`e08cf0ceab65976c59a269eb45aed670ca8f669831ccb7fd55739ee1627cd976`,
+and kernel vermagic `6.12.81-android16-6-g4f69fc7b210c-ab16167562`.
+The extraction validates matching primary/backup vendor GPT and only
+reads the ext4 data; it does not mount a host device or alter module
+signing policy. Archive authenticity is not a claim of separate module
+signature verification.
+
+The explicit hosted test uses a minimal test PID 1 with the original
+matched kernel/module. It is not stock Android boot. Its authored fixed
+reply service is test-only; there is no EGL/GLES, app, remote input or
+general host service connection. Do not treat its reply as a graphics
+protocol result.
