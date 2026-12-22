@@ -1,5 +1,5 @@
-//! Explicit Linux ACPI/GSI fixture only. No default device or Android services.
-use super::{goldfish_acpi, goldfish_pipe, LOW_BOUNDARY};
+//! Explicit ACPI/GSI test fixture and reply-free stock observer. No default device.
+use super::{aosp_goldfish, goldfish_acpi, goldfish_pipe, LOW_BOUNDARY};
 use super::super::{at, invalid, with_input, File, Mapping, Result, DEBUG_PORT};
 use super::{IrqLine, KVM_IRQ_LINE};
 
@@ -39,6 +39,7 @@ pub fn handles_port(port:u16)->bool {
 
 pub struct Run {
     device: goldfish_pipe::Device,
+    stock: Option<aosp_goldfish::StockRequests>,
     pm: goldfish_acpi::Pm1,
     holdout: bool,
     requested: usize,
@@ -58,16 +59,40 @@ impl Run {
     pub fn new(holdout: bool) -> Self {
         Self {
             device: goldfish_pipe::Device::default(),
+            stock: None,
             pm: goldfish_acpi::Pm1::default(),
             holdout, requested:0, sent:false, irq_level:false, irq_succeeded:false, negotiated:false,
             channel:None, proof:[0;32], proof_len:0, bad_line:false, receipt:None, driver_seen:false,
         }
     }
 
+    pub fn stock() -> Self {
+        Self {stock:Some(aosp_goldfish::StockRequests::default()),..Self::new(false)}
+    }
+
+    pub fn stock_opengles_seen(&self)->bool {
+        self.stock.as_ref().is_some_and(|s|s.opengles_seen())
+    }
+
+    pub fn report_stock_state(&self) {
+        if let Some(stock)=&self.stock {
+            eprintln!("AOSP Goldfish diagnostic: driver-negotiated={}, opengles={}, GLProcessPipe={}, refused-unrecognized-channels={}, reply-bytes=0",
+                self.negotiated,stock.opengles_seen(),stock.process_seen(),stock.refused_channels());
+        }
+    }
+
     pub fn mmio(&mut self, ram:&mut Mapping, off:usize, write:bool, data:&mut[u8])->Result<()> {
         self.device.access(&mut GuestRam(ram),off,write,data).map_err(|e|at("Goldfish pipe MMIO",e))?;
         if !write && off==goldfish_pipe::REG_VERSION && data==goldfish_pipe::DEVICE_VERSION.to_le_bytes() {
+            if self.stock.is_some() && !self.negotiated {
+                eprintln!("AOSP Goldfish driver evidence: driver 4 -> device 2");
+            }
             self.negotiated=true;
+        }
+        if write && off==goldfish_pipe::REG_CMD {
+            if let Some(stock)=&mut self.stock {
+                stock.receive(&mut self.device,self.negotiated)?;
+            }
         }
         Ok(())
     }
@@ -104,7 +129,7 @@ impl Run {
 
     pub fn out_port(&mut self, port:u16, width:usize, data:&[u8])->Result<bool> {
         if port==DEBUG_PORT {
-            if width==1 {
+            if width==1 && self.stock.is_none() {
                 for &byte in data {self.accept(byte)?;}
             }
             return Ok(true);
@@ -167,7 +192,9 @@ impl Run {
     }
 
     pub fn observe(&mut self, vm:&File)->Result<bool> {
-        let progress=self.progress()?;
+        // The stock path cannot call the only route that synthesizes test
+        // responses; that route is specific to the independent Linux fixture.
+        let progress=if self.stock.is_none() {self.progress()?} else {None};
         let level=self.device.irq_asserted();
         if level!=self.irq_level {
             with_input(vm,KVM_IRQ_LINE,&IrqLine {irq:IRQ,level:u32::from(level)})

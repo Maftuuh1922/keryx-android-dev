@@ -1,0 +1,177 @@
+name: Native Rust VMM stock AOSP Goldfish request evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-aosp-goldfish.yml"
+      - "tests/native-vmm-aosp-goldfish-evidence.py"
+      - "tests/native-vmm-aosp-gpu-evidence.py"
+      - "tests/verify-aosp-data-evidence.py"
+      - "native-vmm/src/*goldfish*.rs"
+      - "native-vmm/src/*acpi*.rs"
+      - "tests/aosp-stock-bootconfig.py"
+      - "native-vmm/src/aosp_hvc_log.rs"
+      - "native-vmm/src/aosp_graphics_log.rs"
+      - "native-vmm/src/linux_boot.rs"
+      - "native-vmm/src/virtio_gpu*.rs"
+      - "native-vmm/src/main.rs"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-aosp-goldfish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the native VMM and prepare authenticated stock input
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence-aosp-goldfish
+          test -c /dev/kvm
+          cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture=$(mktemp -d "$RUNNER_TEMP/aosp-goldfish.XXXXXXXX")
+          printf 'AOSP_GOLDFISH_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          base=https://dl.google.com/android/repository/sys-img/android
+          get() {
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+              --location --retry 2 --connect-timeout 15 --max-time 360 --max-filesize "$3" \
+              --output "$2" "$base/$1"
+          }
+          if ! command -v mkfs.ext4 || ! python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends e2fsprogs liblz4-1
+          fi
+          exec 3>&2
+          trap 'tail -n 60 evidence-aosp-goldfish/extract.log | sed "s/^/fixture log | /" >&3' ERR
+          {
+            get sys-img2-3.xml "$fixture/repository.xml" 8388608
+            get x86_64-37.2_r08.zip "$fixture/aosp.zip" 1122332599
+            timeout --kill-after=5s 220s python3 tests/extract-aosp-pci-fixture.py \
+              "$fixture/repository.xml" "$fixture/aosp.zip" "$fixture"
+            python3 tests/inspect-aosp-disk.py "$fixture/aosp-system.img" > evidence-aosp-goldfish/stock-gpt.json
+            python3 tests/aosp-stock-bootconfig.py --archive "$fixture/aosp.zip" \
+              --initramfs "$fixture/aosp-initramfs.cpio" --output "$fixture/aosp-stock-initramfs-bootconfig.cpio" --graphics-hvc \
+              > evidence-aosp-goldfish/bootconfig-receipt.json
+            python3 tests/make-aosp-data-scratch.py --archive "$fixture/aosp.zip" \
+              --output-dir "$fixture/scratch" > evidence-aosp-goldfish/scratch-receipt.json
+          } >evidence-aosp-goldfish/extract.log 2>&1
+          trap - ERR
+          exec 3>&-
+          # Independently require the exact raw CPIO and six documented keys.
+          # The only diagnostic addition is one fixed log filter, not a policy.
+          python3 -I - "$fixture" evidence-aosp-goldfish/bootconfig-receipt.json <<'PY'
+          import hashlib, json, pathlib, re, struct, sys, zipfile
+          fixture, header = map(pathlib.Path, sys.argv[1:])
+          receipt = json.loads(header.read_text())
+          cpio_size = 4802048
+          cpio_digest = "f0af9dca8a9203ab5d2fa7fde7800027cd5877533f4e1048beefd6b6e689d274"
+          original = (fixture / "aosp-initramfs.cpio").read_bytes()
+          final = (fixture / "aosp-stock-initramfs-bootconfig.cpio").read_bytes()
+          assert receipt["original_cpio_bytes"] == len(original) == cpio_size
+          assert receipt["original_cpio_sha256"] == hashlib.sha256(original).hexdigest() == cpio_digest
+          assert final.startswith(original) and len(final) <= cpio_size + 4096
+          assert receipt["augmented_initramfs_bytes"] == len(final)
+          assert receipt["augmented_initramfs_sha256"] == hashlib.sha256(final).hexdigest()
+          with zipfile.ZipFile(fixture / "aosp.zip") as archive:
+              vbmeta_file = archive.getinfo("x86_64/VerifiedBootParams.textproto")
+              assert vbmeta_file.file_size <= 4096
+              src = archive.read(vbmeta_file).decode("ascii")
+          avb = dict(re.findall(r'^[ \t]*param:[ \t]*"([^"=]+)=([^"]+)"[ \t]*$', src, re.M))
+          assert set(avb) == {"androidboot.vbmeta.size", "androidboot.vbmeta.hash_alg", "androidboot.vbmeta.digest"}
+          expected = {"androidboot.hardware": "ranchu",
+                      "androidboot.boot_devices": "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0",
+                      **avb,
+                      "androidboot.logcat": "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I"}
+          text = receipt["bootconfig_text"]
+          lines = re.findall(r'^([a-z0-9._]+) = "([^"]*)"\n', text, re.M)
+          assert len(lines) == len(expected) and dict(lines) == expected
+          assert text == "".join(f'{key} = "{value}"\n' for key, value in lines)
+          magic = b"#BOOTCONFIG\n"
+          assert final.endswith(magic) and len(final) % 4 == 0
+          footer = len(final) - len(magic) - 8
+          size, checksum = struct.unpack_from("<II", final, footer)
+          payload = final[cpio_size:footer]
+          assert len(payload) == size and (sum(payload) & 0xFFFFFFFF) == checksum
+          assert payload.rstrip(b"\0").decode("ascii") == text
+          assert len(payload) - len(text) in range(1, 5)
+          print("Stock CPIO unchanged; exact Android boot devices, stock AVB parameters and graphics-only log filter.")
+          PY
+          cp "$fixture"/{aosp-fixture,aosp-system-receipt}.txt evidence-aosp-goldfish/
+          cp "$fixture/aosp-system.sha256" evidence-aosp-goldfish/
+      - name: Observe the real stock opengles pipe request without a graphics reply
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$AOSP_GOLDFISH_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-aosp-goldfish"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          isolated=$(mktemp -d "$RUNNER_TEMP/aosp-goldfish-run.XXXXXXXX")
+          cd "$fixture"
+          stock="aosp-system.img"
+          disks=(scratch/metadata.img scratch/userdata.img scratch/cache.img)
+          [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%a' "$stock")" == 444 ]]
+          for disk in "${disks[@]}"; do
+            [[ -f "$disk" && ! -L "$disk" && "$(stat -c '%a:%h' "$disk")" == 600:1 && ! "$stock" -ef "$disk" ]]
+          done
+          [[ ! "${disks[0]}" -ef "${disks[1]}" && ! "${disks[0]}" -ef "${disks[2]}" && ! "${disks[1]}" -ef "${disks[2]}" ]]
+          sha256sum --check --strict aosp-system.sha256 | tee "$evidence/stock-before.txt"
+          stat -c 'role_file=%n device_inode=%d:%i file_bytes=%s blocks_512=%b mode=%a' "${disks[@]}" > "$evidence/scratch-before.txt"
+          sha256sum "${disks[0]}" "${disks[2]}" > "$evidence/metadata-cache-before.sha256"
+          cd "$isolated"
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
+          status=0
+          log="$isolated/aosp-goldfish-raw.private.log"
+          env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 210s \
+            "$binary" aosp-goldfish-probe --kernel "$fixture/aosp-bzImage" \
+            --initramfs "$fixture/aosp-stock-initramfs-bootconfig.cpio" --disk "$fixture/$stock" \
+            --metadata "$fixture/${disks[0]}" --userdata "$fixture/${disks[1]}" --cache "$fixture/${disks[2]}" \
+            > "$log" 2>&1 || status=$?
+          printf 'exit_status=%s\n' "$status" > "$evidence/probe-status.txt"
+          cd "$fixture"
+          after=0
+          sha256sum --check --strict aosp-system.sha256 | tee "$evidence/stock-after.txt" || after=$?
+          [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%a' "$stock")" == 444 ]] || after=1
+          stat -c 'role_file=%n device_inode=%d:%i file_bytes=%s blocks_512=%b mode=%a' "${disks[@]}" > "$evidence/scratch-after.txt"
+          sha256sum "${disks[0]}" "${disks[2]}" > "$evidence/metadata-cache-after.sha256"
+          verify=0
+          python3 "$GITHUB_WORKSPACE/tests/native-vmm-aosp-goldfish-evidence.py" --log "$log" --status "$status" \
+            --output "$evidence/verified-guest-checkpoints.json" || verify=$?
+          if [[ -f "$evidence/verified-guest-checkpoints.json" ]]; then
+            sed 's/^/typed proof | /' "$evidence/verified-guest-checkpoints.json"
+          fi
+          if (( verify != 0 || after != 0 )); then
+            echo 'The real stock opengles request or the inherited GPU/data gate was not verified. Only typed diagnostics are retained.' >&2
+            exit 1
+          fi
+          {
+            echo '### Stock AOSP requested the opengles Goldfish pipe'
+            echo 'The original guest completed GPU control and encrypted /data checks, negotiated Goldfish version 4→2, and requested the opengles pipe. The native VMM sent zero graphics reply bytes. The read-only stock system image was unchanged.'
+            echo 'This proves a named transport request only. No rendered Android frame, GLES session, framework, UI, APK or boot-complete claim is made.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save typed passive pipe, GPU and storage proof
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-stock-aosp-goldfish-evidence
+          path: evidence-aosp-goldfish/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save text-only failure and partial checkpoints
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-stock-aosp-goldfish-failure
+          path: evidence-aosp-goldfish/
+          if-no-files-found: ignore
+          retention-days: 7

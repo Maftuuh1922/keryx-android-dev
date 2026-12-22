@@ -115,3 +115,26 @@ matched kernel/module. It is not stock Android boot. Its authored fixed
 reply service is test-only; there is no EGL/GLES, app, remote input or
 general host service connection. Do not treat its reply as a graphics
 protocol result.
+
+The standalone Linux driver gate now [passes on hosted KVM](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50949914977).
+The original matched driver bound to the ACPI device, exchanged version 4→2,
+received the exact 29-byte test reply via a wake IRQ, and consumed a
+one-byte-alternate reply that was rejected as positive. Input files stayed
+unchanged. Linux reported its normal out-of-tree/individual module-signature
+taint for the archive-original driver; no signature policy switches were
+introduced. This is a dedicated Linux PID 1 fixture, not Android `/init`
+or a graphics response.
+
+### Stock guest passive graphics-connection test
+
+The original QPR2 guest graphics client opens `/dev/goldfish_pipe_dprctd`
+and sends `pipe:opengles\0`; see
+[guest qemu_pipe_open](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/qemupipe/qemu_pipe_guest.cpp).
+The new opt-in stock lane keeps the existing GPU, disk and HVC functions while
+enumerating the additional Goldfish ACPI endpoint. A bounded parser records
+only exact recognized service selectors and closes the channels without
+sending bytes. It refuses unsupported services instead of pretending an
+EGL renderer connected. The independent gate still requires unchanged
+stock bytes, initial and second stage, actual encrypted data mount, GPU
+display-info completion, driver version negotiation and exact opengles
+selector — no PUID, graphics reply, rendered frame, or Home assertion.
