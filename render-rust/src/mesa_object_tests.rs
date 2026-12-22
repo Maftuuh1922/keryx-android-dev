@@ -206,3 +206,29 @@ fn stock_primary_display_parameters_use_exact_vm_profile(){
     let mut s=Session::with_host_color_buffers_for_display(DisplayProfile::new(640,480,160,160).unwrap()).unwrap();
     let(p,_)=bound(&mut s);assert!(s.feed(p,&packet(10007,&[1,2],&[])).is_err(),"wrong request size");
 }
+
+#[cfg(target_os="linux")]
+mod panel {use super::*;include!("mesa_panel_tests.rs");}
+#[test]
+#[cfg(target_os="linux")]
+#[ignore="actual panel storage and attachment lifetimes require Mesa"]
+fn mesa_panel_retained_storage_quota_and_initialization(){
+    let session=||Session::with_host_color_buffers_for_display(DisplayProfile::new(640,480,160,160).unwrap()).unwrap();
+    let mut s=session();let id=open(&mut s);let size=|s:&mut Session,rb:u32,w:u32,h:u32|{
+        send(s,id,2053,&[0x8d41,rb]);send(s,id,2142,&[0x8d41,0x8058,w,h]);
+    };
+    let mut ids=Vec::new();
+    for _ in 0..4{
+        let b=value(&mut s,id,2100,&[1,4]);assert_ne!(b,0);size(&mut s,b,1024,1024);ids.push(b);
+    }
+    let f=value(&mut s,id,2099,&[1,4]);send(&mut s,id,2052,&[FBO,f]);send(&mut s,id,2094,&[FBO,COLOR,0x8d41,ids[0]]);
+    send(&mut s,id,2052,&[FBO,0]);send(&mut s,id,2079,&[1,4,ids[0]]);
+    // Unbound FBO retains its attached renderbuffer even after deletion of its public name.
+    let fresh=value(&mut s,id,2100,&[1,4]);send(&mut s,id,2053,&[0x8d41,fresh]);
+    assert!(s.feed(id,&packet(2142,&[0x8d41,0x8058,1,1],&[])).is_err(),"charge retained 4th storage");
+    let mut s=session();let id=open(&mut s);let b=value(&mut s,id,2100,&[1,4]);
+    send(&mut s,id,2053,&[0x8d41,b]);send(&mut s,id,2142,&[0x8d41,0x8058,384,384]);
+    let f=value(&mut s,id,2099,&[1,4]);send(&mut s,id,2052,&[FBO,f]);send(&mut s,id,2094,&[FBO,COLOR,0x8d41,b]);
+    assert_eq!(value(&mut s,id,2062,&[FBO]),0x8cd5);
+    assert!(s.feed(id,&packet(2140,&[0,0,1,1,RGBA,BYTE,4],&[])).is_err(),"complete attachment has no known guest pixels before clear");
+}

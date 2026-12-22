@@ -35,7 +35,8 @@ CATEGORIES=frozenset(("egl_init","egl_query","config_retry","config_missing","co
     "composer","host_connection","hwc_hotplug_missing","hwc_swapchain","hwc_display_create","hwc_pose",
     "gralloc_allocate","gralloc_import","egl_native_window","egl_image_import","hwc_service_exit",
     "allocator_service_exit","graphics_abort","skia_gl_interface","skia_direct_context","skia_texture",
-    "primary_display_config","primary_display_disconnected"))
+    "primary_display_config","primary_display_disconnected","skia_import_target","skia_import_egl_image",
+    "skia_import_bind_texture","skia_import_image_target"))
 U=r"([0-9]{1,10})"; I=r"(-?[0-9]{1,10})"; B=r"(true|false)"
 COUNTS=re.compile(r"AOSP stock EGL chooser counts: requests="+U+" matched="+U+" zero="+U+" rejected="+U+" output_matches="+U)
 ATTEMPT=re.compile(r"AOSP stock EGL chooser attempt: pairs="+U+" surface="+U+" api="+U+" flags="+U+" status="+I+" output="+B)

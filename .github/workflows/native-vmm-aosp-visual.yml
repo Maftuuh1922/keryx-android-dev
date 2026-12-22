@@ -73,6 +73,13 @@ jobs:
             cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
               stock_mesa_shared_surface_attach_flush_and_rotation -- --ignored | tee "$slog"
           grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_shared_surface_attach_flush_and_rotation \.\.\. ok$' "$slog"
+          # Real color targets through Mesa/stock wire, independent full-size
+          # readback and deliberate mismatch. This is never a guest Home image.
+          panel_log=$(mktemp "$RUNNER_TEMP/mesa-panel.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
+              stock_mesa_panel_sized_targets_match_independent_pixels -- --ignored | tee "$panel_log"
+          grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_panel_sized_targets_match_independent_pixels \.\.\. ok$' "$panel_log"
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
           fixture=$(mktemp -d "$RUNNER_TEMP/aosp-visual.XXXXXXXX")
           printf 'AOSP_VISUAL_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
@@ -126,7 +133,7 @@ jobs:
           expected = {"androidboot.hardware": "ranchu",
                       "androidboot.boot_devices": "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0",
                       **avb,
-                      "androidboot.logcat": "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I,RanchuHwc:I,mapper.ranchu:I,allocator-service.ranchu:I,init:I"}
+                      "androidboot.logcat": "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I,RanchuHwc:I,mapper.ranchu:I,allocator-service.ranchu:I,init:I,skia:E"}
           text = receipt["bootconfig_text"]
           lines = re.findall(r'^([a-z0-9._]+) = "([^"]*)"\n', text, re.M)
           assert len(lines) == len(expected) and dict(lines) == expected

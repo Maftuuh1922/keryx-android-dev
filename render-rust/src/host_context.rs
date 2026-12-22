@@ -7,12 +7,12 @@ use std::{io,collections::BTreeMap};
 const MAX_LEASES:usize=4;
 struct Lease{lane:Lane, key:PipeId, binding:Option<PipeId>}
 pub(crate) struct Host {
-    pub(crate) window_sizes:bool,config:i32,pub(crate) es1:bool,pub(crate) es1_egl_error:u32,
+    pub(crate) panel:bool,pub(crate) window_sizes:bool,config:i32,pub(crate) es1:bool,pub(crate) es1_egl_error:u32,
     spare:Option<Lane>,
     leases:BTreeMap<u64,Lease>,
 }
 impl Host{
-    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{window_sizes:false,config,es1:spare.es1,es1_egl_error:spare.es1_egl_error,spare:Some(spare),leases:BTreeMap::new()})}
+    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{panel:false,window_sizes:false,config,es1:spare.es1,es1_egl_error:spare.es1_egl_error,spare:Some(spare),leases:BTreeMap::new()})}
     pub(crate) fn release(&mut self,puid:u64){self.leases.remove(&puid);}
     pub(crate) fn close_pipe(&mut self,id:PipeId){
         for l in self.leases.values_mut(){
@@ -43,6 +43,7 @@ impl Host{
             if !matches!(op,10008|10010|10012){return Err(reject());}
             if self.leases.len()>=MAX_LEASES{return Ok(vec![0;4]);}
             let lane=match self.spare.take(){Some(v)=>v,None=>Lane::for_config(Some(self.config)).map_err(|_|reject())?};
+            if self.panel{let _proved=lane.panel_profile();} // failed proof leaves legacy limits; never expose unsupported driver capabilities
             self.leases.insert(puid,Lease{lane,key:id,binding:None});
         }
         let l=self.leases.get_mut(&puid).unwrap();

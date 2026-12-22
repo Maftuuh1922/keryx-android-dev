@@ -97,7 +97,8 @@ class VisualControls(unittest.TestCase):
         labels=("hwc_hotplug_missing","hwc_swapchain","hwc_display_create","hwc_pose","gralloc_allocate",
                 "gralloc_import","egl_native_window","egl_image_import","hwc_service_exit",
                 "allocator_service_exit","graphics_abort","skia_gl_interface","skia_direct_context","skia_texture",
-                "primary_display_config","primary_display_disconnected")
+                "primary_display_config","primary_display_disconnected","skia_import_target","skia_import_egl_image",
+                "skia_import_bind_texture","skia_import_image_target")
         pref="AOSP stock graphics failure category: "
         rc,png,r=run(noframe+[good,*[pref+x for x in labels],pref+labels[0],
             pref+"unpublished secret label","AOSP guest COM1 diagnostic: "+pref+"context_create"],"host-positive",1)
@@ -119,6 +120,22 @@ class VisualControls(unittest.TestCase):
         for bad in ([n,n,pt],[n]+[pt]*17,[n,pt+" private"],[n,pt.replace("10007","94915")],
                     [n,pt.replace("accepted=19","accepted=2")],[n.replace("closes=20","closes=4294967296"),pt]):
             self.assertIsNone(V["render_lifecycle"](bad)["stock_render_lifecycle_counters"])
+    def test_skia_texture_args_and_gles_cap_values_are_diagnostic_only(self):
+        fp=V["TEXFAIL_PREFIX"];vp=V["GLES_VALUE_PREFIX"];ip=G["INTEGER_PREFIX"]
+        entry=fp+"width=384 height=384 protected=0 writable=1 format=1"
+        w=vp+"name=3379 first=1024 second=0";xy=vp+"name=3386 first=640 second=480"
+        extras=[ip+"3379 bytes=4",w,ip+"3386 bytes=8",xy,entry,entry]
+        noframe=[x for x in positive if x not in (CAP,V["FRAME_OBS"],PASS)]+extras+[V["HOST_NO_FRAME"]]
+        rc,png,rep=run(noframe,"host-positive",1)
+        self.assertEqual((rc,png,rep["verified"]),(1,False,False))
+        self.assertTrue(rep["guest_gl_error_codes_first_16"]);self.assertTrue(rep["guest_gl_integer_receipts_first_16"])
+        self.assertEqual(rep["stock_gles_guest_limit_values_first_16"],[{"name":3379,"values":[1024]},{"name":3386,"values":[640,480]}])
+        self.assertEqual(rep["stock_skia_texture_failures_first_16"],[dict(width=384,height=384,protected=False,writable=True,format=1)])
+        obs=V["skia_observations"]
+        self.assertFalse(obs([w,ip+"3379 bytes=4","foreign",w,ip+"3379 bytes=4",w.replace("second=0","second=12"),
+                             ip+"3379 bytes=4",w.replace("3379","1234")])["stock_gles_guest_limit_values_first_16"])
+        for bad in ("private address "+entry,entry+" ptr=0xabcd",entry.replace("384","99999"),entry.replace("=1","=4294967296")):
+            self.assertFalse(obs([bad])["stock_skia_texture_failures_first_16"])
     def test_legacy_control_is_not_an_image_and_does_not_mask_failures(self):
         rc,png,r=run(legacy,"legacy-negative",1)
         self.assertEqual((rc,png,r["negative_control_verified"],r["verified"]),(0,False,True,False))

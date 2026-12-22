@@ -1,6 +1,6 @@
 //! Bounded stock AOSP graphics diagnostics. It cannot drive the guest.
 //! Boot filter is an exact, opt-in string understood by ranchu goldfish-logcat.
-pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I,RanchuHwc:I,mapper.ranchu:I,allocator-service.ranchu:I,init:I\"\n";
+pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I,RanchuHwc:I,mapper.ranchu:I,allocator-service.ranchu:I,init:I,skia:E\"\n";
 const MAX_LINE:usize=1024;
 
 
@@ -81,6 +81,13 @@ fn failure_category(raw:&[u8])->Option<&'static str>{
     let error=matches!(priority,"E"|"F"|"W");
     if tag=="init" {return service_exit_category(msg);}
     if !error {return None;}
+    if tag=="skia" {
+        // Pinned QPR2 AHardwareBufferGL.cpp SKIA_LOG_E messages.
+        if msg.contains("unsupported texture target type:"){return Some("skia_import_target");}
+        if msg.contains("could not create egl image, err ="){return Some("skia_import_egl_image");}
+        if msg.contains("gleglimagetargettexture2does failed ("){return Some("skia_import_image_target");}
+        if contains_any(msg,&["glbindtexture failed (","glbindtexture("]){return Some("skia_import_bind_texture");}
+    }
     if core {
         if contains_any(msg,&["hwc did not hotplug","initial display configuration failed"]) {return Some("hwc_hotplug_missing");}
         if msg.contains("failed to configure the primary display"){return Some("primary_display_config");}
@@ -138,6 +145,23 @@ fn service_exit_category(lower:&str)->Option<&'static str>{
     if contains_any(lower,&["hwcomposer","graphics.composer","vendor.hwcomposer","composer3-service"]){return Some("hwc_service_exit");}
     if contains_any(lower,&["graphics.allocator","allocator-service.ranchu","graphics.mapper","mapper.ranchu"]){return Some("allocator_service_exit");}
     None
+}
+// Exact QPR2 GaneshBackendTexture fatal. Retain dimensions/format only,
+/// never the pointer or other arbitrary guest message text.
+fn skia_texture_detail(raw:&[u8])->Option<(u32,u32,u32,u32,u32)>{
+    let (priority,tag,lower)=hvc_row(raw)?;
+    if priority!="F"||!matches!(tag,"RenderEngine"|"SurfaceFlinger"|"DEBUG"){return None;}
+    let msg=if tag=="DEBUG"{lower.strip_prefix("abort message: '")?.strip_suffix("'")?}else{lower.as_str()};
+    let a=msg.strip_prefix("failed to create a valid texture. [")?;
+    let (address,tail)=a.split_once("]:[")?;
+    if !(address=="(nil)"||address.strip_prefix("0x").is_some_and(|v|!v.is_empty()&&v.len()<=16&&v.bytes().all(|b|b.is_ascii_hexdigit()))){return None;}
+    let (wh,tail)=tail.split_once("] isprotected:")?;
+    let (width,height)=wh.split_once(',')?;
+    let (protected,tail)=tail.split_once(" iswriteable:")?;
+    let (writable,format)=tail.split_once(" format:")?;
+    let parse=|v:&str|if digits(v)&&v.len()<=10{v.parse::<u32>().ok()}else{None};
+    let (w,h,p,u,f)=(parse(width)?,parse(height)?,parse(protected)?,parse(writable)?,parse(format)?);
+    (w<=65536&&h<=65536&&p<=1&&u<=1).then_some((w,h,p,u,f))
 }
 fn milestone(raw:&[u8])->Option<&'static str>{
     let (priority,tag,lower)=hvc_row(raw)?;
@@ -201,6 +225,7 @@ pub struct Graphics{
     failed:bool,
     categories:std::collections::BTreeSet<&'static str>,
     milestones:std::collections::BTreeSet<&'static str>,
+    texture_failures:std::collections::BTreeSet<(u32,u32,u32,u32,u32)>,
 }
 impl Graphics{
     fn category(&mut self,category:&'static str) {
@@ -218,6 +243,12 @@ impl Graphics{
                     if hvc_row(&self.line).is_some(){self.parsed=self.parsed.saturating_add(1);}
                     let category=failure_category(&self.line);
                     let finding=hvc_finding(&self.line);
+                    if let Some(detail)=skia_texture_detail(&self.line){
+                        if self.texture_failures.len()<16&&self.texture_failures.insert(detail){
+                            let (width,height,protected,writable,format)=detail;
+                            eprintln!("AOSP stock Skia texture failure: width={width} height={height} protected={protected} writable={writable} format={format}");
+                        }
+                    }
                     let stage=milestone(&self.line);
                     if let Some(stage)=stage{if self.milestones.insert(stage){eprintln!("AOSP stock graphics milestone: {stage}");}}
                     if category.is_some()||finding.is_some()||stage.is_some(){self.selected=self.selected.saturating_add(1);}
@@ -307,6 +338,15 @@ mod tests{
         assert_eq!(milestone(fmt("RenderEngine","I","OpenGL ES informations:").as_bytes()),Some("renderengine_gl_info"));
         assert_eq!(milestone(fmt("RanchuHwc","I","primary display config: ...").as_bytes()),Some("hwc_primary_config"));
         assert!(milestone(fmt("unrelated","I","primary display config: ...").as_bytes()).is_none());
+        let fat="Failed to create a valid texture. [0x1234]:[128,128] isProtected:0 isWriteable:1 format:1";
+        assert_eq!(skia_texture_detail(fmt("RenderEngine","F",fat).as_bytes()),Some((128,128,0,1,1)));
+        assert_eq!(skia_texture_detail(fmt("DEBUG","F",&format!("Abort message: '{fat}'")).as_bytes()),Some((128,128,0,1,1)));
+        assert!(skia_texture_detail(fmt("vold","F",fat).as_bytes()).is_none());
+        assert!(skia_texture_detail(fmt("RenderEngine","F",&format!("{fat} raw")).as_bytes()).is_none());
+        assert_eq!(failure_category(fmt("skia","E","[skia] ** ERROR ** Could not create EGL image, err = (0x300c)").as_bytes()),Some("skia_import_egl_image"));
+        assert_eq!(failure_category(fmt("skia","E","glEGLImageTargetTexture2DOES failed (0x502)").as_bytes()),Some("skia_import_image_target"));
+        assert_eq!(failure_category(fmt("skia","E","glBindTexture failed (0x502)").as_bytes()),Some("skia_import_bind_texture"));
+        assert!(failure_category(fmt("unrelated","E","glBindTexture failed (0x502)").as_bytes()).is_none());
 
     }
 }

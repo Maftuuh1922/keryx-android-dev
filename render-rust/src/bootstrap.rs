@@ -267,7 +267,7 @@ impl Session {
         let mut s=Self::with_host_context()?;s.context.as_mut().unwrap().window_sizes=true;s.colors=Some(Default::default());Ok(s)
     }
     pub fn with_host_color_buffers_for_display(profile:DisplayProfile)->std::io::Result<Self>{
-        let mut s=Self::with_host_color_buffers()?;s.display=Some(profile);Ok(s)
+        let mut s=Self::with_host_color_buffers()?;s.context.as_mut().unwrap().panel=true;s.display=Some(profile);Ok(s)
     }
     pub fn primary_display_progress(&self)->Option<PrimaryDisplayProgress>{self.display.map(|_|self.display_state.progress)}
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}

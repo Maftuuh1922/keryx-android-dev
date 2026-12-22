@@ -221,7 +221,7 @@ struct Live {
 
 }
 #[derive(Clone,Copy,Debug)]
-enum GlesReceipt {Error(u32), Integer(u32,u32), String(u32,u32,i32)}
+enum GlesReceipt {Error(u32), Integer(u32,u32,Option<(i32,i32)>), String(u32,u32,i32)}
 struct Bootstrap {
     session: Session,
     owner: OwnerId,
@@ -465,10 +465,13 @@ impl Bootstrap {
                                             eprintln!("AOSP stock GLES error reply: guest read driver glGetError code={code}");
                                         }
                                     }
-                                    GlesReceipt::Integer(name,bytes)=>{
+                                    GlesReceipt::Integer(name,bytes,limit)=>{
                                         self.gles_integer_receipts=self.gles_integer_receipts.saturating_add(1);
                                         if self.gles_integer_receipts<=16 {
                                             eprintln!("AOSP stock GLES integer reply: name={name} bytes={bytes}");
+                                            if let Some((first,second))=limit{
+                                                eprintln!("AOSP stock GLES limit value: name={name} first={first} second={second}");
+                                            }
                                         }
                                         if c.gles_error_read && matches!(name,0x8869|0x8b4d|0x0d33|0x851c|0x84e8|0x8872|0x8dfb|0x8dfc|0x8dfd|0x0d3a) {
                                             self.host_gles_read=true;
@@ -667,7 +670,15 @@ impl Bootstrap {
                                         matches!((new.last_gl_integer_name,new.last_gl_integer_size),
                                             (0x8869|0x8b4d|0x0d33|0x851c|0x84e8|0x8872|0x8dfb|0x8dfc|0x8dfd|0x0c11|0x0be2|0x0d05|0x0cf5,4)|(0x0d3a,8)|(0x0ba2|0x0c10,16)) &&
                                         reply.len()==new.last_gl_integer_size as usize {
-                                        c.gles_pending.push_back((c.queued,GlesReceipt::Integer(new.last_gl_integer_name,new.last_gl_integer_size)));
+                                        let name=new.last_gl_integer_name;
+                                        // Only exact, public GLES implementation limits. Never
+                                        // log arbitrary binding handles/pointers or pixel data.
+                                        let n=if matches!(name,0x8869|0x8b4d|0x0d33|0x851c|0x84e8|0x8872|0x8dfb|0x8dfc|0x8dfd|0x0d3a){
+                                            let first=i32::from_le_bytes(reply[..4].try_into().unwrap());
+                                            let second=if name==0x0d3a{i32::from_le_bytes(reply[4..8].try_into().unwrap())}else{0};
+                                            Some((first,second))
+                                        }else{None};
+                                        c.gles_pending.push_back((c.queued,GlesReceipt::Integer(name,new.last_gl_integer_size,n)));
                                     }
                                     if new.gl_string_replies>old.gl_string_replies &&
                                         matches!(new.last_gl_string_name,0x1f00|0x1f01|0x1f02|0x1f03|0x8b8c) &&

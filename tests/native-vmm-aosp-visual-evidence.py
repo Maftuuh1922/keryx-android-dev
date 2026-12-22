@@ -136,6 +136,28 @@ def render_lifecycle(lines):
                 stock_render_lifecycle_counters=dict(zip(CLOSE_KEYS,vals)) if valid else None,
                 stock_render_close_checkpoints_first_16=kept if valid else None)
 
+GLES_VALUE_PREFIX="AOSP stock GLES limit value: "
+GLES_VALUE=re.compile(re.escape(GLES_VALUE_PREFIX)+r"name=([1-9][0-9]{0,9}) first=(0|[1-9][0-9]{0,9}) second=(0|[1-9][0-9]{0,9})")
+LIMIT_SHAPES={**GLES["INTEGER_SHAPES"],0x8872:4,0x8dfb:4,0x8dfc:4,0x8dfd:4}
+TEXFAIL_PREFIX="AOSP stock Skia texture failure: "
+TEXFAIL=re.compile(re.escape(TEXFAIL_PREFIX)+r"width=([1-9][0-9]{0,4}) height=([1-9][0-9]{0,4}) protected=([01]) writable=([01]) format=(0|[1-9][0-9]{0,9})")
+
+def skia_observations(lines):
+    """Only bounded scalar/vector capability names and structured texture dimensions, never pointers."""
+    limits=[]; fail=[]
+    for i,line in enumerate(lines):
+        if m:=GLES_VALUE.fullmatch(line):
+            name,a,b=map(int,m.groups());shape=LIMIT_SHAPES.get(name)
+            if (len(limits)<16 and shape and a<=0x7fffffff and b<=0x7fffffff and
+                (shape==8 or b==0) and i>0 and lines[i-1]==GLES["INTEGER_PREFIX"]+str(name)+" bytes="+str(shape)):
+                limits.append({"name":name,"values":[a,b] if shape==8 else [a]})
+        elif m:=TEXFAIL.fullmatch(line):
+            w,h,pr,wr,fmt=map(int,m.groups())
+            if max(w,h)>65535 or fmt>0xffffffff:continue
+            point={"width":w,"height":h,"protected":bool(pr),"writable":bool(wr),"format":fmt}
+            if len(fail)<16 and point not in fail:fail.append(point)
+    return dict(stock_gles_guest_limit_values_first_16=limits,stock_skia_texture_failures_first_16=fail)
+
 
 class Invalid(Exception):
     """Only fixed public diagnostic codes may be passed to this exception."""
@@ -264,6 +286,9 @@ def gate(args):
             report["driver_path"]="real_system_mesa"
             report["actual_guest_error_replies"]=detail["stock_error_reply_count"]
             report["actual_guest_integer_replies"]=detail["integer_reply_count"]
+            report["guest_gl_error_codes_first_16"]=detail["stock_error_codes_first_16"]
+            report["guest_gl_integer_receipts_first_16"]=detail["integer_replies_first_16"]
+            report.update(skia_observations(lines))
             report["guest_gl_string_receipts"]=detail["stock_gles_string_replies_first_16"]
             report["make_current_read"]=detail["stock_driver_make_current_read"]
             report["guest_gles_observation"]=detail["stock_gles_observation"]

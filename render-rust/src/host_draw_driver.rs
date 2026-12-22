@@ -39,7 +39,7 @@ impl Resources {fn id(&mut self)->R<u32>{
 }}
 pub(crate) struct Driver{
     // Drop Owned first: EGL symbols are still backed by the open libraries.
-    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,es1:bool,pub(crate) es1_egl_error:u32,
+    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,panel:bool,es1:bool,pub(crate) es1_egl_error:u32,
 }
 impl Driver{
     pub(crate) fn open()->R<Self>{
@@ -61,7 +61,7 @@ impl Driver{
                 return Err(fail("requires true non-multisampled RGBA8 backing"));
             }
         }
-        Ok(Self{d,cfg,egl,gl,r:Default::default(),es1:false,es1_egl_error:0})
+        Ok(Self{d,cfg,egl,gl,r:Default::default(),panel:false,es1:false,es1_egl_error:0})
     }
     // Other system loaders may omit ES1. Do not expose its bit without a
     // genuine ES1 context, exact version, and verified readback on this config.
@@ -91,6 +91,36 @@ impl Driver{
         }
         #[cfg(test)] if let Err(e)=&result {eprintln!("Optional driver ES1 proof: {e}");}
         self.reset();self.es1=result.is_ok();self.es1
+    }
+    // Run only on a fresh isolated worker, before a guest has any resources.
+    // A system extension string alone is not a transport capability. Exercise BOTH
+    // sized formats via our own guest-facing name/storage/attach/read operations.
+    pub(crate) fn prove_panel(&mut self)->bool{
+        let pack=|v:&[u32]|v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        self.panel=true;
+        let result=(||->R<()>{
+            let c=self.run(10008,&pack(&[0,0,2]))?;let f=self.run(10010,&pack(&[0,2,2]))?;
+            self.run(10017,&pack(&[w(&c,0),w(&f,0),w(&f,0)]))?;
+            let ext=call!(self.gl,"glGetString",fn(u32)->*const c_char;0x1f03);
+            if ext.is_null()||!unsafe{std::ffi::CStr::from_ptr(ext)}.to_bytes().split(|b|*b==b' ').any(|n|n==b"GL_OES_rgb8_rgba8"){return Err(fail("missing system RGB8/RGBA8 extension"));}
+            for pname in [0x0d33,0x84e8]{let mut n=0;call!(self.gl,"glGetIntegerv",fn(u32,*mut i32)->();pname,&mut n);actual_ok(&self.gl)?;
+                if n<obj::PANEL as i32{return Err(fail("system GLES limits below panel profile"));}}
+            let fbo=self.run(2099,&pack(&[1,4]))?;self.run(2052,&pack(&[obj::FBO,w(&fbo,0)]))?;
+            let rb=self.run(2100,&pack(&[1,4]))?;let rb=w(&rb,0);self.run(2053,&pack(&[0x8d41,rb]))?;
+            for fmt in [0x8051,0x8058]{
+                self.run(2142,&pack(&[0x8d41,fmt,384,384]))?;
+                self.run(2094,&pack(&[obj::FBO,obj::COLOR,0x8d41,rb]))?;
+                if self.run(2062,&pack(&[obj::FBO]))?!=scalar(0x8cd5){return Err(fail("incomplete sized RBO proof"));}
+                for (pn,v) in [(0x8d50,8),(0x8d51,8),(0x8d52,8),(0x8d53,if fmt==0x8058{8}else{0})]{
+                    if self.run(2114,&pack(&[0x8d41,pn,4]))?!=scalar(v){return Err(fail("incorrect component sizes"));}}
+                self.run(2064,&pack(&[0,1f32.to_bits(),0,0]))?;self.run(2063,&pack(&[0x4000]))?;
+                let pixel=self.run(2140,&pack(&[383,383,1,1,obj::RGBA,obj::BYTE,4]))?;
+                if pixel!=[0,255,0,if fmt==0x8058{0}else{255}]{return Err(fail("sized color renderbuffer proof failed"));}
+            }
+            Ok(())
+        })();self.reset();self.panel=result.is_ok();
+        #[cfg(test)]if let Err(e)=&result{eprintln!("Optional panel driver proof unavailable: {e}");}
+        self.panel
     }
     pub(crate) fn config_id(&self)->R<i32>{
         let mut id=0;
@@ -160,6 +190,7 @@ impl Driver{
     }
     fn run(&mut self,op:u32,p:&[u8])->R<Vec<u8>>{
         let a=|i|w(p,i);
+        let side=if self.panel{obj::PANEL}else{obj::SIDE};
         let (egl,gl,d,r)=(&self.egl,&self.gl,&mut self.d,&mut self.r);
         let mut out=Vec::new();
         let z=ptr::null_mut();
@@ -219,7 +250,7 @@ impl Driver{
                 unsafe{f(a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32,a(4),a(5),out.as_mut_ptr().cast());}
             }
             _ if op<10000 && r.api!=2=>return Err(fail("unsupported opcode for this context API")),
-            _ if obj::size(op,p.len()+8).is_some()=>return object_op(gl,r,obj::decode(op,p)?),
+            _ if obj::size(op,p.len()+8).is_some()=>return object_op(gl,r,obj::decode_with_side(op,p,side)?),
             10016 if a(0)==r.surf&&r.attached&&r.dirty&&r.objects.fb==0=>{
                 let mut rgba=vec![0u8;(r.w*r.h*4) as usize];
                 if !r.back.ready(0,0,r.w,r.h){return Err(fail("guest buffer has uninitialized pixels"));}
@@ -240,13 +271,13 @@ impl Driver{
                 call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),&mut value);
                 // Bounded by actual driver and first-party tested transport: one
                 // sampled unit/position input, mat4 VS / four FS vectors, no cubes.
-                out=scalar(value.clamp(0,match a(0){0x8869|0x8b4d|0x8872=>1,0x8dfb|0x8dfd=>4,0x0d33=>obj::SIDE as i32,_=>0}) as u32);
+                out=scalar(value.clamp(0,match a(0){0x8869|0x8b4d|0x8872=>1,0x8dfb|0x8dfd=>4,0x0d33=>side as i32,0x84e8 if self.panel=>side as i32,_=>0}) as u32);
             }
             2111 if p.len()==8=>{
                 // Query only names with known return arity; never let a driver
                 // write guest-selected data length or a vector into a scalar.
                 let count=match a(0){
-                    0x8ca6|0x8069|0x84e0=>1, // guest-name bindings and active texture
+                    0x8ca7 if self.panel=>1,0x8ca6|0x8069|0x84e0=>1, // guest-name bindings and active texture
                     0x0d3a=>2, // maximum viewport dimensions
                     0x0ba2|0x0c10=>4, // viewport / scissor box
                     0x0c11|0x0be2|0x0d05|0x0cf5=>1, // enabled state and pixel alignments
@@ -254,12 +285,12 @@ impl Driver{
                 };
                 if a(1)!=count*4{return Err(fail("wrong integer state output span"));}
                 let mut values=[0i32;4];call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),values.as_mut_ptr());
-                if matches!(a(0),0x8ca6|0x8069){
-                    let (guest,real)=if a(0)==0x8ca6{(r.objects.fb,r.objects.fb_id(r.objects.fb)?)}else{(r.objects.tex,r.objects.tex_id(r.objects.tex)?)};
+                if matches!(a(0),0x8ca6|0x8069|0x8ca7){
+                    let (guest,real)=if a(0)==0x8ca6{(r.objects.fb,r.objects.fb_id(r.objects.fb)?)}else if a(0)==0x8ca7{(r.objects.rb,r.objects.rb_id(r.objects.rb)?)}else{(r.objects.tex,r.objects.tex_id(r.objects.tex)?)};
                     if values[0] as u32!=real{return Err(fail("driver and guest object binding diverged"));}
                     values[0]=guest as i32;
                 }
-                for &v in &values[..count as usize]{let n=if a(0)==0x0d3a{v.clamp(0,64)}else{v};out.extend(n.to_le_bytes());}
+                for &v in &values[..count as usize]{let n=if a(0)==0x0d3a{v.clamp(0,side as i32)}else{v};out.extend(n.to_le_bytes());}
             }
             2117 if p.len()==16 && matches!(a(0),0x8b30|0x8b31) && (0x8df0..=0x8df5).contains(&a(1)) && a(2)==8 && a(3)==4=>{
                 // Fixed QPR2 spans: two GLint range entries then one precision.
@@ -274,6 +305,8 @@ impl Driver{
                     0x1f02 if r.api==1=>{let f=legacy_symbol!(egl,"glGetString",fn(u32)->*const c_char);
                         let v=unsafe{text(f(name))?};if !v.starts_with("OpenGL ES-CM 1.")&&!v.starts_with("OpenGL ES 1."){return Err(fail("bad current ES1 version"));}v}
                     0x1f02|0x8b8c if r.api==2=>version_ceiling(gl,&mut r.compiler,name)?,
+                    // QPR2 egl.cpp:getExtStringArray commits tokens only on a trailing space.
+                    0x1f03 if r.api==2&&self.panel=>"GL_OES_rgb8_rgba8 ".to_owned(),
                     // Host-only extension entry points are deliberately not exposed.
                     _=>String::new(),
                 };
@@ -305,7 +338,7 @@ impl Driver{
                 // No capability or extension is implied merely by parsing it.
                 if op==2090{call!(gl,"glEnable",fn(u32)->();a(0));}else{call!(gl,"glDisable",fn(u32)->();a(0));}
             }
-            2144|2189 if a(2)<=64 && a(3)<=64 && (-128..=128).contains(&(a(0) as i32)) && (-128..=128).contains(&(a(1) as i32))=>{
+            2144|2189 if a(2)<=side && a(3)<=side && (-(2*side as i32)..=2*side as i32).contains(&(a(0) as i32)) && (-(2*side as i32)..=2*side as i32).contains(&(a(1) as i32))=>{
                 if op==2144{call!(gl,"glScissor",fn(i32,i32,i32,i32)->();a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32);}
                 else{call!(gl,"glViewport",fn(i32,i32,i32,i32)->();a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32);}
             }

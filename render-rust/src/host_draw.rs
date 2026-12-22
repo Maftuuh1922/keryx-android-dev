@@ -3,7 +3,7 @@
 use crate::{bootstrap::PipeId, fixture_gl::Progress, invalid};
 use std::{io::{self,Result},sync::mpsc::{self,SyncSender},thread::JoinHandle};
 type Answer=Result<(Vec<u8>,Progress)>;
-enum Command { Packet(PipeId,u32,Vec<u8>,SyncSender<Answer>),Surface(PipeId,u32,Option<(u32,u32)>,SyncSender<Result<Vec<u8>>>),Close(PipeId),Stop }
+enum Command { ProvePanel(SyncSender<bool>),Packet(PipeId,u32,Vec<u8>,SyncSender<Answer>),Surface(PipeId,u32,Option<(u32,u32)>,SyncSender<Result<Vec<u8>>>),Close(PipeId),Stop }
 pub(crate) struct Lane{pub(crate) es1:bool,pub(crate) es1_egl_error:u32,tx:SyncSender<Command>,worker:Option<JoinHandle<()>>}
 impl Lane {
     pub(crate) fn new()->Result<Self>{Self::for_config(None)}
@@ -20,6 +20,7 @@ impl Lane {
                 if ready.send(Ok((es1,driver.es1_egl_error))).is_err(){return;}
                 let mut owner=None;
                 while let Ok(c)=rx.recv(){ match c {
+                    Command::ProvePanel(reply)=>{let _=reply.send(owner.is_none()&&driver.prove_panel());}
                     Command::Packet(id,op,body,ret)=>{
                         if owner.is_some_and(|o|o!=id){let _=ret.send(Err(invalid("another render pipe owns this driver lane")));continue;}
                         owner=Some(id);
@@ -42,6 +43,10 @@ impl Lane {
         let (tx,rx)=mpsc::sync_channel(1);
         self.tx.send(Command::Packet(id,op,p.to_vec(),tx)).map_err(|_|invalid("host draw worker unavailable"))?;
         rx.recv().map_err(|_|invalid("host draw worker failed"))?
+    }
+    pub(crate) fn panel_profile(&self)->bool{
+        let(tx,rx)=mpsc::sync_channel(1);
+        self.tx.send(Command::ProvePanel(tx)).is_ok()&&rx.recv().unwrap_or(false)
     }
     pub(crate) fn surface(&self,id:PipeId,surf:u32,dimensions:Option<(u32,u32)>)->Result<Vec<u8>>{
         let(tx,rx)=mpsc::sync_channel(1);

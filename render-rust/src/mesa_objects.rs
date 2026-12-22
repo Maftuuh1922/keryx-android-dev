@@ -36,11 +36,23 @@ impl Coverage{
 }
 type Storage=std::rc::Rc<std::cell::RefCell<Coverage>>;
 struct Tex{native:u32,storage:Storage,created:bool}
-struct Fb{native:u32,color:Option<(u32,Storage)>}
+struct Fb{native:u32,color:Option<(u32,Storage)>,depth:Option<(u32,Storage)>,stencil:Option<(u32,Storage)>}
 #[derive(Default)]struct Objects{
-    textures:BTreeMap<u32,Tex>,fbos:BTreeMap<u32,Fb>,tex:u32,fb:u32,
+    buffers:BTreeMap<u32,Tex>,rb:u32,textures:BTreeMap<u32,Tex>,fbos:BTreeMap<u32,Fb>,tex:u32,fb:u32,
 }
 impl Objects{
+    fn rb_id(&self,name:u32)->R<u32>{
+        if name==0{Ok(0)}else{self.buffers.get(&name).map(|t|t.native).ok_or_else(||fail("unowned renderbuffer name"))}
+    }
+    // Count each distinct live physical store once, including deleted names
+    // still retained by an unbound FBO. Charge four bytes/pixel conservatively.
+    fn check_budget(&self,replaced:&Storage,w:u32,h:u32)->R<()>{
+        let mut seen=BTreeSet::new();let mut bytes=u64::from(w)*u64::from(h)*4;
+        let mut count=|s:&Storage|{let addr=std::rc::Rc::as_ptr(s);if !std::rc::Rc::ptr_eq(replaced,s)&&seen.insert(addr){let(w,h)=s.borrow().dim;bytes+=u64::from(w)*u64::from(h)*4;}};
+        for obj in self.textures.values().chain(self.buffers.values()){count(&obj.storage);}
+        for f in self.fbos.values(){for a in [&f.color,&f.depth,&f.stencil].into_iter().flatten(){count(&a.1);}}
+        if bytes>16*1024*1024{Err(fail("per-context GPU object budget"))}else{Ok(())}
+    }
     fn tex_id(&self,name:u32)->R<u32>{
         if name==0{Ok(0)}else{self.textures.get(&name).map(|t|t.native).ok_or_else(||fail("unowned texture name"))}
     }
@@ -60,18 +72,20 @@ fn object_op(gl:&Lib,r:&mut Resources,c:Obj<'_>)->R<Vec<u8>>{
     let mut out=Vec::new();let o=&mut r.objects;
     match c{
         Obj::Gen(k,n)=>{
-            let live=if k==Kind::Texture{o.textures.len()}else{o.fbos.len()};
+            let live=match k{Kind::Texture=>o.textures.len(),Kind::Renderbuffer=>o.buffers.len(),Kind::Framebuffer=>o.fbos.len()};
             if live+n>obj::NAMES{return Err(fail("guest name quota exceeded"));}
             let end=r.next.checked_add(n as u32).ok_or_else(||fail("guest name exhaustion"))?;
             let mut ids=[0u32;obj::NAMES];
             if k==Kind::Texture{call!(gl,"glGenTextures",fn(i32,*mut u32)->();n as i32,ids.as_mut_ptr());}
+            else if k==Kind::Renderbuffer{call!(gl,"glGenRenderbuffers",fn(i32,*mut u32)->();n as i32,ids.as_mut_ptr());}
             else{call!(gl,"glGenFramebuffers",fn(i32,*mut u32)->();n as i32,ids.as_mut_ptr());}
             actual_ok(gl)?;
             for &native in &ids[..n]{
                 if native==0{return Err(fail("Mesa returned zero generated name"));}
                 r.next+=1;let guest=r.next;
                 if k==Kind::Texture{o.textures.insert(guest,Tex{native,storage:Default::default(),created:false});}
-                else{o.fbos.insert(guest,Fb{native,color:None});}
+                else if k==Kind::Renderbuffer{o.buffers.insert(guest,Tex{native,storage:Default::default(),created:false});}
+                else{o.fbos.insert(guest,Fb{native,color:None,depth:None,stencil:None});}
                 out.extend(guest.to_le_bytes());
             }
             debug_assert_eq!(r.next,end);
@@ -86,6 +100,12 @@ fn object_op(gl:&Lib,r:&mut Resources,c:Obj<'_>)->R<Vec<u8>>{
                         if let Some(f)=o.fbos.get_mut(&o.fb){
                             if f.color.as_ref().is_some_and(|(n,_)|*n==name){f.color=None;}
                         }
+                    }
+                }else if k==Kind::Renderbuffer{
+                    if let Some(b)=o.buffers.get(&name){
+                        call!(gl,"glDeleteRenderbuffers",fn(i32,*const u32)->();1,&b.native);actual_ok(gl)?;
+                        o.buffers.remove(&name);if o.rb==name{o.rb=0;}
+                        if let Some(f)=o.fbos.get_mut(&o.fb){for a in [&mut f.color,&mut f.depth,&mut f.stencil]{if a.as_ref().is_some_and(|(i,_)|*i==name){*a=None;}}}
                     }
                 }else if let Some(f)=o.fbos.get(&name){
                     call!(gl,"glDeleteFramebuffers",fn(i32,*const u32)->();1,&f.native);
@@ -102,12 +122,38 @@ fn object_op(gl:&Lib,r:&mut Resources,c:Obj<'_>)->R<Vec<u8>>{
         Obj::Bind(Kind::Framebuffer,name)=>{
             let id=o.fb_id(name)?;call!(gl,"glBindFramebuffer",fn(u32,u32)->();FBO,id);actual_ok(gl)?;o.fb=name;
         }
+        Obj::Bind(Kind::Renderbuffer,name)=>{
+            let id=o.rb_id(name)?;call!(gl,"glBindRenderbuffer",fn(u32,u32)->();0x8d41,id);actual_ok(gl)?;
+            o.rb=name;if let Some(b)=o.buffers.get_mut(&name){b.created=true;}
+        }
+        Obj::IsRb(name)=>{
+            let v=if let Some(b)=o.buffers.get(&name){call!(gl,"glIsRenderbuffer",fn(u32)->u8;b.native)}else{0};
+            actual_ok(gl)?;out.push(v);
+        }
+        Obj::RbStorage(fmt,w,h)=>{
+            let b=o.buffers.get(&o.rb).ok_or_else(||fail("requires bound renderbuffer"))?;
+            o.check_budget(&b.storage,w,h)?;
+            call!(gl,"glRenderbufferStorage",fn(u32,u32,i32,i32)->();0x8d41,fmt,w as i32,h as i32);actual_ok(gl)?;
+            b.storage.borrow_mut().alloc((w,h),false);
+        }
+        Obj::RbQuery(pname)=>{
+            if o.rb==0{return Err(fail("requires bound renderbuffer for query"));}
+            let mut v=0i32;call!(gl,"glGetRenderbufferParameteriv",fn(u32,u32,*mut i32)->();0x8d41,pname,&mut v);
+            actual_ok(gl)?;out.extend(v.to_le_bytes());
+        }
+        Obj::RbAttach(at,name)=>{
+            let native=o.rb_id(name)?;let storage=o.buffers.get(&name).map(|b|(name,b.storage.clone()));
+            if name!=0&&!o.buffers[&name].created{return Err(fail("unbound renderbuffer name"));}
+            let f=o.fbos.get_mut(&o.fb).ok_or_else(||fail("cannot edit default framebuffer"))?;
+            call!(gl,"glFramebufferRenderbuffer",fn(u32,u32,u32,u32)->();FBO,at,0x8d41,native);
+            actual_ok(gl)?;match at{COLOR=>f.color=storage,0x8d00=>f.depth=storage,0x8d20=>f.stencil=storage,_=>unreachable!()}
+        }
         Obj::Parameter(n,v)=>{
             if o.tex==0{return Err(fail("requires bound owned texture"));}
             call!(gl,"glTexParameteri",fn(u32,u32,i32)->();TEX,n,v as i32);actual_ok(gl)?;
         }
         Obj::Image(w,h,bytes)=>{
-            let t=o.textures.get_mut(&o.tex).ok_or_else(||fail("requires bound owned texture"))?;
+            let t=o.textures.get(&o.tex).ok_or_else(||fail("requires bound owned texture"))?;o.check_budget(&t.storage,w,h)?;
             let src=bytes.map_or(ptr::null(),|s|s.as_ptr().cast());
             call!(gl,"glTexImage2D",fn(u32,i32,i32,i32,i32,i32,u32,u32,*const c_void)->();TEX,0,RGBA as i32,w as i32,h as i32,0,RGBA,BYTE,src);
             actual_ok(gl)?;t.storage.borrow_mut().alloc((w,h),bytes.is_some());
