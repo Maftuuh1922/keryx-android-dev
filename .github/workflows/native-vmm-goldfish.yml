@@ -93,7 +93,7 @@ jobs:
           printf 'positive_exit_status=%s\nholdout_exit_status=%s\n' "$positive" "$holdout" > "$evidence/exit-status.txt"
           good="$evidence/goldfish-positive.log"
           bad="$evidence/goldfish-holdout.log"
-          bind='Goldfish fixture COM1: GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe'
+          bind='Goldfish fixture PIO: GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe'
           wire='Goldfish pipe transport evidence: driver 4 -> device 2; exact request and 29 reply bytes; IRQ serviced'
           if [[ "$positive" != 0 || "$holdout" != 1 ]] \
              || ! grep -Fxq "$bind" "$good" || ! grep -Fxq "$bind" "$bad" \
@@ -111,7 +111,7 @@ jobs:
             done
             exit 1
           fi
-          grep -E '^(Goldfish fixture COM1: GOLDFISH_FIXTURE_DRIVER=|Goldfish pipe (transport evidence|guest receipt):)' "$good" "$bad"
+          grep -E '^(Goldfish fixture PIO: GOLDFISH_FIXTURE_DRIVER=|Goldfish pipe (transport evidence|guest receipt):)' "$good" "$bad"
           {
             echo '### Native Goldfish ACPI discovery and real Linux driver pipe verified'
             echo 'A minimal Linux guest used the exact SDK kernel/module pair. It discovered GFSH0003, bound its stock Goldfish driver, performed the version 4→2 exchange, and consumed a bounded test-only reply through the real blocking read/IRQ path.'

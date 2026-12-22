@@ -102,6 +102,8 @@ int main(void) {
     int fd = open_misc();
     dprintf(STDERR_FILENO, "GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe\n");
     if (ioperm(0xe9, 1, 1)) fail("pio-permission");
+    const char driver_receipt[] = "NATIVE_GOLDFISH_DRIVER=1\n";
+    for (size_t i = 0; i < sizeof(driver_receipt)-1; ++i) outb((uint8_t)driver_receipt[i], 0xe9);
     const char request[] = "NATIVE_GOLDFISH_PIPE_REQ=1\n";
     const char expected[] = "NATIVE_GOLDFISH_PIPE_REPLY=1\n";
     const char holdout[] = "NATIVE_GOLDFISH_PIPE_REPLY=0\n";

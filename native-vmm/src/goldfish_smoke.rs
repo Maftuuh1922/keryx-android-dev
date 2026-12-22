@@ -10,6 +10,7 @@ const REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=1\n";
 const HOLDOUT_REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=0\n";
 const RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE=1";
 const HOLDOUT_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE_HOLDOUT=1";
+const DRIVER_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_DRIVER=1";
 
 struct GuestRam<'a>(&'a mut Mapping);
 impl goldfish_pipe::GuestMemory for GuestRam<'_> {
@@ -50,6 +51,7 @@ pub struct Run {
     proof_len: usize,
     bad_line: bool,
     receipt: Option<bool>,
+    driver_seen: bool,
 }
 
 impl Run {
@@ -58,7 +60,7 @@ impl Run {
             device: goldfish_pipe::Device::default(),
             pm: goldfish_acpi::Pm1::default(),
             holdout, requested:0, sent:false, irq_level:false, irq_succeeded:false, negotiated:false,
-            channel:None, proof:[0;32], proof_len:0, bad_line:false, receipt:None,
+            channel:None, proof:[0;32], proof_len:0, bad_line:false, receipt:None, driver_seen:false,
         }
     }
 
@@ -74,6 +76,14 @@ impl Run {
         if byte==b'\n' {
             let n=std::mem::take(&mut self.proof_len);
             if !std::mem::take(&mut self.bad_line) {
+                if &self.proof[..n]==DRIVER_RECEIPT {
+                    if self.driver_seen || self.receipt.is_some() {
+                        return Err(invalid("unexpected duplicate or late Goldfish driver receipt"));
+                    }
+                    self.driver_seen=true;
+                    eprintln!("Goldfish fixture PIO: GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe");
+                    return Ok(());
+                }
                 let holdout=match &self.proof[..n] {
                     RECEIPT=>false,
                     HOLDOUT_RECEIPT=>true,
@@ -151,7 +161,7 @@ impl Run {
     }
 
     fn evidence_complete(&self, progress:Option<goldfish_pipe::Progress>)->bool {
-        self.negotiated && self.requested==REQUEST.len() && self.sent && self.irq_succeeded
+        self.driver_seen && self.negotiated && self.requested==REQUEST.len() && self.sent && self.irq_succeeded
             && progress.is_some_and(|p|
                 p.waited_after_empty_read && p.read_wake_signals!=0 && p.bytes_read==REPLY.len() as u64)
     }
@@ -210,5 +220,15 @@ mod tests {
         let changed:Vec<_>=REPLY.iter().zip(HOLDOUT_REPLY).enumerate()
             .filter(|(_, (a,b))| a!=b).collect();
         assert_eq!(changed, [(27, (&b'1',&b'0'))]);
+    }
+
+    #[test]
+    fn driver_receipt_requires_its_exact_separate_pio_line() {
+        let mut run=Run::new(false);
+        run.out_port(DEBUG_PORT,1,b"xNATIVE_GOLDFISH_DRIVER=1\n").unwrap();
+        assert!(!run.driver_seen);
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_DRIVER=1\n").unwrap();
+        assert!(run.driver_seen);
+        assert!(run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_DRIVER=1\n").is_err());
     }
 }
