@@ -461,3 +461,29 @@ real driver version and config-count/config-table bytes. The separate
 host test compares actual driver-rendered pbuffer bytes against an
 independent oracle. This is the next step toward guest EGL resources
 and SurfaceFlinger, not a stock Android screenshot.
+
+The [real system-driver host CI](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50965027504)
+passed with Mesa EGL 1.5 (llvmpipe software driver on the CI host):
+two genuine pbuffer frames matched independent GLES shader draws, and
+a hidden provider failed closed. The [stock Android host-EGL exchange
+gate](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50965027350)
+then passed on the original Android 17 AOSP guest. The guest consumed
+the actual system driver version and full offscreen config table after
+live Goldfish process binding; first/second init, encrypted userdata
+mount, GPU control and unchanged stock SHA were also verified. This
+establishes real driver metadata at the guest wire boundary, not a
+stock Android window/context, full shader dispatch, Home, or physical
+GPU acceleration.
+
+### Positive guest-driven system-driver draw
+
+The next isolated `goldfish-host-draw-smoke` fixture routes actual
+RenderControl resource lifetime and GLES shader/program/vertex commands
+from a Linux KVM guest through a first-party Rust adapter into a real
+system EGL pbuffer context. It must verify real compilation, linking,
+clear/draw and driver readback, rather than using the previous software
+fixture as a substitute for system-driver rendering. The independent
+8×6 triangle oracle checks all 192 RGBA bytes for two positive patterns
+and rejects the deliberate one-byte wrong expectation after genuine
+readback. This is a separate experimental driver-backed route, not
+an external emulator and not a claim of stock Android Home.

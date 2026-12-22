@@ -1,0 +1,210 @@
+// Included inside the system EGL FFI boundary. Only the worker thread owns
+// these driver objects. No guest pointers ever become host pointers.
+use super::*;
+use crate::{fixture_gl::Progress,fixture_triangle::driver_source_allowed};
+use std::collections::{BTreeMap,BTreeSet};
+type R<T>=io::Result<T>;
+fn w(p:&[u8],i:usize)->u32 {u32::from_le_bytes(p[4*i..4*i+4].try_into().unwrap())}
+fn scalar(v:u32)->Vec<u8>{v.to_le_bytes().to_vec()}
+fn sizes(w:u32,h:u32)->bool{(1..=64).contains(&w)&&(1..=64).contains(&h)}
+fn named(p:&[u8],word:usize)->R<&CStr>{
+    let n=w(p,word) as usize;let data=&p[(word+1)*4..];
+    if !(2..=24).contains(&n)||n!=data.len()||!data[..n-1].iter().all(|c|c.is_ascii_alphanumeric()||*c==b'_'){return Err(fail("unsupported attribute name"));}
+    CStr::from_bytes_with_nul(data).map_err(|_|fail("attribute name needs one terminal NUL"))
+}
+
+macro_rules! call{
+    ($lib:expr,$n:literal,fn($($t:ty),*)->$o:ty; $($x:expr),*)=>{{
+        let f=symbol!($lib,$n,fn($($t),*)->$o); unsafe{f($($x),*)}
+    }}
+}
+#[derive(Default)]
+struct Resources{
+    ctx:u32,surf:u32,buf:u32,w:u32,h:u32,bw:u32,bh:u32,attached:bool,current:bool,
+    next:u32,dirty:bool,flushed:Option<Vec<u8>>,shaders:BTreeMap<u32,u32>,programs:BTreeSet<u32>,
+    program:u32,vbo:u32,enabled:bool,vertices:bool, progress:Progress,
+}
+impl Resources {fn id(&mut self)->R<u32>{
+    self.next=self.next.checked_add(1).ok_or_else(||fail("guest handle exhaustion"))?;Ok(self.next)
+}}
+pub(crate) struct Driver{
+    // Drop Owned first: EGL symbols are still backed by the open libraries.
+    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,
+}
+impl Driver{
+    pub(crate) fn open()->R<Self>{
+        let egl=Lib::open(b"libEGL.so.1\0")?;let gl=Lib::open(b"libGLESv2.so.2\0")?;
+        let disp=call!(egl,"eglGetPlatformDisplay",fn(u32,P,*const isize)->P;0x31dd,ptr::null_mut(),ptr::null());
+        if disp.is_null(){return Err(fail("no surfaceless display"));}
+        let mut d=Owned{display:disp,surface:ptr::null_mut(),context:ptr::null_mut(),initialized:false,
+            term:symbol!(egl,"eglTerminate",fn(P)->B),unbind:symbol!(egl,"eglMakeCurrent",fn(P,P,P,P)->B),
+            del_surface:symbol!(egl,"eglDestroySurface",fn(P,P)->B),del_context:symbol!(egl,"eglDestroyContext",fn(P,P)->B)};
+        let init=symbol!(egl,"eglInitialize",fn(P,*mut i32,*mut i32)->B);
+        unsafe{initialize_display(disp,init,&mut 0,&mut 0)?;} d.initialized=true;
+        if call!(egl,"eglBindAPI",fn(u32)->B;0x30a0)==0{return Err(fail("GLES API unavailable"));}
+        let desired=[0x3033,1,0x3040,4,0x3024,8,0x3023,8,0x3022,8,0x3021,8,END];
+        let(mut cfg,mut n)=(ptr::null_mut(),0);
+        if call!(egl,"eglChooseConfig",fn(P,*const i32,*mut P,i32,*mut i32)->B;disp,desired.as_ptr(),&mut cfg,1,&mut n)==0 || n!=1 || cfg.is_null(){return Err(fail("no GLES2 pbuffer config"));}
+        for attr in [0x3021,0x3022,0x3023,0x3024,0x3031]{
+            let mut v=0;
+            if call!(egl,"eglGetConfigAttrib",fn(P,P,i32,*mut i32)->B;disp,cfg,attr,&mut v)==0 || v!=if attr==0x3031 {0}else{8} {
+                return Err(fail("requires true non-multisampled RGBA8 backing"));
+            }
+        }
+        Ok(Self{d,cfg,egl,gl,r:Default::default()})
+    }
+    pub(crate) fn reset(&mut self){
+        let z=ptr::null_mut();
+        unsafe{
+            (self.d.unbind)(self.d.display,z,z,z);
+            if !self.d.surface.is_null(){(self.d.del_surface)(self.d.display,self.d.surface);self.d.surface=z;}
+            if !self.d.context.is_null(){(self.d.del_context)(self.d.display,self.d.context);self.d.context=z;}
+        }
+        self.r=Default::default();
+    }
+    pub(crate) fn execute(&mut self,op:u32,p:&[u8])->R<(Vec<u8>,Progress)>{
+        let answer=self.run(op,p)?;
+        Ok((answer,self.r.progress))
+    }
+    fn run(&mut self,op:u32,p:&[u8])->R<Vec<u8>>{
+        let a=|i|w(p,i);
+        let (egl,gl,d,r)=(&self.egl,&self.gl,&mut self.d,&mut self.r);
+        let mut out=Vec::new();
+        let z=ptr::null_mut();
+        match op{
+            10008 if r.ctx==0 && a(0)==0 && a(1)==0 && a(2)==2=>{
+                let attrs=[0x3098,2,END]; let ctx=call!(egl,"eglCreateContext",fn(P,P,P,*const i32)->P;d.display,self.cfg,z,attrs.as_ptr());
+                if ctx.is_null(){return Err(fail("actual guest EGL context creation failed"));}
+                d.context=ctx;r.ctx=r.id()?;return Ok(scalar(r.ctx));
+            }
+            10010 if r.surf==0 && a(0)==0 && sizes(a(1),a(2))=>{
+                let attrs=[0x3057,a(1) as i32,0x3056,a(2) as i32,END];
+                let surf=call!(egl,"eglCreatePbufferSurface",fn(P,P,*const i32)->P;d.display,self.cfg,attrs.as_ptr());
+                if surf.is_null(){return Err(fail("actual guest pbuffer creation failed"));}
+                d.surface=surf;r.surf=r.id()?;r.w=a(1);r.h=a(2);return Ok(scalar(r.surf));
+            }
+            10012 if r.buf==0 && sizes(a(0),a(1)) && matches!(a(2),0x1908|0x8058)=>{
+                r.bw=a(0);r.bh=a(1);r.buf=r.id()?;return Ok(scalar(r.buf));
+            }
+            10015 if r.surf!=0 && a(0)==r.surf && r.buf!=0 && a(1)==r.buf && r.w==r.bw&&r.h==r.bh=>{
+                r.attached=true;return Ok(out);
+            }
+            10017 if p==[0;12]=>{
+                if unsafe{(d.unbind)(d.display,z,z,z)}==0{return Err(fail("egl unbind failed"));}
+                r.current=false;return Ok(scalar(1));
+            }
+            10017 if r.ctx!=0 && r.surf!=0 && a(0)==r.ctx && a(1)==r.surf && a(2)==r.surf=>{
+                if unsafe{(d.unbind)(d.display,d.surface,d.surface,d.context)}==0{return Err(fail("eglMakeCurrent failed"));}
+                r.current=true;return Ok(scalar(1));
+            }
+            10009 if !r.current && r.ctx!=0 && a(0)==r.ctx=>{
+                if unsafe{(d.del_context)(d.display,d.context)}==0{return Err(fail("eglDestroyContext failed"));}
+                d.context=z;r.ctx=0;r.program=0;r.vbo=0;r.vertices=false;r.enabled=false;r.shaders.clear();r.programs.clear();return Ok(out);
+            }
+            10011 if !r.current && r.surf!=0 && a(0)==r.surf=>{
+                if unsafe{(d.del_surface)(d.display,d.surface)}==0{return Err(fail("eglDestroySurface failed"));}
+                d.surface=z;r.surf=0;r.dirty=false;r.attached=false;return Ok(out);
+            }
+            10014 if !r.attached && r.buf!=0 && a(0)==r.buf=>{r.flushed=None;r.buf=0;return Ok(out);}
+            10023 if r.buf!=0&&a(0)==r.buf&&a(5)==0x1908&&a(6)==0x1401=>{
+                let (x,y,w,h)=(a(1),a(2),a(3),a(4));
+                if !sizes(w,h)||x.checked_add(w).map_or(true,|e|e>r.bw)||y.checked_add(h).map_or(true,|e|e>r.bh)||a(7)!=4*w*h{return Err(fail("driver color buffer read bounds"));}
+                let bytes=r.flushed.as_ref().ok_or_else(||fail("guest needs actual flushed color data"))?;
+                for row in y..y+h{let begin=(4*(row*r.bw+x)) as usize;out.extend(&bytes[begin..begin+4*w as usize]);}
+                r.progress.readbacks+=1;return Ok(out);
+            }
+            _ if !r.current=>return Err(fail("driver command needs current guest context")),
+            10016 if a(0)==r.surf&&r.attached&&r.dirty=>{
+                let mut rgba=vec![0u8;(r.w*r.h*4) as usize];
+                call!(gl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->();0,0,r.w as i32,r.h as i32,0x1908,0x1401,rgba.as_mut_ptr().cast());
+                r.progress.driver_readback_bytes+=rgba.len() as u32;
+                r.flushed=Some(rgba);r.dirty=false;r.progress.flushes+=1;out=scalar(0);
+            }
+            2064=>{
+                let c=[0,1,2,3].map(|i|f32::from_bits(a(i)));
+                if !c.iter().all(|x|x.is_finite()){return Err(fail("nonfinite clear color"));}
+                call!(gl,"glClearColor",fn(f32,f32,f32,f32)->();c[0],c[1],c[2],c[3]);
+            }
+            2063 if a(0)==0x4000=>{
+                call!(gl,"glClear",fn(u32)->();0x4000);r.dirty=true;r.progress.clears+=1;r.progress.driver_clears+=1;
+            }
+            2086|2090 if a(0)==0x0c11=>{
+                if op==2090{call!(gl,"glEnable",fn(u32)->();a(0));}else{call!(gl,"glDisable",fn(u32)->();a(0));}
+            }
+            2144|2189 if a(2)<=64 && a(3)<=64 && (-128..=128).contains(&(a(0) as i32)) && (-128..=128).contains(&(a(1) as i32))=>{
+                if op==2144{call!(gl,"glScissor",fn(i32,i32,i32,i32)->();a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32);}
+                else{call!(gl,"glViewport",fn(i32,i32,i32,i32)->();a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32);}
+            }
+            2074 if matches!(a(0),0x8b31|0x8b30)&&r.shaders.len()<8=>{
+                let id=call!(gl,"glCreateShader",fn(u32)->u32;a(0));if id==0{return Err(fail("glCreateShader failed"));}
+                r.shaders.insert(id,a(0));out=scalar(id);
+            }
+            2254 if r.shaders.contains_key(&a(0))=>{
+                let n=a(1) as usize;
+                if !(2..=256).contains(&n)||p.len()!=12+n || u32::from_le_bytes(p[8+n..].try_into().unwrap()) as usize!=n
+                    || !driver_source_allowed(r.shaders[&a(0)],&p[8..8+n]) {return Err(fail("outside bounded guest shader grammar"));}
+                let src=p[8..8+n].as_ptr().cast();let len=n as i32-1;
+                call!(gl,"glShaderSource",fn(u32,i32,*const *const c_char,*const i32)->();a(0),1,&src,&len);
+            }
+            2068 if r.shaders.contains_key(&a(0))=>{
+                call!(gl,"glCompileShader",fn(u32)->();a(0));
+                let mut status=0;call!(gl,"glGetShaderiv",fn(u32,u32,*mut i32)->();a(0),0x8b81,&mut status);
+                if status!=0{r.progress.compiled_shaders+=1;}
+            }
+            2115 if a(1)==0x8b81&&a(2)==4&&r.shaders.contains_key(&a(0))=>{
+                let mut status=0;call!(gl,"glGetShaderiv",fn(u32,u32,*mut i32)->();a(0),a(1),&mut status);out=scalar(status as u32);
+            }
+            2073 if r.programs.len()<4=>{
+                let id=call!(gl,"glCreateProgram",fn()->u32;);if id==0{return Err(fail("glCreateProgram failed"));}
+                r.programs.insert(id);out=scalar(id);
+            }
+            2049 if r.programs.contains(&a(0))&&r.shaders.contains_key(&a(1))=>{
+                call!(gl,"glAttachShader",fn(u32,u32)->();a(0),a(1));
+            }
+            2050 if r.programs.contains(&a(0))&&a(1)==0=>{
+                let name=named(p,2)?;call!(gl,"glBindAttribLocation",fn(u32,u32,*const c_char)->();a(0),0,name.as_ptr());
+            }
+            2137 if r.programs.contains(&a(0))=>{
+                call!(gl,"glLinkProgram",fn(u32)->();a(0));
+                let mut status=0;call!(gl,"glGetProgramiv",fn(u32,u32,*mut i32)->();a(0),0x8b82,&mut status);
+                if status!=0{r.progress.linked_programs+=1;}
+            }
+            2112 if r.programs.contains(&a(0))&&a(1)==0x8b82&&a(2)==4=>{
+                let mut status=0;call!(gl,"glGetProgramiv",fn(u32,u32,*mut i32)->();a(0),a(1),&mut status);out=scalar(status as u32);
+            }
+            2105 if r.programs.contains(&a(0))=>{
+                let name=named(p,1)?;out=scalar(call!(gl,"glGetAttribLocation",fn(u32,*const c_char)->i32;a(0),name.as_ptr()) as u32);
+            }
+            2178 if a(0)==0||r.programs.contains(&a(0))=>{
+                call!(gl,"glUseProgram",fn(u32)->();a(0));r.program=a(0);
+            }
+            2087|2091 if a(0)==0=>{
+                r.enabled=op==2091;
+                if r.enabled{call!(gl,"glEnableVertexAttribArray",fn(u32)->();0);}else{call!(gl,"glDisableVertexAttribArray",fn(u32)->();0);}
+            }
+            2249 if p.len()==49 && a(0)==0 && a(1)==2 && a(2)==0x1406 && p[12]==0=>{
+                let packed=|off:usize|u32::from_le_bytes(p[off..off+4].try_into().unwrap());
+                if packed(13)!=0||packed(17)!=24||packed(45)!=24{return Err(fail("vertex buffer length/stride mismatch"));}
+                let v=[21,25,29,33,37,41].map(|off|f32::from_bits(packed(off)));
+                if !v.iter().all(|x|(-1.0..=1.0).contains(x)){return Err(fail("out of range guest vertex"));}
+                if r.vbo==0{call!(gl,"glGenBuffers",fn(i32,*mut u32)->();1,&mut r.vbo);}
+                if r.vbo==0{return Err(fail("missing host vertex buffer"));}
+                call!(gl,"glBindBuffer",fn(u32,u32)->();0x8892,r.vbo);
+                call!(gl,"glBufferData",fn(u32,isize,*const c_void,u32)->();0x8892,24,v.as_ptr().cast(),0x88e4);
+                // Offset zero in an actual host VBO, never an address from guest.
+                call!(gl,"glVertexAttribPointer",fn(u32,i32,u32,u8,i32,*const c_void)->();0,2,0x1406,0,0,ptr::null());
+                r.vertices=true;
+            }
+            2088 if a(0)==4 && a(1)==0 && a(2)==3 && r.enabled&&r.vertices&&r.program!=0=>{
+                call!(gl,"glDrawArrays",fn(u32,i32,i32)->();4,0,3);
+                r.dirty=true;r.progress.draws+=1;r.progress.driver_draws+=1;
+            }
+            2078 if a(0)!=r.program&&r.programs.remove(&a(0))=>{call!(gl,"glDeleteProgram",fn(u32)->();a(0));}
+            2080 if r.shaders.remove(&a(0)).is_some()=>{call!(gl,"glDeleteShader",fn(u32)->();a(0));}
+            _=>return Err(fail("unsupported guest driver command or invalid resource binding")),
+        }
+        let err=call!(gl,"glGetError",fn()->u32;);
+        if err!=0{return Err(fail(&format!("GLES operation {op} failed with {err:#x}")));}
+        Ok(out)
+    }
+}

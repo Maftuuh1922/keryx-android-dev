@@ -66,7 +66,7 @@ impl HostEgl {
 // in-bounds stack buffers; no foreign pointers or function pointers escape.
 #[cfg(target_os="linux")]
 #[allow(unsafe_code)]
-mod ffi {
+pub(crate) mod ffi {
     use super::{HostEgl,ATTRIBUTES,io};
     use std::{ffi::{c_char,c_void,CStr},ptr};
     type P=*mut c_void;
@@ -94,6 +94,21 @@ mod ffi {
             unsafe{std::mem::transmute::<P,unsafe extern "C" fn($($arg),*)->$out>(p)}
         }};
     }
+    // Multiple opt-in clients can receive the same process-wide EGLDisplay.
+    // EGL is not reference-counted for callers; do not terminate live peers.
+    static DISPLAYS:std::sync::Mutex<std::collections::BTreeMap<usize,usize>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    unsafe fn initialize_display(d:P,init:unsafe extern "C" fn(P,*mut i32,*mut i32)->B,maj:&mut i32,min:&mut i32)->io::Result<()>{
+        let mut users=DISPLAYS.lock().map_err(|_|fail("display registry unavailable"))?;
+        if init(d,maj,min)==0{return Err(fail("eglInitialize failed"));}
+        *users.entry(d as usize).or_default()+=1;
+        Ok(())
+    }
+    unsafe fn release_display(d:P,term:unsafe extern "C" fn(P)->B){
+        let mut users=DISPLAYS.lock().unwrap_or_else(|p|p.into_inner());
+        if let Some(n)=users.get_mut(&(d as usize)){*n-=1;if *n==0{users.remove(&(d as usize));term(d);}}
+    }
+    pub(crate) mod live {include!("host_draw_driver.rs");}
     struct Owned{
         display:P,surface:P,context:P,initialized:bool,
         term:unsafe extern "C" fn(P)->B,unbind:unsafe extern "C" fn(P,P,P,P)->B,
@@ -106,7 +121,7 @@ mod ffi {
                 (self.unbind)(self.display,z,z,z);
                 if !self.context.is_null(){(self.del_context)(self.display,self.context);}
                 if !self.surface.is_null(){(self.del_surface)(self.display,self.surface);}
-                (self.term)(self.display);
+                release_display(self.display,self.term);
             }
         }}
     }
@@ -145,7 +160,7 @@ mod ffi {
         let mut d=Owned{display:disp,surface:z,context:z,initialized:false,term,unbind:current,del_context,del_surface};
         let (mut major,mut minor)=(0,0);
         unsafe{
-            if init(disp,&mut major,&mut minor)==0{return Err(fail("eglInitialize failed"));}
+            initialize_display(disp,init,&mut major,&mut minor)?;
             d.initialized=true;
             if bind(0x30a0)==0{return Err(fail("cannot bind OpenGL ES"));}
             let desired=[0x3033,1,0x3040,4,0x3024,8,0x3023,8,0x3022,8,0x3021,8,END];

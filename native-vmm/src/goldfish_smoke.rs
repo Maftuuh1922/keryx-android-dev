@@ -12,6 +12,9 @@ const REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=1\n";
 const HOLDOUT_REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=0\n";
 const RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE=1";
 const HOLDOUT_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE_HOLDOUT=1";
+const HOST_DRAW_A:&[u8]=b"NATIVE_GOLDFISH_HOST_DRAW_A=1";
+const HOST_DRAW_B:&[u8]=b"NATIVE_GOLDFISH_HOST_DRAW_B=1";
+const HOST_DRAW_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_HOST_DRAW_HOLDOUT=1";
 const FBO_A:&[u8]=b"NATIVE_GOLDFISH_FBO_A=1";
 const FBO_B:&[u8]=b"NATIVE_GOLDFISH_FBO_B=1";
 const FBO_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_FBO_HOLDOUT=1";
@@ -105,6 +108,11 @@ impl Run {
         Self {renderer:Some(RenderFixture::new(pattern,4)),..Self::new(false)}
     }
 
+    pub fn host_draw(pattern:u8)->Result<Self> {
+        let session=fixture_gl::Session::with_host_driver()?;
+        Ok(Self {renderer:Some(RenderFixture::with_session(pattern,5,session)),..Self::new(false)})
+    }
+
     pub fn stock() -> Self {
         Self {stock:Some(aosp_goldfish::StockRequests::default()),..Self::new(false)}
     }
@@ -153,7 +161,8 @@ impl Run {
         if !write && off==goldfish_pipe::REG_VERSION && data==goldfish_pipe::DEVICE_VERSION.to_le_bytes() {
             if let Some(render)=&self.renderer {
                 if !self.negotiated {
-                    if render.mode==4 {eprintln!("Goldfish FBO driver evidence: driver 4 -> device 2");}
+                    if render.mode==5 {eprintln!("Goldfish host draw driver evidence: driver 4 -> device 2");}
+                    else if render.mode==4 {eprintln!("Goldfish FBO driver evidence: driver 4 -> device 2");}
                     else if render.mode==3 {eprintln!("Goldfish config driver evidence: driver 4 -> device 2");}
                     else if render.mode==2 {eprintln!("Goldfish texture driver evidence: driver 4 -> device 2");}
                     else if render.mode==1 {eprintln!("Goldfish triangle driver evidence: driver 4 -> device 2");}
@@ -187,7 +196,9 @@ impl Run {
                     return Ok(());
                 }
                 if let Some(render)=&self.renderer {
-                    let pattern=if render.mode==4 {
+                    let pattern=if render.mode==5 {
+                        match &self.proof[..n] {HOST_DRAW_A=>0,HOST_DRAW_B=>1,HOST_DRAW_HOLDOUT=>2,_=>return Ok(())}
+                    } else if render.mode==4 {
                         match &self.proof[..n] {FBO_A=>0,FBO_B=>1,FBO_HOLDOUT=>2,_=>return Ok(())}
                     } else if render.mode==3 {
                         match &self.proof[..n] {CONFIG_A=>0,CONFIG_B=>1,CONFIG_HOLDOUT=>2,_=>return Ok(())}
@@ -298,6 +309,13 @@ impl Run {
                 return Err(invalid("Goldfish renderer receipt preceded complete real pixel read"));
             }
             if pattern!=render.pattern {return Err(invalid("Goldfish renderer guest receipt differs from selected fixture"));}
+            if render.mode==5 {
+                eprintln!("Goldfish host draw evidence: live PUID, 2 driver-compiled shaders, 1 driver-linked program, 1 driver clear, 1 driver draw, 1 flush, 192 actual RGBA bytes read");
+                let line=match pattern {0=>HOST_DRAW_A,1=>HOST_DRAW_B,_=>HOST_DRAW_HOLDOUT};
+                eprintln!("Goldfish host draw guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
+                if pattern==2 {return Err(invalid("Goldfish host draw holdout reached guest, but expected pixels differ"));}
+                return Ok(true);
+            }
             if render.mode==4 {
                 eprintln!("Goldfish FBO evidence: live PUID, 1 incomplete check, 1 complete check, 2 FBO clears, 16 FBO RGBA bytes read, 0 source pixel upload bytes, 1 textured draw, 1 flush, 192 actual RGBA bytes read");
                 let line=match pattern {0=>FBO_A,1=>FBO_B,_=>FBO_HOLDOUT};
@@ -445,6 +463,9 @@ fn expected_fbo_output(pattern:u8)->[u8;192] {
 }
 fn matches_counts(mode:u8,d:fixture_gl::Progress)->bool {
     match mode {
+        5=> d.driver_clears==1 && d.driver_draws==1 && d.driver_readback_bytes==192 &&
+            d.compiled_shaders==2 && d.linked_programs==1 && d.clears==1 && d.draws==1 &&
+            d.flushes==1 && d.readbacks==1 && d.texture_upload_bytes==0,
         4=> d.fbo_incomplete_checks==1 && d.fbo_complete_checks==1 && d.fbo_clears==2 &&
             d.fbo_readbacks==1 && d.fbo_readback_bytes==16 && d.fbo_texture_allocations==1 &&
             d.texture_uploads==0 && d.texture_upload_bytes==0 && d.clears==3 && d.draws==1 &&
@@ -461,13 +482,16 @@ fn matches_counts(mode:u8,d:fixture_gl::Progress)->bool {
 }
 impl RenderFixture {
     fn new(pattern:u8,mode:u8)->Self {
-        let mut session=match mode {
+        let session=match mode {
             4=>fixture_gl::Session::with_fbos(),
             3=>fixture_gl::Session::with_configs(),
             2=>fixture_gl::Session::with_textures(),
             1=>fixture_gl::Session::with_triangles(),
             _=>fixture_gl::Session::new(),
         };
+        Self::with_session(pattern,mode,session)
+    }
+    fn with_session(pattern:u8,mode:u8,mut session:fixture_gl::Session)->Self {
         let owner=session.create_owner().expect("new isolated renderer owner");
         Self {session,owner,pattern,mode,channels:BTreeMap::new(),complete:false}
     }
@@ -527,7 +551,7 @@ impl RenderFixture {
                         }
                         if new.readbacks>old.readbacks {
                             let puid=self.session.bound_puid(c.pipe).filter(|id|registered.contains(id)).ok_or_else(||invalid("renderer read lacked a consumed live PUID"))?;
-                            let exact=match self.mode {4=>reply.as_slice()==expected_fbo_output(self.pattern),2=>reply.as_slice()==expected_texture(self.pattern),1=>reply.as_slice()==expected_triangle(self.pattern),_=>reply.as_slice()==expected_scene(self.pattern)};
+                            let exact=match self.mode {5=>reply.as_slice()==expected_triangle(self.pattern),4=>reply.as_slice()==expected_fbo_output(self.pattern),2=>reply.as_slice()==expected_texture(self.pattern),1=>reply.as_slice()==expected_triangle(self.pattern),_=>reply.as_slice()==expected_scene(self.pattern)};
                             if c.pixel_end.is_some() || !exact || !matches_counts(self.mode,new) {
                                 return Err(invalid("renderer fixture produced unexpected real pixels or operation counts"));
                             }

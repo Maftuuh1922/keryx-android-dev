@@ -2,6 +2,7 @@
 #![deny(unsafe_code)] // The sole allow is the opt-in system EGL ABI module.
 
 pub mod host_egl;
+mod host_draw;
 
 pub mod bootstrap;
 pub mod fixture_gl;

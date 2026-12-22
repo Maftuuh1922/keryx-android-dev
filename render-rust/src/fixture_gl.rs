@@ -44,6 +44,9 @@ pub struct Progress {
     pub fbo_complete_checks:u32,
     pub fbo_incomplete_checks:u32,
     pub fbo_texture_allocations:u32,
+    pub driver_clears:u32,
+    pub driver_draws:u32,
+    pub driver_readback_bytes:u32,
 }
 
 #[derive(Clone)]
@@ -343,10 +346,11 @@ struct Channel {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Mode { Clear, Triangles, Textures, Configs, Fbos }
+enum Mode { Clear, Triangles, Textures, Configs, Fbos, HostDriver }
 impl Mode { fn textures(self)->bool { matches!(self,Self::Textures|Self::Configs|Self::Fbos) } }
 
 pub struct Session {
+    host:Option<crate::host_draw::Lane>,
     mode:Mode,
     bootstrap:bootstrap::Session,
     channels:BTreeMap<PipeId,Channel>,
@@ -356,7 +360,12 @@ impl Default for Session {
 }
 impl Session {
     pub fn new()->Self{
-        Self {mode:Mode::Clear,bootstrap:bootstrap::Session::with_mode(bootstrap::BootstrapMode::ControlDiagnostics),channels:BTreeMap::new()}
+        Self {host:None,mode:Mode::Clear,bootstrap:bootstrap::Session::with_mode(bootstrap::BootstrapMode::ControlDiagnostics),channels:BTreeMap::new()}
+    }
+    /// One active, isolated render pipe per session. Explicit system EGL/GLES
+    /// driver; never substitutes the Rust fixture's pixels.
+    pub fn with_host_driver()->Result<Self>{
+        Ok(Self{mode:Mode::HostDriver,host:Some(crate::host_draw::Lane::new()?),..Self::new()})
     }
     pub fn with_triangles()->Self {
         Self {mode:Mode::Triangles,..Self::new()}
@@ -378,10 +387,12 @@ impl Session {
         Ok(id)
     }
     pub fn close_owner(&mut self,owner:OwnerId)->bool{
+        if let Some(host)=&self.host {for (&id,c) in &self.channels {if c.owner==owner{host.close(id);}}}
         self.channels.retain(|_,p|p.owner!=owner);
         self.bootstrap.close_owner(owner)
     }
     pub fn close_pipe(&mut self,id:PipeId)->bool{
+        if let Some(host)=&self.host {host.close(id);}
         self.channels.remove(&id);
         self.bootstrap.close_pipe(id)
     }
@@ -392,7 +403,7 @@ impl Session {
         let mut c=self.channels.remove(&id).ok_or_else(||invalid("fixture pipe is closed"))?;
         let result=self.consume(id,&mut c,bytes);
         if result.is_ok(){self.channels.insert(id,c);}
-        else{self.bootstrap.close_pipe(id);}
+        else{if let Some(host)=&self.host {host.close(id);}self.bootstrap.close_pipe(id);}
         result
     }
     fn consume(&mut self,id:PipeId,c:&mut Channel,bytes:&[u8])->Result<Vec<u8>>{
@@ -454,7 +465,11 @@ impl Session {
                     }else{
                         if c.scope.is_none(){return Err(invalid("fixture render resource requires a live process binding"));}
                         let textures=self.mode.textures();
-                        if self.mode==Mode::Fbos && fbo::frame_size(op,c.packet_len) {
+                        if let Some(host)=&self.host {
+                            let (out,progress)=host.command(id,op,&packet[8..])?;
+                            c.cpu.progress=progress;
+                            out
+                        }else if self.mode==Mode::Fbos && fbo::frame_size(op,c.packet_len) {
                             c.cpu.framebuffer(op,&packet[8..])?
                         }else if c.triangle_packet||textures&&matches!(op,2086|2090)&&word(packet,2)==tex::BLEND {
                             c.cpu.triangle(op,&packet[8..],textures)?
@@ -589,9 +604,14 @@ mod tests {
     }
 
     #[test]
-    fn shader_and_vertices_determine_the_actual_8x6_guest_frame() {
+    fn shader_and_vertices_determine_the_actual_8x6_guest_frame() {triangle_scenes(false);}
+    #[test]
+    #[cfg(target_os="linux")]
+    #[ignore="requires actual host EGL/GLES; no CPU fallback"]
+    fn guest_shader_and_vertices_render_via_system_driver() {triangle_scenes(true);}
+    fn triangle_scenes(driver:bool) {
         for scene in 0..2 {
-            let mut s=Session::with_triangles();
+            let mut s=if driver{Session::with_host_driver().unwrap()}else{Session::with_triangles()};
             let (_,id)=open(&mut s);
             let ctx=val(command(&mut s,id,10008,&[0,0,2]));
             let surface=val(command(&mut s,id,10010,&[0,8,6]));
@@ -641,7 +661,7 @@ mod tests {
                 else if x<7&&e>84 {[0,255,0,255]}else{[0,0,0,255]}
             })).collect();
             assert_eq!(bytes,expected);
-            assert_eq!(s.diagnostics(id),Some(Progress{clears:1,flushes:1,readbacks:1,compiled_shaders:2,linked_programs:1,draws:1,..Progress::default()}));
+            assert_eq!(s.diagnostics(id),Some(Progress{clears:1,flushes:1,readbacks:1,compiled_shaders:2,linked_programs:1,draws:1,driver_clears:driver as u32,driver_draws:driver as u32,driver_readback_bytes:if driver{192}else{0},..Progress::default()}));
             command(&mut s,id,2178,&[0]);
             command(&mut s,id,2078,&[prog]);
             command(&mut s,id,2080,&[v]);
@@ -970,6 +990,35 @@ mod tests {
             setup(&mut s,id);
             assert!(s.feed(id,&bad).is_err());
         }
+    }
+
+    #[test]
+    #[cfg(target_os="linux")]
+    #[ignore="requires actual host EGL/GLES; no CPU fallback"]
+    fn guest_driver_scissor_subrectangle_and_invalid_resource_isolation(){
+        let mut s=Session::with_host_driver().unwrap();
+        let (_,id)=open(&mut s);
+        let [ctx,surf,buffer]=setup(&mut s,id);
+        let (_,other)=open(&mut s);
+        assert!(s.feed(other,&frame(10008,&[0,0,2])).is_err()); // only one active render pipe
+        command(&mut s,id,2064,&[1f32.to_bits(),0,0,1f32.to_bits()]);
+        command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+        command(&mut s,id,2090,&[SCISSOR_TEST]);
+        command(&mut s,id,2144,&[1,0,2,1]);
+        command(&mut s,id,2064,&[0,0,1f32.to_bits(),1f32.to_bits()]);
+        command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+        assert_eq!(val(command(&mut s,id,10016,&[surf])),0);
+        assert_eq!(command(&mut s,id,10023,&[buffer,0,0,3,1,RGBA,UNSIGNED_BYTE,12]),
+                   [255,0,0,255,0,0,255,255,0,0,255,255]);
+        let stats=s.diagnostics(id).unwrap();
+        assert_eq!((stats.driver_clears,stats.driver_draws,stats.driver_readback_bytes),(2,0,60));
+        assert_eq!(val(command(&mut s,id,10017,&[0,0,0])),1);
+        for (op,handle) in [(10009,ctx),(10011,surf),(10014,buffer)]{command(&mut s,id,op,&[handle]);}
+        assert!(s.feed(id,&frame(10023,&[buffer,0,0,1,1,RGBA,UNSIGNED_BYTE,4])).is_err());
+        // The faulting pipe released its objects, a later client starts empty.
+        let (_,fresh)=open(&mut s);
+        setup(&mut s,fresh);
+        assert_eq!(s.diagnostics(fresh),Some(Progress::default()));
     }
 
 }
