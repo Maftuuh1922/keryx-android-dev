@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -20,6 +21,32 @@ HOLDOUT = (
 ROLES = {"pattern-a": "A", "pattern-b": "B", "holdout": "HOLDOUT"}
 
 
+# Only fixed, allowlisted diagnostic categories can leave the isolated log.
+# No raw guest/kernel text, paths, or numeric PUIDs are retained.
+ERROR_PREFIXES = (
+    "invalid renderer fixture pattern", "expected --kernel BZIMAGE --initramfs NEWC",
+    "select an explicit renderer fixture pattern", "unknown Goldfish renderer fixture pattern",
+    "open Linux fixture", "Linux fixture", "not an x86 Linux bzImage",
+    "requires the trusted newc", "kernel/initramfs placement",
+    "open /dev/kvm", "KVM_CREATE_VM", "KVM_CREATE_VCPU", "KVM_SET_",
+    "mmap", "KVM_RUN", "guest exited before", "Goldfish renderer guest receipt",
+    "renderer fixture", "Goldfish renderer receipt", "native KVM worker",
+    "cannot start native VMM worker", "cannot locate native VMM executable",
+)
+
+def classify_error(line):
+    p="android-agent-native-vmm: "
+    if not line.startswith(p) or line==HOLDOUT:
+        return None
+    payload=line[len(p):]
+    match=re.fullmatch(r"guest Goldfish fixture reported GOLDFISH_FIXTURE_FAIL=([a-zA-Z0-9_-]{1,64}) errno=-?[0-9]{1,10}", payload)
+    if match:
+        return "fixture-pid1:" + match.group(1)
+    for prefix in ERROR_PREFIXES:
+        if payload.startswith(prefix):
+            return prefix
+    return "unclassified native VMM error"
+
 def inspect(lines, status, role):
     suffix = ROLES[role]
     receipt = GUEST.format(suffix)
@@ -29,11 +56,15 @@ def inspect(lines, status, role):
     forbidden = {GUEST.format(other) for other in ROLES.values() if other != suffix}
     forbidden.add(PASS if role == "holdout" else HOLDOUT)
     wrong_result = False
+    error_categories = set()
     for index, line in enumerate(lines):
         if line in seen:
             seen[line].append(index)
         if line in forbidden:
             wrong_result = True
+        category=classify_error(line)
+        if category is not None:
+            error_categories.add(category)
     missing_or_repeated = [marker for marker in expected if len(seen[marker]) != 1]
     order_correct = not missing_or_repeated and all(
         seen[earlier][0] < seen[later][0] for earlier, later in zip(expected, expected[1:])
@@ -45,6 +76,7 @@ def inspect(lines, status, role):
         "scope": "Linux matched Goldfish driver, native Rust offscreen fixture; not Android",
         "expected_process_exit": expected_status,
         "observed_process_exit": status,
+        "native_failure_categories": sorted(error_categories),
         "missing_or_repeated_markers": missing_or_repeated,
         "contradictory_result_marker_seen": wrong_result,
         "evidence_order_verified": order_correct,
