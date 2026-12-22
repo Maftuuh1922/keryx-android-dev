@@ -588,3 +588,60 @@ precision replies use the actual Mesa query. Guest caps are limited
 to implemented wire functionality, not a claim of GLES API
 conformance. The raw driver's ES3 string is not advertised as guest
 capability. This gate is not a frame or Android Home proof.
+
+**Verified stock result:** [Debian Mesa stock GLES CI
+50970236342](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50970236342)
+passed: eight completed real glGetError replies and four driver integer
+queries (combined texture units, texture size, cube-map size,
+renderbuffer size) were consumed by stock Android on its verified
+context. Both GleS error flags and integer output widths were checked;
+the unchanged official system image and inherited boot proofs passed.
+The subsequent stock GL vendor/renderer strings were consumed; the
+version query returned no supported guest protocol version string.
+No later refused opcode was seen in the bounded observation. This
+is why a real broader GLES implementation, not a made-up GL_VERSION
+string, is the next engine requirement.
+
+### Real system GLES texture and framebuffer resources
+
+The driver worker now accepts a bounded, typed QPR2 GLES2 texture/FBO
+subset with generated guest names mapped to actual driver objects.
+It handles texture generation/binding, level-zero RGBA8 allocation and
+subimage updates, FBO attachment and status, and driver readback.
+Packet framing is heap-allocated only after opcode and size validation
+(up to a 64×64 RGBA8 transfer); guest addresses never become native
+pointers. Per-context quotas and texel-coverage tracking prevent
+reading uninitialized storage. Reallocations reset coverage; attachments
+retain their true storage when texture names are deleted while an FBO
+is unbound. A positive texture-size cap is bounded to 64, not a claim
+that large Android window buffers or sampling shaders are supported.
+
+Two independent 4×3 process/stock-wire test scenes exercise real Mesa
+FBO clear and offset subimage readback (8 source bytes, 48 output bytes
+per read). Exact byte comparison and deliberate mismatch/ownership/
+span controls protect against success from uploaded pictures or stale
+buffers. This is driver/stock-protocol infrastructure, not an actual
+stock Android-rendered frame. Real Android publication via shared
+color-buffer lifetime, gralloc/EGLImage, HWC and scanout is still open.
+
+### Stock display publication contract (source research, not implemented)
+
+Current Google AOSP r8 vendor-build fingerprint is the
+sdk_phone64_x86_64 target, not the named minigbm variant. The actual
+stock pbuffer command trace and the pinned ranchu init/allocator
+sources favor the Goldfish gralloc path. The actual allocator and
+composer choice must still be confirmed from guest behavior.
+Under [QPR2 HWC3 HostFrameComposer](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-qpr2-release/hals/hwc3/HostFrameComposer.cpp)
+client-composed goldfish colorbuffers can reach a display through
+`rcSetDisplayColorBuffer` (10040, display ID and buffer handle) and
+`rcFBPost` (10018, handle) rather than a VirtIO scanout transfer.
+A capture must prove the actual stock post of a fully populated
+live shared buffer, never substitute a synthetic VirtIO framebuffer.
+The shared allocator uses `rcCreateColorBufferDMA` (10035) and the
+refcount pipe to bind buffer lifetime to duplicated native handles.
+The process-local context namespace cannot stand in for the
+VM-local, refcounted shared colorbuffer store. If stock actually
+selects minigbm/DrmClient instead, the separate actual VirtIO scanout
+gate remains needed. Native sync/fences may only be advertised
+when their real semantics are implemented; synchronized fallback
+must be verified, not fabricated.

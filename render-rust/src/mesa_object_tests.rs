@@ -1,0 +1,75 @@
+use super::*;
+use crate::gl_objects::{self as obj,TEX,FBO,COLOR,RGBA,BYTE};
+fn packet(op:u32,args:&[u32],data:&[u8])->Vec<u8>{
+    let mut b=op.to_le_bytes().to_vec();b.extend((8+4*args.len() as u32+data.len() as u32).to_le_bytes());
+    for v in args{b.extend(v.to_le_bytes());}b.extend(data);b
+}
+fn send(s:&mut Session,id:PipeId,op:u32,a:&[u32])->Vec<u8>{s.feed(id,&packet(op,a,&[])).unwrap()}
+fn value(s:&mut Session,id:PipeId,op:u32,a:&[u32])->u32{u32::from_le_bytes(send(s,id,op,a).try_into().unwrap())}
+fn open(s:&mut Session)->PipeId{
+    let owner=s.create_owner().unwrap();let reg=s.open_pipe(owner).unwrap();
+    let mut b=b"pipe:GLProcessPipe\0".to_vec();b.extend(100u32.to_le_bytes());
+    let puid=u64::from_le_bytes(s.feed(reg,&b).unwrap().try_into().unwrap());
+    let id=s.open_pipe(owner).unwrap();let mut b=b"pipe:opengles\0".to_vec();b.extend([0;4]);
+    s.feed(id,&b).unwrap();s.feed(id,&packet(10033,&[puid as u32,(puid>>32) as u32],&[])).unwrap();
+    let c=value(s,id,10008,&[0,0,2]);let f=value(s,id,10010,&[0,4,2]);assert!(c!=0&&f!=0);
+    assert_eq!(value(s,id,10017,&[c,f,f]),1);id
+}
+fn create_target(s:&mut Session,id:PipeId,w:u32,h:u32)->(u32,u32){
+    let t=value(s,id,2101,&[1,4]);let f=value(s,id,2099,&[1,4]);assert!(t!=0&&f!=0);
+    send(s,id,2048,&[0x84c0]);send(s,id,2054,&[TEX,t]);
+    send(s,id,2156,&[TEX,0x2801,0x2600]);send(s,id,2153,&[TEX,0,RGBA,w,h,0,RGBA,BYTE,0]);
+    send(s,id,2052,&[FBO,f]);assert_eq!(value(s,id,2062,&[FBO]),0x8cd7);
+    send(s,id,2095,&[FBO,COLOR,TEX,t,0]);assert_eq!(value(s,id,2062,&[FBO]),0x8cd5);
+    (t,f)
+}
+#[test]
+#[cfg(target_os="linux")]
+#[ignore="actual system EGL/GLES device required"]
+fn mesa_texture_fbo_lifetime_and_exact_readback(){
+    let mut s=Session::with_host_context().unwrap();let id=open(&mut s);
+    let (tex,fbo)=create_target(&mut s,id,4,2);
+    send(&mut s,id,2064,&[0,0,1f32.to_bits(),1f32.to_bits()]);
+    send(&mut s,id,2063,&[0x4000]); // actual blue, no upload of expected output
+    let patch=[12,34,56,78,90,100,110,120];
+    s.feed(id,&packet(2158,&[TEX,0,1,1,2,1,RGBA,BYTE,8],&patch)).unwrap();
+    let raw=[0,0,4,2,RGBA,BYTE,32];let mut expected=[0,0,255,255].repeat(8);expected[20..28].copy_from_slice(&patch);
+    assert_eq!(send(&mut s,id,2140,&raw),expected);
+    let d=s.host_egl_diagnostics(id).unwrap();
+    assert_eq!((d.gl_texture_allocations,d.gl_texture_upload_bytes,d.gl_fbo_status_replies,d.last_gl_fbo_status,d.gl_pixel_read_replies,d.gl_pixel_read_bytes),(1,8,2,0x8cd5,1,32));
+    // Deleting a name while its FBO is unbound keeps the actual driver attachment.
+    send(&mut s,id,2052,&[FBO,0]);send(&mut s,id,2081,&[1,4,tex]);
+    assert_eq!(value(&mut s,id,2111,&[0x8069,4]),0);
+    send(&mut s,id,2052,&[FBO,fbo]);assert_eq!(value(&mut s,id,2111,&[0x8ca6,4]),fbo);
+    assert_eq!(send(&mut s,id,2140,&raw),expected);
+    send(&mut s,id,2095,&[FBO,COLOR,TEX,0,0]);assert_eq!(value(&mut s,id,2062,&[FBO]),0x8cd7);
+    send(&mut s,id,2077,&[2,8,fbo,fbo]);assert_eq!(value(&mut s,id,2111,&[0x8ca6,4]),0);
+    assert_eq!(value(&mut s,id,2108,&[]),0);
+}
+#[test]
+#[cfg(target_os="linux")]
+#[ignore="actual system EGL/GLES device required"]
+fn mesa_transfer_fragments_and_never_returns_undefined_texels(){
+    let mut s=Session::with_host_context().unwrap();let id=open(&mut s);
+    create_target(&mut s,id,64,64);
+    let pixels:Vec<_>=(0..64*64u32).flat_map(|n|[n as u8,(n>>6) as u8,0,255]).collect();
+    let pkt=packet(2153,&[TEX,0,RGBA,64,64,0,RGBA,BYTE,pixels.len() as u32],&pixels);
+    assert_eq!(pkt.len(),obj::MAX_PACKET);
+    for bytes in pkt.chunks(127){assert!(s.feed(id,bytes).unwrap().is_empty());}
+    assert_eq!(send(&mut s,id,2140,&[14,4,1,1,RGBA,BYTE,4]),[14,4,0,255]);
+    // Reallocation with NULL must invalidate the provenance of the old pixels.
+    send(&mut s,id,2153,&[TEX,0,RGBA,64,64,0,RGBA,BYTE,0]);
+    send(&mut s,id,2090,&[0x0c11]);send(&mut s,id,2144,&[7,1,2,1]);
+    send(&mut s,id,2064,&[1.0f32.to_bits(),0,0,1.0f32.to_bits()]);send(&mut s,id,2063,&[0x4000]);
+    assert_eq!(send(&mut s,id,2140,&[7,1,2,1,RGBA,BYTE,8]),[255,0,0,255].repeat(2));
+    assert!(s.feed(id,&packet(2140,&[6,1,2,1,RGBA,BYTE,8],&[])).is_err());
+}
+#[test]
+fn rejects_corrupt_transfer_shapes_before_ffi(){
+    let args=[TEX,0,0,0,2,1,RGBA,BYTE,8];
+    assert!(obj::decode(2158,&packet(2158,&args,&[3;4])[8..]).is_err());
+    assert!(obj::decode(2158,&packet(2158,&args,&[3;12])[8..]).is_err());
+    assert!(obj::decode(2101,&packet(2101,&[9,36],&[])[8..]).is_err());
+    assert!(obj::decode(2153,&packet(2153,&[TEX,0,RGBA,u32::MAX,4,0,RGBA,BYTE,0],&[])[8..]).is_err());
+    assert!(obj::size(2158,obj::MAX_PACKET+4).is_none());
+}

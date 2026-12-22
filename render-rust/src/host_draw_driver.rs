@@ -28,8 +28,10 @@ macro_rules! call{
         let f=symbol!($lib,$n,fn($($t),*)->$o); unsafe{f($($x),*)}
     }}
 }
+include!("mesa_objects.rs");
 #[derive(Default)]
 struct Resources{
+    objects:Objects,back:Coverage,
     api:u32,ctx:u32,surf:u32,buf:u32,w:u32,h:u32,bw:u32,bh:u32,attached:bool,current:bool,
     next:u32,dirty:bool,flushed:Option<Vec<u8>>,shaders:BTreeMap<u32,u32>,programs:BTreeSet<u32>,
     // Error flags sampled from this guest context's real GLES driver. Multiple
@@ -130,7 +132,7 @@ impl Driver{
                 let attrs=[0x3057,a(1) as i32,0x3056,a(2) as i32,END];
                 let surf=call!(egl,"eglCreatePbufferSurface",fn(P,P,*const i32)->P;d.display,self.cfg,attrs.as_ptr());
                 if surf.is_null(){return Err(fail("actual guest pbuffer creation failed"));}
-                d.surface=surf;r.surf=r.id()?;r.w=a(1);r.h=a(2);return Ok(scalar(r.surf));
+                d.surface=surf;r.surf=r.id()?;r.w=a(1);r.h=a(2);r.back.alloc((r.w,r.h),false);return Ok(scalar(r.surf));
             }
             10012 if r.buf==0 && sizes(a(0),a(1)) && matches!(a(2),0x1908|0x8058)=>{
                 r.bw=a(0);r.bh=a(1);r.buf=r.id()?;return Ok(scalar(r.buf));
@@ -148,7 +150,7 @@ impl Driver{
             }
             10009 if !r.current && r.ctx!=0 && a(0)==r.ctx=>{
                 if unsafe{(d.del_context)(d.display,d.context)}==0{return Err(fail("eglDestroyContext failed"));}
-                d.context=z;r.ctx=0;r.pending_guest_errors.clear();r.program=0;r.vbo=0;r.vertices=false;r.enabled=false;r.shaders.clear();r.programs.clear();return Ok(out);
+                d.context=z;r.ctx=0;r.pending_guest_errors.clear();r.objects=Objects::default();r.program=0;r.vbo=0;r.vertices=false;r.enabled=false;r.shaders.clear();r.programs.clear();return Ok(out);
             }
             10011 if !r.current && r.surf!=0 && a(0)==r.surf=>{
                 if unsafe{(d.del_surface)(d.display,d.surface)}==0{return Err(fail("eglDestroySurface failed"));}
@@ -168,7 +170,7 @@ impl Driver{
                 let f=legacy_symbol!(egl,"glClearColor",fn(f32,f32,f32,f32)->());unsafe{f(c[0],c[1],c[2],c[3]);}
             }
             1069 if r.api==1&&a(0)==0x4000=>{
-                let f=legacy_symbol!(egl,"glClear",fn(u32)->());unsafe{f(0x4000);}r.dirty=true;r.progress.driver_clears+=1;r.progress.clears+=1;
+                let f=legacy_symbol!(egl,"glClear",fn(u32)->());unsafe{f(0x4000);}r.back.clear_box(None);r.dirty=true;r.progress.driver_clears+=1;r.progress.clears+=1;
             }
             1143 if r.api==1&&a(4)==0x1908&&a(5)==0x1401 && sizes(a(2),a(3)) && a(6)==4*a(2)*a(3)
                 && a(0).checked_add(a(2)).is_some_and(|v|v<=r.w)&&a(1).checked_add(a(3)).is_some_and(|v|v<=r.h)=>{
@@ -176,8 +178,10 @@ impl Driver{
                 unsafe{f(a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32,a(4),a(5),out.as_mut_ptr().cast());}
             }
             _ if op<10000 && r.api!=2=>return Err(fail("unsupported opcode for this context API")),
-            10016 if a(0)==r.surf&&r.attached&&r.dirty=>{
+            _ if obj::size(op,p.len()+8).is_some()=>return object_op(gl,r,obj::decode(op,p)?),
+            10016 if a(0)==r.surf&&r.attached&&r.dirty&&r.objects.fb==0=>{
                 let mut rgba=vec![0u8;(r.w*r.h*4) as usize];
+                if !r.back.ready(0,0,r.w,r.h){return Err(fail("guest buffer has uninitialized pixels"));}
                 if r.api==1{let f=legacy_symbol!(egl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->());unsafe{f(0,0,r.w as i32,r.h as i32,0x1908,0x1401,rgba.as_mut_ptr().cast());}}
                 else{call!(gl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->();0,0,r.w as i32,r.h as i32,0x1908,0x1401,rgba.as_mut_ptr().cast());}
                 r.progress.driver_readback_bytes+=rgba.len() as u32;
@@ -194,13 +198,14 @@ impl Driver{
                 let mut value=0;
                 call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),&mut value);
                 // One position attribute in the permitted wire grammar and no
-                // texture/cube/renderbuffer dispatch in this bounded profile.
-                out=scalar(value.clamp(0,if a(0)==0x8869 {1}else{0}) as u32);
+                // cube/renderbuffer/sampler shader dispatch in this bounded profile.
+                out=scalar(value.clamp(0,match a(0){0x8869=>1,0x0d33=>obj::SIDE as i32,_=>0}) as u32);
             }
             2111 if p.len()==8=>{
                 // Query only names with known return arity; never let a driver
                 // write guest-selected data length or a vector into a scalar.
                 let count=match a(0){
+                    0x8ca6|0x8069|0x84e0=>1, // guest-name bindings and active texture
                     0x0d3a=>2, // maximum viewport dimensions
                     0x0ba2|0x0c10=>4, // viewport / scissor box
                     0x0c11|0x0be2|0x0d05|0x0cf5=>1, // enabled state and pixel alignments
@@ -208,6 +213,11 @@ impl Driver{
                 };
                 if a(1)!=count*4{return Err(fail("wrong integer state output span"));}
                 let mut values=[0i32;4];call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),values.as_mut_ptr());
+                if matches!(a(0),0x8ca6|0x8069){
+                    let (guest,real)=if a(0)==0x8ca6{(r.objects.fb,r.objects.fb_id(r.objects.fb)?)}else{(r.objects.tex,r.objects.tex_id(r.objects.tex)?)};
+                    if values[0] as u32!=real{return Err(fail("driver and guest object binding diverged"));}
+                    values[0]=guest as i32;
+                }
                 for &v in &values[..count as usize]{let n=if a(0)==0x0d3a{v.clamp(0,64)}else{v};out.extend(n.to_le_bytes());}
             }
             2117 if p.len()==16 && matches!(a(0),0x8b30|0x8b31) && (0x8df0..=0x8df5).contains(&a(1)) && a(2)==8 && a(3)==4=>{
@@ -234,9 +244,19 @@ impl Driver{
                 call!(gl,"glClearColor",fn(f32,f32,f32,f32)->();c[0],c[1],c[2],c[3]);
             }
             2063 if a(0)==0x4000=>{
-                call!(gl,"glClear",fn(u32)->();0x4000);r.dirty=true;r.progress.clears+=1;r.progress.driver_clears+=1;
+                call!(gl,"glClear",fn(u32)->();0x4000);
+                let e=call!(gl,"glGetError",fn()->u32;);
+                if e!=0{r.pending_guest_errors.insert(e);return Ok(out);}
+                let mut rect=[0i32;4];
+                let scissor=if call!(gl,"glIsEnabled",fn(u32)->u8;0x0c11)!=0{
+                    call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();0x0c10,rect.as_mut_ptr());Some(rect)
+                }else{None};
+                actual_ok(gl)?;
+                if r.objects.fb==0{r.dirty=true;r.back.clear_box(scissor);}
+                else if let Some((_,storage))=&r.objects.fbos[&r.objects.fb].color{storage.borrow_mut().clear_box(scissor);r.progress.fbo_clears+=1;}
+                r.progress.clears+=1;r.progress.driver_clears+=1;
             }
-            2086|2090=>{
+            2086|2090 if a(0)!=0x8c89=>{ // do not activate ES3 rasterizer discard on an ES2 wire
                 // Scalar GLES2 entry points are safe for all GLenum inputs:
                 // the current actual driver decides validity and sets its flag.
                 // No capability or extension is implied merely by parsing it.
@@ -308,7 +328,7 @@ impl Driver{
             }
             2088 if a(0)==4 && a(1)==0 && a(2)==3 && r.enabled&&r.vertices&&r.program!=0=>{
                 call!(gl,"glDrawArrays",fn(u32,i32,i32)->();4,0,3);
-                r.dirty=true;r.progress.draws+=1;r.progress.driver_draws+=1;
+                if r.objects.fb==0{r.dirty=true;}r.progress.draws+=1;r.progress.driver_draws+=1;
             }
             2078 if a(0)!=r.program&&r.programs.remove(&a(0))=>{call!(gl,"glDeleteProgram",fn(u32)->();a(0));}
             2080 if r.shaders.remove(&a(0)).is_some()=>{call!(gl,"glDeleteShader",fn(u32)->();a(0));}

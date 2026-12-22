@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/native-vmm-host-egl.yml"
       - "tests/native-vmm-host-egl.py"
+      - "tests/native-vmm-host-texture-*"
       - "render-rust/**"
 permissions:
   contents: read
@@ -42,11 +43,24 @@ jobs:
             "$target/release/keryx-host-egl-proof" >host-egl-evidence/driver-and-wire.json
           cat host-egl-evidence/driver-and-wire.json
           echo 'Host-only Mesa test: actual surfaceless EGL context, two readback scenes, independent shader oracle and wire queries. No Android display or hardware-acceleration claim.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check exact offset texture pixels through the stock Rust protocol router
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR=$(mktemp -d "$RUNNER_TEMP/host-texture-runtime.XXXXXX")
+          timeout --kill-after=3s 270s python3 -IB tests/native-vmm-host-texture-process.py \
+            >host-egl-evidence/texture-fbo-pixels.json
+          cat host-egl-evidence/texture-fbo-pixels.json
+          echo 'Real Mesa FBO readback and independent pixel oracle in a host process. This is not an Android boot or screenshot.' >> "$GITHUB_STEP_SUMMARY"
       - name: Save bounded driver results (no guest display)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-vmm-host-egl-proof
-          path: host-egl-evidence/driver-and-wire.json
+          path: |
+            host-egl-evidence/driver-and-wire.json
+            host-egl-evidence/texture-fbo-pixels.json
           if-no-files-found: error
           retention-days: 7

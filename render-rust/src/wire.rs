@@ -23,7 +23,7 @@ const SELECTOR_MAX: usize = PROCESS_SELECTOR.len();
 const HEADER_SIZE: usize = 8;
 const MAX_ATTR_WORDS: usize = 32; // up to 16 explicit (name,value) pairs
 const MAX_CHOOSE:usize=24+4*(MAX_ATTR_WORDS+1);
-const MAX_REQUEST:usize=crate::fixture_triangle::MAX_PACKET;
+const MAX_REQUEST:usize=crate::gl_objects::MAX_PACKET;
 const PROCESS_CONFIRM: [u8; 4] = 100u32.to_le_bytes();
 
 const GET_RENDERER_VERSION: u32 = 10000;
@@ -45,14 +45,14 @@ pub enum Entry {
     ConnectedProcess,
 }
 
-#[derive(Clone,Copy,PartialEq,Eq)]
-pub struct HostCommand {opcode:u32,len:u16,bytes:[u8;MAX_REQUEST-8]}
+#[derive(Clone,PartialEq,Eq)]
+pub struct HostCommand {opcode:u32,bytes:std::sync::Arc<[u8]>}
 impl HostCommand{
     pub fn opcode(&self)->u32{self.opcode}
-    pub(crate) fn body(&self)->&[u8]{&self.bytes[..self.len as usize]}
+    pub(crate) fn body(&self)->&[u8]{&self.bytes}
 }
 impl fmt::Debug for HostCommand{
-    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.debug_struct("HostCommand").field("opcode",&self.opcode).field("bytes",&self.len).finish()}
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.debug_struct("HostCommand").field("opcode",&self.opcode).field("bytes",&self.bytes.len()).finish()}
 }
 fn live_size(op:u32,n:usize)->Option<usize>{
     match op{
@@ -60,10 +60,10 @@ fn live_size(op:u32,n:usize)->Option<usize>{
         10008|10010|10012|10017=>Some(20),10015=>Some(16),10023=>Some(40),
         10009|10011|10014|10016|2063|2086|2090=>Some(12),
         2064|2144|2117=>Some(24),2108=>Some(8),2111=>Some(16),
-        _=>crate::fixture_triangle::packet_size(op,n,false),
+        _=>crate::gl_objects::size(op,n).or_else(||crate::fixture_triangle::packet_size(op,n,false)),
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
     HostCommand(HostCommand),
     RendererVersion,
@@ -77,13 +77,13 @@ pub enum Request {
     SetProcessId { guest_claimed_puid: u64 },
 }
 
-impl Request {pub fn opcode(self)->u32{match self{
+impl Request {pub fn opcode(&self)->u32{match self{
     Self::HostCommand(c)=>c.opcode,Self::ConfigChoice{..}=>10006,Self::RendererVersion=>10000,Self::EglVersion=>10001,
     Self::EglString{..}=>10002,Self::GlString{..}=>10003,Self::ConfigCount=>10004,Self::Configs{..}=>10005,
     Self::HostExtensions{..}=>10069,Self::SetProcessId{..}=>10033,
 }}}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     ProcessRegistrationRequested,
     RenderRequest(Request),
@@ -141,9 +141,9 @@ pub struct Ingress {
     host_configs:bool,host_live:bool,last_header:Option<u32>,
     stage: Stage,
     used: usize,
-    // All accepted initial requests fit this fixed stack buffer. No guest
-    // length drives allocation or consumption before validation.
-    packet: [u8; MAX_REQUEST],
+    // Small bootstrap records stay small. Oversized payloads allocate on the
+    // heap only after opcode-specific bounds and header lengths pass.
+    packet: Vec<u8>,
 }
 
 impl Ingress {
@@ -153,7 +153,7 @@ impl Ingress {
             Entry::ConnectedRender => Stage::RenderFlags,
             Entry::ConnectedProcess => Stage::ProcessConfirm,
         };
-        Self { host_live:false,last_header:None,host_configs:false,stage, used: 0, packet: [0; MAX_REQUEST] }
+        Self { host_live:false,last_header:None,host_configs:false,stage, used: 0, packet: vec![0;SELECTOR_MAX.max(HEADER_SIZE)] }
     }
 
     pub(crate) fn host_configs(entry:Entry)->Self {Self{host_configs:true,..Self::new(entry)}}
@@ -263,6 +263,7 @@ impl Ingress {
                     if reported as usize == HEADER_SIZE {
                         return self.request(opcode);
                     }
+                    self.packet.resize(reported as usize,0);
                     self.stage = Stage::Body { opcode, total: reported as usize };
                 }
             }
@@ -333,9 +334,8 @@ impl Ingress {
                 guest_claimed_puid: u64::from_le_bytes(self.packet[8..16].try_into().unwrap()),
             },
             _ if self.host_live && live_size(opcode,self.used)==Some(self.used)=>{
-                let mut bytes=[0;MAX_REQUEST-8];let len=self.used-8;
-                bytes[..len].copy_from_slice(&self.packet[8..self.used]);
-                Request::HostCommand(HostCommand{opcode,len:len as u16,bytes})
+                let bytes=std::sync::Arc::from(&self.packet[8..self.used]);
+                Request::HostCommand(HostCommand{opcode,bytes})
             }
             _ => return Err(invalid),
         };

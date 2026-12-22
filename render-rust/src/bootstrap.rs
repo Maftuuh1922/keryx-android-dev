@@ -142,6 +142,8 @@ impl SelectionDiagnostics{
 pub struct HostEglDiagnostics {
     pub selection:SelectionDiagnostics,pub es1_verified:bool,pub es1_egl_error:u32,
     pub last_egl_string_name:u32,pub last_egl_string_capacity:u32,pub last_egl_string_status:i32,
+    pub gl_texture_allocations:u32,pub gl_texture_upload_bytes:u32,pub gl_fbo_status_replies:u32,pub last_gl_fbo_status:u32,
+    pub gl_pixel_read_replies:u32,pub gl_pixel_read_bytes:u32,
     pub gl_error_replies:u32,pub gl_nonzero_errors:u32,pub last_gl_error:u32,
     pub gl_integer_replies:u32,pub last_gl_integer_name:u32,pub last_gl_integer_size:u32,
     pub gl_string_replies:u32,pub last_gl_string_name:u32,pub last_gl_string_capacity:u32,pub last_gl_string_status:i32,
@@ -238,7 +240,7 @@ impl Session {
     }
 
     pub fn last_render_request(&self,pipe:PipeId)->Option<Request> {
-        self.pipes.get(&pipe)?.last_render_request
+        self.pipes.get(&pipe)?.last_render_request.clone()
     }
 
     /// Close a pipe. If it owns a registration lease, revoke the lease and
@@ -283,7 +285,7 @@ impl Session {
             self.pipes.insert(id, pipe);
         } else {
             if let Some(h)=&mut self.context{
-                let op=if matches!(result,Err(Fault::Wire(_))){pipe.ingress.last_opcode()}else{pipe.last_render_request.map(Request::opcode)};
+                let op=if matches!(result,Err(Fault::Wire(_))){pipe.ingress.last_opcode()}else{pipe.last_render_request.as_ref().map(Request::opcode)};
                 self.last_refusal=op.map(|n|(id,n)); h.close_pipe(id);
             }
             self.revoke_if_registration_pipe(id, pipe.owner);
@@ -308,8 +310,8 @@ impl Session {
         let mut registration = None;
         let total_events = events.len();
         for event in events {
-            if let Event::RenderRequest(request)=event {
-                pipe.last_render_request=Some(request);
+            if let Event::RenderRequest(request)=&event {
+                pipe.last_render_request=Some(request.clone());
             }
             match event {
                 Event::ProcessRegistrationRequested => {
@@ -418,6 +420,9 @@ impl Session {
                     let value=||if out.len()==4 {u32::from_le_bytes(out[..4].try_into().unwrap())}else{0};
                     let d=&mut pipe.host_progress;
                     match op{
+                        2153|2158=>{if op==2153{d.gl_texture_allocations+=1;}d.gl_texture_upload_bytes+=u32::from_le_bytes(body[32..36].try_into().unwrap());}
+                        2062 if out.len()==4=>{d.gl_fbo_status_replies+=1;d.last_gl_fbo_status=value();}
+                        2140=>{d.gl_pixel_read_replies+=1;d.gl_pixel_read_bytes+=out.len() as u32;}
                         2108 if out.len()==4=>{
                             d.gl_error_replies+=1;d.last_gl_error=value();d.gl_nonzero_errors+=u32::from(value()!=0);
                         }
@@ -766,7 +771,8 @@ mod tests {
             assert_eq!(rgba,if api==2{[255,0,0,255]}else{[0,255,0,255]}.repeat(4));
             if api==2 {
                 assert_eq!(scalar(&mut s,id,2111,&[0x8869,4]),1);
-                for name in [0x8b4d,0x0d33,0x851c,0x84e8]{assert_eq!(scalar(&mut s,id,2111,&[name,4]),0);}
+                assert_eq!(scalar(&mut s,id,2111,&[0x0d33,4]),64);
+                for name in [0x8b4d,0x851c,0x84e8]{assert_eq!(scalar(&mut s,id,2111,&[name,4]),0);}
                 assert_eq!(scalar(&mut s,id,10003,&[0x1f03,0,0]),u32::MAX);
             }
             assert_eq!(scalar(&mut s,id,10017,&[0,0,0]),1);
@@ -876,3 +882,6 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod mesa_object_tests { include!("mesa_object_tests.rs"); }
