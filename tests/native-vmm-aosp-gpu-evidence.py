@@ -33,6 +33,7 @@ INITSF = re.compile(r"\binit:\s+Service 'surfaceflinger'(?: \(pid [0-9]+\))? "
                     r"exited with status -?[1-9][0-9]*)\b")
 BACKEND = re.compile(
     r"^[0-9]{2}-[0-9]{2} [0-9:.]+ [0-9]+ [0-9]+ [EF] GFXSTREAM : "
+    r"(?:\[(?:QemuPipeStream|HostConnection|eglDisplay)\.cpp\([0-9]+\)\] )?"
     r"(?:Failed to connect to opengles pipe|Failed to establish connection with the host|"
     r"Failed to connect to host \((?:QemuPipeStream|VirtioGpu)\))\.?$")
 

@@ -1,6 +1,6 @@
 //! Bounded stock AOSP graphics diagnostics. It cannot drive the guest.
 //! Boot filter is an exact, opt-in string understood by ranchu goldfish-logcat.
-pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:I,servicemanager:I\"\n";
+pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I\"\n";
 const MAX_LINE:usize=384;
 const MAX_HVC_ROWS:usize=32;
 const MAX_COM1_ROWS:usize=16;
@@ -60,11 +60,19 @@ fn hvc_finding(raw:&[u8])->Option<Finding>{
     if !date(word(&mut rest)?)||!time(word(&mut rest)?)||
         !ids(word(&mut rest)?)||!ids(word(&mut rest)?){return None;}
     let priority=word(&mut rest)?;
-    if !matches!(priority,"I"|"W"|"E"|"F"){return None;}
+    if !matches!(priority,"V"|"D"|"I"|"W"|"E"|"F"){return None;}
     let tag=word(&mut rest)?;
     let body=rest.trim_start_matches(' ').strip_prefix(':')?.trim_start_matches(' ');
     if body.is_empty(){return None;}
     let lower=body.to_ascii_lowercase();
+    if tag=="DEBUG" {
+        return (priority=="F"&&lower.starts_with("abort message: ")&&graphics_name(&lower))
+            .then_some(Finding::Trace);
+    }
+    if matches!(priority,"V"|"D") {
+        return (tag=="libEGL"&&contains_any(&lower,&["loaded /","unable to load","failed to load"]))
+            .then_some(Finding::Trace);
+    }
     let dedicated=matches!(tag,"SurfaceFlinger"|"RenderEngine"|"HostConnection"|"hwc"|"gfxstream"|"GFXSTREAM"|
         "vulkan"|"EGL"|"EGL_emulation"|"libEGL");
     if !(dedicated || (matches!(tag,"AndroidRuntime"|"servicemanager") && graphics_name(&lower))) ||
@@ -151,6 +159,8 @@ mod tests{
         assert_eq!(hvc_finding(hard.as_bytes()),Some(Finding::HardFailure));
         let backend=fmt("GFXSTREAM","E","Failed to connect to opengles pipe");
         assert_eq!(hvc_finding(backend.as_bytes()),Some(Finding::Trace));
+        assert_eq!(hvc_finding(fmt("DEBUG","F","Abort message: 'Failed to initialize EGL'").as_bytes()),Some(Finding::Trace));
+        assert!(hvc_finding(fmt("DEBUG","F","unrelated abort detail EGL").as_bytes()).is_none());
         let runtime=fmt("AndroidRuntime","E","RenderEngine initialization failure");
         assert_eq!(hvc_finding(runtime.as_bytes()),Some(Finding::Trace));
         let warning=fmt("vulkan","W","optional feature not supported");
