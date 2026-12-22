@@ -18,14 +18,32 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Test and build the std-only Rust executable
+      - name: Test and build the first-party std-only Rust executable
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p evidence
           manifest=native-vmm/Cargo.toml
-          cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path "$manifest" |
-            python3 -c 'import json,sys; packages=json.load(sys.stdin)["packages"]; assert len(packages)==1 and not packages[0]["dependencies"], "native VMM must be std-only"'
+          cargo metadata --locked --offline --format-version 1 --manifest-path "$manifest" > evidence/cargo-metadata.private.json
+          python3 - <<'PYMETA'
+          import json
+          from pathlib import Path
+          root = Path.cwd()
+          packages = json.loads(Path("evidence/cargo-metadata.private.json").read_text())["packages"]
+          assert len(packages) == 2, "only two first-party Rust crates permitted"
+          by_name = {p["name"]: p for p in packages}
+          assert set(by_name) == {"android-agent-native-vmm", "keryx-render-rust"}
+          for name, relative in (("android-agent-native-vmm", "native-vmm"), ("keryx-render-rust", "render-rust")):
+              package = by_name[name]
+              assert package["source"] is None
+              assert Path(package["manifest_path"]).resolve() == (root / relative / "Cargo.toml").resolve()
+          deps = by_name["android-agent-native-vmm"]["dependencies"]
+          assert len(deps) == 1 and deps[0]["name"] == "keryx-render-rust"
+          assert deps[0]["source"] is None and Path(deps[0]["path"]).resolve() == (root / "render-rust").resolve()
+          assert not by_name["keryx-render-rust"]["dependencies"], "renderer must remain std-only"
+          print("Verified two local first-party Rust crates; no external dependencies")
+          PYMETA
+          rm evidence/cargo-metadata.private.json
           cargo test --locked --offline --manifest-path "$manifest" --target-dir native-vmm/target
           cargo build --locked --offline --release --manifest-path "$manifest" --target-dir native-vmm/target --bin android-agent-native-vmm
       - name: Give only this runner user access to the existing KVM device
