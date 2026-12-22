@@ -1,0 +1,169 @@
+//! Bounded stock AOSP graphics diagnostics. It cannot drive the guest.
+//! Boot filter is an exact, opt-in string understood by ranchu goldfish-logcat.
+pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:I,servicemanager:I\"\n";
+const MAX_LINE:usize=384;
+const MAX_HVC_ROWS:usize=32;
+const MAX_COM1_ROWS:usize=16;
+
+pub fn fixed_property_present(text:&[u8])->bool{
+    let mut declarations=text.split_inclusive(|b|*b==b'\n').filter(|line|{
+        let i=line.iter().position(|b|*b!=b' '&&*b!=b'\t').unwrap_or(line.len());
+        line[i..].strip_prefix(b"androidboot.logcat").is_some_and(|tail|
+            tail.first().is_some_and(|b|matches!(b,b' '|b'\t'|b'=')))
+    });
+    declarations.next()==Some(PROPERTY_LINE)&&declarations.next().is_none()
+}
+
+fn word<'a>(input:&mut &'a str)->Option<&'a str>{
+    let s=input.trim_start_matches(' ');
+    if s.is_empty(){return None;}
+    let end=s.find(' ').unwrap_or(s.len());
+    *input=&s[end..];
+    Some(&s[..end])
+}
+
+fn digits(s:&str)->bool{!s.is_empty()&&s.as_bytes().iter().all(u8::is_ascii_digit)}
+fn ids(s:&str)->bool{s.len()<=10&&digits(s)&&s.parse::<u32>().is_ok_and(|v|v!=0)}
+fn time(s:&str)->bool{
+    let Some((clock,ms))=s.split_once('.') else {return false;};
+    let mut parts=clock.split(':');
+    clock.len()==8 && ms.len()==3&&digits(ms)&&[23u32,59,60].into_iter().all(|cap|{
+        parts.next().is_some_and(|v|v.len()==2&&digits(v)&&v.parse::<u32>().is_ok_and(|n|n<=cap))
+    })&&parts.next().is_none()
+}
+fn date(s:&str)->bool{
+    let Some((m,d))=s.split_once('-') else{return false;};
+    m.len()==2&&d.len()==2&&digits(m)&&digits(d)&&
+        m.parse::<u32>().is_ok_and(|v|(1..=12).contains(&v))&&
+        d.parse::<u32>().is_ok_and(|v|(1..=31).contains(&v))
+}
+fn safe(b:&[u8])->bool{b.len()<=MAX_LINE&&b.iter().all(|b|(b' '..=b'~').contains(b))}
+fn contains_any(s:&str,list:&[&str])->bool{list.iter().any(|p|s.contains(p))}
+fn graphics_name(s:&str)->bool{
+    contains_any(s,&["surfaceflinger","renderengine","render engine","hwcomposer","graphics.composer",
+        "graphics.allocator","graphics.mapper","gralloc","icomposer","gfxstream","vulkan","egl"])
+}
+fn progress(s:&str)->bool{
+    contains_any(s,&["failed","failure","unavailable","not available","unable","cannot","initializ",
+        "starting","started","created","succeeded","unsupported","not supported","not found","missing",
+        "fatal","waiting","couldn't","connected","exited","killed","composer","renderengine","driver"])
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Finding { Trace, HardFailure }
+
+fn hvc_finding(raw:&[u8])->Option<Finding>{
+    let raw=raw.strip_suffix(b"\r").unwrap_or(raw);
+    if !safe(raw){return None;}
+    let row=std::str::from_utf8(raw).ok()?;
+    let mut rest=row;
+    if !date(word(&mut rest)?)||!time(word(&mut rest)?)||
+        !ids(word(&mut rest)?)||!ids(word(&mut rest)?){return None;}
+    let priority=word(&mut rest)?;
+    if !matches!(priority,"I"|"W"|"E"|"F"){return None;}
+    let tag=word(&mut rest)?;
+    let body=rest.trim_start_matches(' ').strip_prefix(':')?.trim_start_matches(' ');
+    if body.is_empty(){return None;}
+    let lower=body.to_ascii_lowercase();
+    let dedicated=matches!(tag,"SurfaceFlinger"|"RenderEngine"|"HostConnection"|"hwc"|"gfxstream"|
+        "vulkan"|"EGL"|"EGL_emulation"|"libEGL");
+    if !(dedicated || (matches!(tag,"AndroidRuntime"|"servicemanager") && graphics_name(&lower))) ||
+        !progress(&lower)
+    {return None;}
+    // Expected fallback warnings (e.g. an unavailable optional Vulkan extension)
+    // are useful diagnostics but cannot terminate the bounded observation early.
+    let core=matches!(tag,"SurfaceFlinger"|"RenderEngine");
+    let terminal=core&&(priority=="F" || (priority=="E"&&contains_any(&lower,&[
+        "failed to initialize egl","failed to initialize renderengine","failed to create renderengine",
+        "couldn't initialize egl","unable to initialize egl","failed to initialize surfaceflinger",
+    ])));
+    Some(if terminal{Finding::HardFailure}else{Finding::Trace})
+}
+fn com1_finding(body:&str)->Option<Finding>{
+    if !safe(body.as_bytes()){return None;}
+    let lower=body.to_ascii_lowercase();
+    if !body.starts_with("init: ")||!graphics_name(&lower)||
+        !contains_any(&lower,&["starting service ","started service ","service ","interface_start"])
+    {return None;}
+    let compositor=contains_any(&lower,&["'surfaceflinger'","\"surfaceflinger\""]);
+    let nonzero=lower.split_once("exited with status ").is_some_and(|(_,tail)|
+        tail.split_ascii_whitespace().next().is_some_and(|n|n.parse::<i32>().is_ok_and(|v|v!=0)));
+    let hard=compositor&&(nonzero||lower.contains("killed by signal "));
+    Some(if hard{Finding::HardFailure}else{Finding::Trace})
+}
+
+#[derive(Default)]
+pub struct Graphics{
+    line:Vec<u8>,
+    overflow:bool,
+    hvc_rows:usize,
+    com1_rows:usize,
+    failed:bool,
+}
+impl Graphics{
+    pub fn hvc(&mut self,b:&[u8]){
+        for &v in b{
+            if v==b'\n'{
+                if !self.overflow{
+                    if let Some(event)=hvc_finding(&self.line){
+                        let is_first_hard=event==Finding::HardFailure&&!self.failed;
+                        self.failed|=event==Finding::HardFailure;
+                        if self.hvc_rows<MAX_HVC_ROWS||is_first_hard{
+                            let line=String::from_utf8_lossy(&self.line);
+                            eprintln!("AOSP guest HVC1 graphics diagnostic: {}",line.trim_end_matches('\r'));
+                            self.hvc_rows+=1;
+                        }
+                    }
+                }
+                self.line.clear();self.overflow=false;
+            }else if self.line.len()<MAX_LINE {self.line.push(v);}
+            else{self.overflow=true;}
+        }
+    }
+    pub fn com1(&mut self,body:&str){
+        if let Some(event)=com1_finding(body){
+            let is_first_hard=event==Finding::HardFailure&&!self.failed;
+            self.failed|=event==Finding::HardFailure;
+            if self.com1_rows<MAX_COM1_ROWS||is_first_hard{
+                eprintln!("AOSP guest COM1 graphics diagnostic: {body}");
+                self.com1_rows+=1;
+            }
+        }
+    }
+    pub fn hard_failure_seen(&self)->bool{self.failed}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn exact_filter_distinct_from_vold_only_and_rejects_duplicate(){
+        assert!(fixed_property_present(PROPERTY_LINE));
+        assert!(!fixed_property_present(b"androidboot.logcat = \"*:S,vold:I\"\n"));
+        let mut duplicate=PROPERTY_LINE.to_vec();
+        duplicate.extend_from_slice(b" androidboot.logcat=\"*:V\"\n");
+        assert!(!fixed_property_present(&duplicate));
+    }
+    #[test]
+    fn selected_real_graphics_messages_separate_hard_failure_from_optional_warning(){
+        let fmt=|tag:&str,priority:&str,msg:&str| format!("12-20 00:12:17.291   712   717 {priority} {tag:15}: {msg}");
+        let hard=fmt("SurfaceFlinger","E","Failed to initialize EGL");
+        assert_eq!(hvc_finding(hard.as_bytes()),Some(Finding::HardFailure));
+        let runtime=fmt("AndroidRuntime","E","RenderEngine initialization failure");
+        assert_eq!(hvc_finding(runtime.as_bytes()),Some(Finding::Trace));
+        let warning=fmt("vulkan","W","optional feature not supported");
+        assert_eq!(hvc_finding(warning.as_bytes()),Some(Finding::Trace));
+        assert!(hvc_finding(fmt("vold","I","No EGL available").as_bytes()).is_none());
+        assert!(hvc_finding(fmt("AndroidRuntime","E","private app failure").as_bytes()).is_none());
+        assert!(hvc_finding(fmt("SurfaceFlinger","E","EGL error\x1b").as_bytes()).is_none());
+        let mut g=Graphics::default();
+        g.hvc(hard.as_bytes());
+        assert!(!g.hard_failure_seen());
+        g.hvc(b"\r\n");
+        assert!(g.hard_failure_seen());
+        assert_eq!(com1_finding("init: Service 'surfaceflinger' (pid 71) exited with status 1"),Some(Finding::HardFailure));
+        assert_eq!(com1_finding("init: Service 'surfaceflinger' (pid 71) exited with status 0"),Some(Finding::Trace));
+        assert!(com1_finding("init: starting service 'unrelated'").is_none());
+    }
+}
+

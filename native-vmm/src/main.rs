@@ -39,6 +39,8 @@ Android Agent native VMM (Linux x86-64)
           Continue stock boot and look for a successful late /data mount via device mapper.
   aosp-hvc-data-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
           Verify an exact successful /data mount logged by stock vold over output-only HVC1.
+  aosp-gpu-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
+          Verify stock AOSP HVC1 /data and actual GPU control I/O; observe bounded graphics diagnostics.
 
 Only the explicit regular scratch image is writable. No complete Android boot,
 network, hardware passthrough, or third-party emulator runtime.";
@@ -128,13 +130,15 @@ fn dual_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr, _scratch: &Os
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,hvc:bool)->Result<(),String> {
+fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,mode:&str)->Result<(),String> {
     linux_kvm::arm_deadline(194);
-    linux_kvm::boot_aosp_data_probe(Path::new(k),Path::new(i),Path::new(d),Path::new(m),Path::new(u),Path::new(c),hvc)
+    let [k,i,d,m,u,c]=[k,i,d,m,u,c].map(Path::new);
+    if mode=="gpu" {linux_kvm::boot_aosp_gpu_probe(k,i,d,m,u,c)}
+    else {linux_kvm::boot_aosp_data_probe(k,i,d,m,u,c,mode=="hvc")}
         .map_err(|e|e.to_string())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn data_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_hvc:bool)->Result<(),String> {
+fn data_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_mode:&str)->Result<(),String> {
     doctor()
 }
 
@@ -274,12 +278,16 @@ fn dual_args(values: &[OsString]) -> Result<(&OsStr,&OsStr,&OsStr,&OsStr), Strin
     Ok((kernel,initramfs,disk,scratch))
 }
 
-fn data_bounded(values: &[OsString],hvc:bool) -> Result<(), String> {
+fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     let err = || "expected --kernel BZIMAGE --initramfs NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH".to_owned();
     let [fixed @ .., userdata_flag, userdata, cache_flag, cache] = values else { return Err(err()); };
     if userdata_flag != "--userdata" || cache_flag != "--cache" { return Err(err()); }
     let (k,i,d,m) = dual_args(fixed).map_err(|_|err())?;
-    let worker=if hvc {"--internal-aosp-hvc-data-probe-worker"} else {"--internal-aosp-data-probe-worker"};
+    let worker=match mode {
+        "gpu"=>"--internal-aosp-gpu-probe-worker",
+        "hvc"=>"--internal-aosp-hvc-data-probe-worker",
+        _=>"--internal-aosp-data-probe-worker",
+    };
     bounded(worker, &[k,i,d,m,userdata,cache], 196)?;
     println!("AOSP_FIRST_STAGE_INIT=SEEN");
     println!("AOSP_PCI_SYSTEM_GPT_READ=PASS");
@@ -287,7 +295,11 @@ fn data_bounded(values: &[OsString],hvc:bool) -> Result<(), String> {
     println!("AOSP_SECOND_STAGE_INIT=SEEN");
     println!("AOSP_PCI_USERDATA_IO=SEEN");
     println!("AOSP_DATA_MOUNT=SEEN");
-    if hvc {
+    if mode=="gpu" {
+        println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
+        println!("AOSP_GPU_CONTROL_QUEUE=PASS");
+        println!("AOSP_GPU_PROBE=PASS");
+    } else if mode=="hvc" {
         println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
         println!("AOSP_HVC_DATA_PROBE=PASS");
     } else {
@@ -339,9 +351,12 @@ fn main() -> process::ExitCode {
         [p,k,i,d,s] if p=="--internal-pci-dual-storage-worker" => dual_worker(k,i,d,s,"linux"),
         [p,k,i,d,s] if p=="--internal-aosp-mount-probe-worker" => dual_worker(k,i,d,s,"mount"),
         [p,k,i,d,s] if p=="--internal-aosp-second-stage-probe-worker" => dual_worker(k,i,d,s,"second"),
-        [p,tail @ ..] if p=="aosp-data-probe" || p=="aosp-hvc-data-probe" => data_bounded(tail,p=="aosp-hvc-data-probe"),
-        [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" || p=="--internal-aosp-hvc-data-probe-worker" =>
-            data_worker(k,i,d,m,u,c,p=="--internal-aosp-hvc-data-probe-worker"),
+        [p,tail @ ..] if p=="aosp-data-probe" => data_bounded(tail,"serial"),
+        [p,tail @ ..] if p=="aosp-hvc-data-probe" => data_bounded(tail,"hvc"),
+        [p,tail @ ..] if p=="aosp-gpu-probe" => data_bounded(tail,"gpu"),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" =>data_worker(k,i,d,m,u,c,"serial"),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-hvc-data-probe-worker" =>data_worker(k,i,d,m,u,c,"hvc"),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-gpu-probe-worker" =>data_worker(k,i,d,m,u,c,"gpu"),
         [p,tail @ ..] if p=="pci-console-smoke"=>fixture_args(tail).and_then(|(k,i)|console_bounded(k,i)),
         [p,k,i] if p=="--internal-pci-console-smoke-worker"=>console_worker(k,i),
         [p,tail @ ..] if p=="pci-gpu-smoke" => gpu_bounded(tail),

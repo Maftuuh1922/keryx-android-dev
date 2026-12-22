@@ -23,6 +23,7 @@ BOOT_DEVICES = "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0"
 VBMETA_KEYS = ("androidboot.vbmeta.size", "androidboot.vbmeta.hash_alg",
                "androidboot.vbmeta.digest")
 MAGIC = b"#BOOTCONFIG\n"
+GRAPHICS_LOGCAT = "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:I,servicemanager:I"
 
 
 def require(condition, message):
@@ -96,10 +97,14 @@ def verified_sdk_params(path):
             return params, images[0].file_size
 
 
-def render_bootconfig(params, vold_hvc=False):
+def render_bootconfig(params, vold_hvc=False, graphics_hvc=False):
+    require(not (vold_hvc and graphics_hvc), "select only one diagnostic log filter")
     values = {"androidboot.hardware": "ranchu", "androidboot.boot_devices": BOOT_DEVICES}
     values.update((key, params[key]) for key in VBMETA_KEYS)
-    if vold_hvc:
+    if graphics_hvc:
+        # Observability only: no graphics mode or security-property overrides.
+        values["androidboot.logcat"] = GRAPHICS_LOGCAT
+    elif vold_hvc:
         # The stock ranchu init service passes this existing property to logcat.
         # One explicit filter; no arbitrary guest arguments or policy override.
         values["androidboot.logcat"] = "*:S,vold:I"
@@ -120,8 +125,11 @@ def main():
     parser.add_argument("--initramfs", "--ramdisk", required=True,
                         help="exact r8 ramdisk decompressed to raw CPIO")
     parser.add_argument("--output", required=True, help="new augmented initramfs (does not overwrite)")
-    parser.add_argument("--vold-hvc", action="store_true",
-                        help="enable only stock vold log output on the ranchu diagnostic console")
+    logs = parser.add_mutually_exclusive_group()
+    logs.add_argument("--vold-hvc", action="store_true",
+                      help="enable only stock vold log output on the ranchu diagnostic console")
+    logs.add_argument("--graphics-hvc", action="store_true",
+                      help="enable allowlisted AOSP graphics and vold diagnostics only")
     args = parser.parse_args()
     try:
         with regular_input(args.initramfs) as (f, size):
@@ -130,7 +138,7 @@ def main():
             require(hashlib.sha256(original).hexdigest() == CPIO_SHA256,
                     "stock CPIO hash mismatch")
         params, system_size = verified_sdk_params(args.archive)
-        text = render_bootconfig(params, args.vold_hvc)
+        text = render_bootconfig(params, args.vold_hvc, args.graphics_hvc)
         suffix = trailer(len(original), text)
         with open(args.output, "xb") as f:
             f.write(original)

@@ -139,29 +139,37 @@ impl Pci {
     pub fn ports_many(&mut self, port: u16, width: usize, out: bool, data: &mut [u8],
         block: &Block, others: &mut [(&mut Self,&Block)]) -> io::Result<bool>
     {
-        self.ports_bus(port,width,out,data,block.asserted(),others,None)
+        self.ports_bus(port,width,out,data,block.asserted(),others,None,None)
     }
 
     pub fn data_and_console_ports(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
         block:&Block, others:&mut [(&mut Self,&Block)], diag:(&mut Self,&console::Console)) -> io::Result<bool>
     {
-        self.ports_bus(port,width,out,data,block.asserted(),others,Some(diag))
+        self.ports_bus(port,width,out,data,block.asserted(),others,Some(diag),None)
     }
 
     pub fn console_ports(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
         console:&console::Console) -> io::Result<bool>
     {
-        self.ports_bus(port,width,out,data,console.asserted(),&mut [],None)
+        self.ports_bus(port,width,out,data,console.asserted(),&mut [],None,None)
     }
 
     pub fn gpu_ports(&mut self,port:u16,width:usize,out:bool,data:&mut [u8],gpu:&gpu_transport::Transport)
         ->io::Result<bool>
     {
-        self.ports_bus(port,width,out,data,gpu.asserted(),&mut [],None)
+        self.ports_bus(port,width,out,data,gpu.asserted(),&mut [],None,None)
+    }
+
+    pub fn aosp_gpu_bus_ports(&mut self,port:u16,width:usize,out:bool,data:&mut [u8],block:&Block,
+        disks:&mut [(&mut Self,&Block)], diag:(&mut Self,&console::Console),
+        gpu:(&mut Self,&gpu_transport::Transport)) -> io::Result<bool>
+    {
+        self.ports_bus(port,width,out,data,block.asserted(),disks,Some(diag),Some(gpu))
     }
 
     fn ports_bus(&mut self, port:u16, width:usize, out:bool, data:&mut [u8],
-        irq:bool, others:&mut [(&mut Self,&Block)], mut diag:Option<(&mut Self,&console::Console)>) -> io::Result<bool>
+        irq:bool, others:&mut [(&mut Self,&Block)], mut diag:Option<(&mut Self,&console::Console)>,
+        mut gpu:Option<(&mut Self,&gpu_transport::Transport)>) -> io::Result<bool>
     {
         if !((ADDRESS..ADDRESS+4).contains(&port) || (DATA..DATA+4).contains(&port)) {return Ok(false);}
         if !matches!(width,1|2|4) || data.len()%width!=0 {
@@ -182,7 +190,12 @@ impl Pci {
                 if !out {word.fill(0xff);}
                 continue;
             };
-            if let Some((transport,device)) = diag.as_mut().filter(|(endpoint,_)|endpoint.slot==slot) {
+            if let Some((transport,device)) = gpu.as_mut().filter(|(endpoint,_)|endpoint.slot==slot) {
+                if !out {
+                    let cfg=transport.config(slot,device.asserted());
+                    word.copy_from_slice(&cfg[offset..offset+width]);
+                } else {transport.config_write(offset,word);}
+            } else if let Some((transport,device)) = diag.as_mut().filter(|(endpoint,_)|endpoint.slot==slot) {
                 if !out {
                     let cfg=transport.config(slot,device.asserted());
                     word.copy_from_slice(&cfg[offset..offset+width]);
@@ -360,6 +373,31 @@ mod tests {
         assert!(!p.mmio_enabled());
         cfg(&mut p,&b,3,4,Some(6));
         assert!(p.mmio_enabled());
+    }
+
+    #[test]
+    fn stock_mixed_bus_preserves_six_fixed_endpoints_and_independent_interrupt_masks(){
+        let (mut system,mut cache,mut user,mut metadata)=(Pci::aosp_system(),Pci::cache(),Pci::userdata(),Pci::metadata());
+        let (mut gpu,mut diag)=(Pci::gpu_2d(),Pci::output_console());
+        let (g,c,b)=(gpu_transport::Transport::default(),console::Console::default(),Block::new(vec![0;512]));
+        let mut disks=[(&mut cache,&b),(&mut user,&b),(&mut metadata,&b)];
+        let mut cfg=|slot:u32,off:u32,write:Option<u32>|{
+            let mut addr=(0x8000_0000|(slot<<11)|off).to_le_bytes();
+            system.aosp_gpu_bus_ports(0xcf8,4,true,&mut addr,&b,&mut disks,(&mut diag,&c),(&mut gpu,&g)).unwrap();
+            let mut v=write.unwrap_or(0).to_le_bytes();
+            system.aosp_gpu_bus_ports(0xcfc,4,write.is_some(),&mut v,&b,&mut disks,(&mut diag,&c),(&mut gpu,&g)).unwrap();
+            u32::from_le_bytes(v)
+        };
+        let mut bars=std::collections::BTreeSet::new();
+        for (slot,id) in [(2,0x1050),(3,0x1042),(4,0x1042),(5,0x1042),(6,0x1042),(7,0x1043)] {
+            assert_eq!(cfg(slot,0,None),id<<16|0x1af4);
+            assert_eq!(cfg(slot,0x3c,None)&0xffff,0x0105);
+            assert!(bars.insert(cfg(slot,0x10,None)));
+        }
+        assert_eq!(cfg(8,0,None),u32::MAX);
+        cfg(2,4,Some(0x0406));
+        assert!(gpu.mmio_enabled() && gpu.bus_master_enabled() && !gpu.intx(true));
+        assert!(diag.intx(true) && system.intx(true) && user.intx(true));
     }
 
     #[test]

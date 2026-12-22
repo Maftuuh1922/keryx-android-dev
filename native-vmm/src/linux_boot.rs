@@ -15,8 +15,10 @@ mod virtio_gpu_transport;
 mod gpu_frame_proof;
 #[path = "aosp_hvc_log.rs"]
 mod aosp_hvc_log;
+#[path = "aosp_graphics_log.rs"]
+mod aosp_graphics_log;
 use std::{collections::VecDeque, fs::OpenOptions, io::{Read,Write},
-    os::unix::fs::{MetadataExt,OpenOptionsExt}, path::Path};
+    os::unix::fs::{MetadataExt,OpenOptionsExt}, path::Path, time::{Duration,Instant}};
 
 const RAM: usize = 384 * 1024 * 1024;
 const DATA_RAM: usize = 1536 * 1024 * 1024;
@@ -57,6 +59,7 @@ enum Goal {
     AospSecondStage,
     AospData,
     AospHvcData,
+    AospGpu,
     PciConsole,
     PciGpu,
 }
@@ -69,13 +72,14 @@ impl Goal {
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
             Self::AospPciGpt => AOSP_PCI_BOOT_ARGS,
             Self::PciDualStorage | Self::PciConsole | Self::PciGpu => PCI_STORAGE_BOOT_ARGS,
-            Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData => AOSP_MOUNT_BOOT_ARGS,
+            Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu => AOSP_MOUNT_BOOT_ARGS,
         }
     }
     fn aosp_mount_lane(self) -> bool {
-        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData)
+        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu)
     }
-    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData) }
+    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu) }
+    fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu)}
     fn ram_size(self) -> usize { if self.data_lane() { DATA_RAM } else { RAM } }
     fn description(self) -> &'static str {
         match self {
@@ -89,6 +93,7 @@ impl Goal {
             Self::AospSecondStage => "genuine AOSP second-stage init plus both disks' I/O",
             Self::AospData => "stock AOSP late /data mount with actual userdata I/O",
             Self::AospHvcData => "stock AOSP late /data evidence from the HVC1 vold log",
+            Self::AospGpu => "stock AOSP HVC1 /data and completed VirtIO GPU control command",
             Self::PciConsole => "guest two-port VirtIO PCI console proof",
             Self::PciGpu => "guest DRM page flip and exact VirtIO GPU 2D scanout",
         }
@@ -175,6 +180,9 @@ impl Layout {
         }
         if goal.aosp_mount_lane() {
             let text=check_bootconfig(initrd)?;
+            if goal==Goal::AospGpu && !aosp_graphics_log::fixed_property_present(text) {
+                return Err(invalid("AOSP GPU probe requires the exact fixed graphics HVC bootconfig filter"));
+            }
             if goal==Goal::AospHvcData {
                 let mut declarations=text.split_inclusive(|b|*b==b'\n').filter(|line|
                     line.starts_with(b"androidboot.logcat "));
@@ -470,6 +478,7 @@ struct AospLog {
     data_mounted: bool,
     late_diag: usize,
     data_trace_bytes: usize,
+    graphics: Option<aosp_graphics_log::Graphics>,
 }
 impl AospLog {
     fn receive(&mut self, byte: u8) {
@@ -526,7 +535,7 @@ impl AospLog {
             // Stream a hard-capped, sanitized serial transcript as it happens;
             // it is diagnostic only, never accepts a success marker on its own.
             const DATA_TRACE_LIMIT: usize = 384 * 1024;
-            if self.data_trace_bytes < DATA_TRACE_LIMIT {
+            if self.graphics.is_none() && self.data_trace_bytes < DATA_TRACE_LIMIT {
                 let safe: String = String::from_utf8_lossy(&self.line).chars()
                     .filter(|c| !c.is_control()).collect();
                 if self.data_trace_bytes + safe.len() + 32 <= DATA_TRACE_LIMIT {
@@ -535,6 +544,7 @@ impl AospLog {
                 }
             }
             if let Some(body) = kernel_log_body_task(&self.line, true) {
+                if let Some(g)=&mut self.graphics{g.com1(body);}
                 if !self.data_mounted && fs_mgr_data_mount_success(body) {
                     let line = String::from_utf8_lossy(&self.line);
                     eprintln!("AOSP guest COM1 /data mount evidence: {}", line.trim_end_matches('\r'));
@@ -617,7 +627,7 @@ impl ConsoleRun {
 impl virtio_gpu_2d::GuestMemory for Mapping {
     fn size(&self)->usize {self.length}
     fn read(&self,addr:usize,out:&mut [u8])->Result<()> {
-        if addr.checked_add(out.len()).is_none_or(|end|end>self.length) {
+        if addr.checked_add(out.len()).map_or(true, |end|end>self.length) {
             return Err(invalid("GPU DMA transfer exceeds registered guest RAM"));
         }
         // The generic variable read helper caps each piece at a PIO page.
@@ -797,30 +807,26 @@ impl Devices {
         let off=usize::try_from(u64::from_le_bytes(run.read(RUN_IO_DATA_OFFSET)?)).map_err(|_|invalid("KVM I/O offset overflow"))?;
         if off<RUN_MIN_SIZE || !matches!(width,1|2|4) || count==0 { return Err(invalid("bad Linux PIO transfer header")); }
         let bytes=width.checked_mul(count).filter(|n|*n<=MAX_PIO_BYTES).ok_or_else(||invalid("Linux PIO transfer exceeds the size budget"))?;
-        if let Some(gpu)=gpu.filter(|_|(0xcf8..=0xcff).contains(&port)) {
-            if !matches!(dir,0|KVM_EXIT_IO_OUT){return Err(invalid("unknown Linux PIO direction"));}
-            let out=dir==KVM_EXIT_IO_OUT;
-            let mut data=if out{run.read_dynamic(off,bytes)?}else{vec![0xff;bytes]};
-            if gpu.pci.gpu_ports(port,width,out,&mut data,&gpu.device)? {
-                if !out{run.put(off,&data)?;}
-                return Ok(());
-            }
-        }
-        if (0xcf8..=0xcff).contains(&port) && (pci.is_some()||console.is_some()) {
+        if (0xcf8..=0xcff).contains(&port) && (pci.is_some()||console.is_some()||gpu.is_some()) {
             if !matches!(dir,0|KVM_EXIT_IO_OUT) {return Err(invalid("unknown Linux PIO direction"));}
             let mut data=if dir==KVM_EXIT_IO_OUT {run.read_dynamic(off,bytes)?} else {vec![0xff;bytes]};
             let out=dir==KVM_EXIT_IO_OUT;
-            let handled=match (pci,console) {
-                (Some((transport,block)),diag)=>{
-                    let mut others:Vec<_>=companions.iter_mut().map(|row|(&mut row.transport,&row.disk)).collect();
-                    if let Some(c)=diag {
-                        transport.data_and_console_ports(port,width,out,&mut data,block,&mut others,(&mut c.pci,&c.device))?
-                    } else {
-                        transport.ports_many(port,width,out,&mut data,block,&mut others)?
+            let handled=match (pci,console,gpu) {
+                (Some((transport,block)),diag,gfx)=>{
+                    let mut disks:Vec<_>=companions.iter_mut().map(|row|(&mut row.transport,&row.disk)).collect();
+                    match (diag,gfx) {
+                        (Some(c),Some(g))=>transport.aosp_gpu_bus_ports(port,width,out,&mut data,block,&mut disks,
+                            (&mut c.pci,&c.device),(&mut g.pci,&g.device))?,
+                        (Some(c),None)=>transport.data_and_console_ports(port,width,out,&mut data,block,&mut disks,
+                            (&mut c.pci,&c.device))?,
+                        (None,None)=>transport.ports_many(port,width,out,&mut data,block,&mut disks)?,
+                        _=>return Err(invalid("unexpected GPU setup without stock HVC transport")),
                     }
                 }
-                (None,Some(c))=>c.pci.console_ports(port,width,out,&mut data,&c.device)?,
-                (None,None)=>false,
+                (None,Some(c),None)=>c.pci.console_ports(port,width,out,&mut data,&c.device)?,
+                (None,None,Some(g))=>g.pci.gpu_ports(port,width,out,&mut data,&g.device)?,
+                (None,None,None)=>false,
+                _=>return Err(invalid("unexpected composite PCI bus setup")),
             };
             if handled {
                 if !out {run.put(off,&data)?;}
@@ -1009,8 +1015,22 @@ fn check_distinct_scratch(ids:[(u64,u64);3], image_path:&Path, initrd_path:&Path
     Ok(())
 }
 
-pub fn boot_aosp_data_probe(image_path:&Path, initrd_path:&Path, disk_path:&Path,
-    metadata_path:&Path, userdata_path:&Path, cache_path:&Path, hvc:bool) -> Result<()> {
+pub fn boot_aosp_data_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path,
+    metadata_path:&Path,userdata_path:&Path,cache_path:&Path,hvc:bool)->Result<()>
+{
+    let goal=if hvc {Goal::AospHvcData}else{Goal::AospData};
+    boot_aosp_data_fixture(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,goal)
+}
+
+pub fn boot_aosp_gpu_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path,
+    metadata_path:&Path,userdata_path:&Path,cache_path:&Path)->Result<()>
+{
+    boot_aosp_data_fixture(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,Goal::AospGpu)
+}
+
+fn boot_aosp_data_fixture(image_path:&Path,initrd_path:&Path,disk_path:&Path,
+    metadata_path:&Path,userdata_path:&Path,cache_path:&Path,goal:Goal)->Result<()>
+{
     let disk = virtio_block::Device::open_mount_system_file(disk_path)
         .map_err(|e| at("open read-only AOSP PCI system disk fixture",e))?;
     let metadata = virtio_block::Device::open_scratch(metadata_path,&disk)
@@ -1022,7 +1042,6 @@ pub fn boot_aosp_data_probe(image_path:&Path, initrd_path:&Path, disk_path:&Path
     let ids = [&metadata,&userdata,&cache].map(virtio_block::Device::pinned_scratch_identity);
     let [Some(meta),Some(data),Some(cache_id)] = ids else { return Err(invalid("scratch identity not pinned")); };
     check_distinct_scratch([meta,data,cache_id],image_path,initrd_path)?;
-    let goal=if hvc {Goal::AospHvcData} else {Goal::AospData};
     run_linux_fixture(image_path,initrd_path,goal,Some(disk),
         vec![CompanionPci::cache(cache),CompanionPci::userdata(userdata),CompanionPci::metadata(metadata)])
 }
@@ -1068,6 +1087,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
             pci_probe: goal == Goal::AospPciGpt || goal.aosp_mount_lane(),
             mounts: goal.aosp_mount_lane(),
             data_probe: goal.data_lane(),
+            graphics: (goal==Goal::AospGpu).then(aosp_graphics_log::Graphics::default),
             ..AospLog::default()
         }),
         storage_goal: matches!(goal, Goal::VirtioStorage | Goal::PciStorage),
@@ -1079,13 +1099,17 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     let mut block_irq = false;
     let mut console_irq = false;
     let mut gpu_irq = false;
-    let mut gpu = (goal==Goal::PciGpu).then(GpuRun::new);
-    let mut console = matches!(goal,Goal::PciConsole|Goal::AospHvcData).then(ConsoleRun::new);
-    let mut hvc_mount = (goal==Goal::AospHvcData).then(aosp_hvc_log::MountLog::default);
+    let mut gpu = matches!(goal,Goal::PciGpu|Goal::AospGpu).then(GpuRun::new);
+    let mut console = (goal==Goal::PciConsole||goal.hvc_data_lane()).then(ConsoleRun::new);
+    let mut hvc_mount = goal.hvc_data_lane().then(aosp_hvc_log::MountLog::default);
+    let mut gpu_control_reported=false;
+    let mut gpu_scanout_reported=false;
+    let mut gpu_grace_started=None;
+    let vm_started=Instant::now();
     let mut saw_hvc_traffic = false;
     let mut pci = match goal {
         Goal::PciStorage => Some(virtio_pci::Pci::linux()),
-        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
+        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::AospGpu | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
         _ => None,
     };
     let mut userdata_reported = false;
@@ -1119,7 +1143,8 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                 let (irq,asserted)=match &pci {
                     Some(p)=>(virtio_pci::IRQ,p.asserted(device) ||
                         companions.iter().any(|row|row.transport.asserted(&row.disk)) ||
-                        console.as_ref().is_some_and(|c|c.pci.intx(c.device.asserted()))),
+                        console.as_ref().is_some_and(|c|c.pci.intx(c.device.asserted())) ||
+                        gpu.as_ref().is_some_and(|g|g.pci.intx(g.device.asserted()))),
                     None=>(virtio_block::IRQ,device.asserted()),
                 };
                 if block_irq!=asserted {
@@ -1146,7 +1171,9 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     return Err(invalid("VirtIO console diagnostic bytes exceeded their retention budget"));
                 }
                 if let Some(log)=&mut hvc_mount {
-                    log.receive(&console.device.take_diagnostic());
+                    let bytes=console.device.take_diagnostic();
+                    log.receive(&bytes);
+                    if let Some(g)=devices.aosp.as_mut().and_then(|d|d.graphics.as_mut()){g.hvc(&bytes);}
                     if !saw_hvc_traffic && log.captured_bytes()!=0 {
                         eprintln!("AOSP guest HVC1 transport: received diagnostic bytes from the second output queue");
                         saw_hvc_traffic=true;
@@ -1157,12 +1184,28 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
             }
             if let Some(gpu)=&mut gpu {
                 let new=gpu.pci.intx(gpu.device.asserted());
-                if new!=gpu_irq {
+                if disk.is_none() && new!=gpu_irq {
                     with_input(&vm,KVM_IRQ_LINE,&IrqLine{irq:virtio_pci::IRQ,level:u32::from(new)})
                         .map_err(|e|at("KVM_IRQ_LINE (VirtIO GPU)",e))?;
                     gpu_irq=new;
                 }
-                if gpu.observe(devices.proof,output)?{return Ok(());}
+                if goal==Goal::PciGpu && gpu.observe(devices.proof,output)?{return Ok(());}
+                if goal==Goal::AospGpu {
+                    if let Some(info)=gpu.device.completed_display_info() {
+                        if !gpu_control_reported {
+                            eprintln!("AOSP PCI GPU control evidence: 0000:00:02.0 completed GET_DISPLAY_INFO ({}x{}, {} scanout)",
+                                info.width,info.height,info.scanouts);
+                            gpu_control_reported=true;
+                        }
+                    }
+                    if !gpu_scanout_reported && gpu.device.core().transfers()>0 {
+                        if let Some(frame)=gpu.device.core().frame() {
+                            eprintln!("AOSP PCI GPU scanout diagnostic: completed 2D transfer and visible flush ({}x{}); content unverified",
+                                frame.width,frame.height);
+                            gpu_scanout_reported=true;
+                        }
+                    }
+                }
             }
             if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu) {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
@@ -1235,16 +1278,37 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                     let stage_proof = match goal {
                         Goal::AospData => log.second_stage && userdata_reported && log.data_mounted,
-                        Goal::AospHvcData => log.second_stage && userdata_reported &&
+                        Goal::AospHvcData | Goal::AospGpu => log.second_stage && userdata_reported &&
                             hvc_mount.as_ref().and_then(|h|h.exact_line()).is_some(),
                         Goal::AospSecondStage => log.second_stage,
                         _ => log.mounted == ALL_MOUNTS,
                     };
                     if aosp_reported && gpt_reported && scratch_reported && stage_proof {
-                        if let Some(line)=hvc_mount.as_ref().and_then(|h|h.exact_line()) {
-                            eprintln!("AOSP guest HVC1 /data mount evidence: {line}");
+                        if goal==Goal::AospGpu {
+                            if gpu_control_reported {
+                                let start=gpu_grace_started.get_or_insert_with(||{
+                                    if let Some(line)=hvc_mount.as_ref().and_then(|h|h.exact_line()){
+                                        eprintln!("AOSP guest HVC1 /data mount evidence: {line}");
+                                    }
+                                    Instant::now()
+                                });
+                                let failed=log.graphics.as_ref().is_some_and(|g|g.hard_failure_seen());
+                                if failed || log.panic || start.elapsed()>=Duration::from_secs(12) ||
+                                    vm_started.elapsed()>=Duration::from_secs(185)
+                                {
+                                    let outcome=if failed {"matched a stock graphics failure"}
+                                        else if log.panic {"guest kernel panicked after control/data proof"}
+                                        else {"no classified terminal graphics error before observation ended"};
+                                    eprintln!("AOSP GPU graphics observation: {outcome}; UI unverified");
+                                    return Ok(());
+                                }
+                            }
+                        } else {
+                            if let Some(line)=hvc_mount.as_ref().and_then(|h|h.exact_line()) {
+                                eprintln!("AOSP guest HVC1 /data mount evidence: {line}");
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
                     }
                     if log.panic {
                         return Err(invalid(format!(
@@ -1264,7 +1328,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     })();
     if result.is_err() {
         let tail=devices.serial_tail();
-        if !tail.is_empty(){eprintln!("Linux guest COM1 diagnostic tail:\n{tail}");}
+        if goal!=Goal::AospGpu && !tail.is_empty(){eprintln!("Linux guest COM1 diagnostic tail:\n{tail}");}
     }
     result
 }
@@ -1425,6 +1489,31 @@ mod tests {
         assert!(check_bootconfig(&init).is_err());
         assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospMount).is_err());
         assert!(Layout::parse(&synthetic(), b"070701 fixture", Goal::AospPciGpt).is_ok());
+    }
+
+    #[test]
+    fn aosp_gpu_lane_uses_stock_mount_args_and_only_its_fixed_log_filter() {
+        fn init_with(filter:&[u8])->Vec<u8>{
+            let mut out=b"070701 minimal fixture".to_vec();
+            let mut text=b"androidboot.hardware = ranchu\n".to_vec();
+            text.extend_from_slice(filter);
+            text.push(0);
+            let sum=text.iter().fold(0u32,|n,b|n+u32::from(*b));
+            out.extend_from_slice(&text);
+            out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            out.extend_from_slice(&sum.to_le_bytes());
+            out.extend_from_slice(b"#BOOTCONFIG\n");
+            out
+        }
+        assert_eq!(Goal::AospGpu.cmdline(),Goal::AospHvcData.cmdline());
+        assert!(Goal::AospGpu.hvc_data_lane());
+        assert_eq!(Goal::AospGpu.ram_size(),DATA_RAM);
+        let graphics=init_with(aosp_graphics_log::PROPERTY_LINE);
+        let vold=init_with(aosp_hvc_log::PROPERTY_LINE);
+        assert!(Layout::parse(&synthetic(),&graphics,Goal::AospGpu).is_ok());
+        assert!(Layout::parse(&synthetic(),&vold,Goal::AospGpu).is_err());
+        assert!(Layout::parse(&synthetic(),&vold,Goal::AospHvcData).is_ok());
+        assert!(Layout::parse(&synthetic(),&graphics,Goal::AospHvcData).is_err());
     }
 
     #[test]

@@ -68,14 +68,19 @@ pub struct Cursor{
     pub resource:u32,pub x:u32,pub y:u32,pub hot_x:u32,pub hot_y:u32,
 }
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DisplayInfoReceipt { pub width:u32, pub height:u32, pub scanouts:u32 }
+
 #[derive(Default)]
 pub struct Transport{
     device_select:u32,driver_select:u32,accepted:u64,status:u8,selected:usize,
     queues:[Queue;2], irq:bool, core:Gpu2d, cursor:Cursor,
+    display_info:Option<DisplayInfoReceipt>,
 }
 impl Transport {
     pub fn asserted(&self)->bool{self.irq}
     pub fn core(&self)->&Gpu2d{&self.core}
+    pub fn completed_display_info(&self)->Option<DisplayInfoReceipt>{self.display_info}
     pub fn cursor(&self)->Cursor{
         if self.core.resource_dimensions(self.cursor.resource).is_some(){self.cursor}
         else {Cursor{resource:0,..self.cursor}}
@@ -258,12 +263,25 @@ impl Transport {
             let mut request=vec![0;c.req_size];
             let mut p=0;
             for b in &c.req{m.read(b.start,&mut request[p..p+b.len()])?;p+=b.len();}
+            let mut display_info=None;
             let bytes=if i==1{
                 self.cursor_command(&request)?;
                 0
             }else{
                 let mut reply=vec![0;c.reply_size];
                 let used=self.core.execute(m,&request,&mut reply)?;
+                if request.len()==gpu::HEADER_BYTES && used==gpu::DISPLAY_INFO_BYTES &&
+                    u32::from_le_bytes(request[0..4].try_into().unwrap())==gpu::GET_DISPLAY_INFO &&
+                    u32::from_le_bytes(reply[0..4].try_into().unwrap())==gpu::OK_DISPLAY_INFO
+                {
+                    let field=|at|u32::from_le_bytes(reply[at..at+4].try_into().unwrap());
+                    if field(gpu::HEADER_BYTES+16)==1 {
+                        display_info=Some(DisplayInfoReceipt {
+                            width:field(gpu::HEADER_BYTES+8),height:field(gpu::HEADER_BYTES+12),
+                            scanouts:gpu::NUM_SCANOUTS,
+                        });
+                    }
+                }
                 let mut p=0;
                 for b in &c.reply{
                     let n=(used-p).min(b.len());
@@ -279,6 +297,9 @@ impl Transport {
             m.write(at+4,&(bytes as u32).to_le_bytes())?;
             fence(Ordering::Release);
             m.write(rings.device.start+2,&q.used.wrapping_add(1).to_le_bytes())?;
+            // This is guest-triggered and recorded only after response DMA and
+            // successful used-ring publication, never for a PCI enumeration.
+            if display_info.is_some(){self.display_info=display_info;}
             self.queues[i].seen=q.seen.wrapping_add(1);
             self.queues[i].used=q.used.wrapping_add(1);
             fence(Ordering::SeqCst);
@@ -373,6 +394,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(read(&m,0x9010).unwrap()),640);
         assert_eq!(u32::from_le_bytes(read(&m,0x9014).unwrap()),480);
         assert_eq!(u32::from_le_bytes(read(&m,0x9018).unwrap()),1);
+        assert_eq!(t.completed_display_info(),Some(DisplayInfoReceipt{width:640,height:480,scanouts:1}));
         assert!(t.asserted());
         assert_eq!(read_reg::<1>(&mut t,&mut m,ISR_BASE),[1]);
         assert!(!t.asserted());
@@ -403,6 +425,7 @@ mod tests {
         assert!(kick(&mut t,&mut m,0).is_err());
         assert_ne!(read_reg::<1>(&mut t,&mut m,20)[0]&STATUS_NEEDS_RESET,0);
         assert_eq!(u16::from_le_bytes(read(&m,maps(0).2+2).unwrap()),0);
+        assert!(t.completed_display_info().is_none());
         assert!(!t.asserted());
     }
 }
