@@ -739,3 +739,24 @@ stock init/encrypted-data/GPU proof; it must fail rather than fabricate
 a service or frame. These are separate gates: Linux aperture proof,
 Android driver registration, then actual supported gralloc ping,
 native-handle import/lifetime, SurfaceFlinger drawing and HWC post.
+
+The independent Linux PCI guest passed with three actual allocations and
+frees, 24,576 bytes scrubbed, and six status receipts
+([native KVM CI 50974208535](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50974208535/job/157366681853)).
+The separate stock image in that run configured BAR1 and read the actual
+handle and validated ping-page echoes; it did not pass the overall gate
+because userdata and the allocator service had not completed.
+
+The opt-in `aosp-address-service-probe` implements normal Goldfish
+host-memory allocator selector 5 (not shared-slot selector 6). The
+stock driver uses synchronous MMIO and does not enable PCI bus
+mastering; both mailbox directions are limited to the validated 40-byte
+ordinary guest RAM span. A mapping requires an entire, exclusively
+owned live BAR1 reservation, actual zeroing, and a real mailbox reply;
+free and handle destruction release only that owner's mappings.
+Unsupported or overlapping requests receive failure, never a dummy
+graphics result. The new CI requires stock /data and GPU evidence
+plus genuine selector-5 open and map receipts with cumulative
+mailbox counts. An observed guest write in a mapped range is additional
+diagnostic evidence, not a rendered Android frame. This gate is not
+a claim that SurfaceFlinger or Launcher works.

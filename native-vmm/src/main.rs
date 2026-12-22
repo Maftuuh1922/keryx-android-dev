@@ -55,6 +55,7 @@ Android Agent native VMM (Linux x86-64)
   aosp-host-gles-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-context-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-egl-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
+  aosp-address-service-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-address-space-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-visual-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA
   aosp-visual-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA
@@ -163,7 +164,8 @@ fn visual_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_ou
 fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,mode:&str)->Result<(),String> {
     linux_kvm::arm_deadline(194);
     let [k,i,d,m,u,c]=[k,i,d,m,u,c].map(Path::new);
-    if mode=="address-space" {linux_kvm::boot_aosp_address_space_probe(k,i,d,m,u,c)}
+    if mode=="address-service" {linux_kvm::boot_aosp_address_service_probe(k,i,d,m,u,c)}
+    else if mode=="address-space" {linux_kvm::boot_aosp_address_space_probe(k,i,d,m,u,c)}
     else if mode=="host-gles" {linux_kvm::boot_aosp_host_gles_probe(k,i,d,m,u,c)}
     else if mode=="host-context" {linux_kvm::boot_aosp_host_context_probe(k,i,d,m,u,c)}
     else if mode=="host-egl" {linux_kvm::boot_aosp_host_egl_probe(k,i,d,m,u,c)}
@@ -494,6 +496,7 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     if userdata_flag != "--userdata" || cache_flag != "--cache" { return Err(err()); }
     let (k,i,d,m) = dual_args(fixed).map_err(|_|err())?;
     let worker=match mode {
+        "address-service"=>"--internal-aosp-address-service-probe-worker",
         "address-space"=>"--internal-aosp-address-space-probe-worker",
         "host-gles"=>"--internal-aosp-host-gles-probe-worker",
         "host-context"=>"--internal-aosp-host-context-probe-worker",
@@ -512,7 +515,11 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     println!("AOSP_SECOND_STAGE_INIT=SEEN");
     println!("AOSP_PCI_USERDATA_IO=SEEN");
     println!("AOSP_DATA_MOUNT=SEEN");
-    if mode=="address-space" {
+    if mode=="address-service" {
+        println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
+        println!("AOSP_GPU_CONTROL_QUEUE=PASS");
+        println!("AOSP_ADDRESS_SERVICE=PASS");
+    } else if mode=="address-space" {
         println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
         println!("AOSP_GPU_CONTROL_QUEUE=PASS");
         println!("AOSP_ADDRESS_SPACE_DRIVER=PASS");
@@ -623,6 +630,7 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-host-visual-probe" => visual_bounded(tail,true),
         [p,k,i,d,m,u,c,out] if p=="--internal-aosp-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out,false),
         [p,k,i,d,m,u,c,out] if p=="--internal-aosp-host-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out,true),
+        [p,tail @ ..] if p=="aosp-address-service-probe" => data_bounded(tail,"address-service"),
         [p,tail @ ..] if p=="aosp-address-space-probe" => data_bounded(tail,"address-space"),
         [p,tail @ ..] if p=="aosp-host-gles-probe" => data_bounded(tail,"host-gles"),
         [p,tail @ ..] if p=="aosp-host-context-probe" => data_bounded(tail,"host-context"),
@@ -633,6 +641,7 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-gpu-probe" => data_bounded(tail,"gpu"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" =>data_worker(k,i,d,m,u,c,"serial"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-hvc-data-probe-worker" =>data_worker(k,i,d,m,u,c,"hvc"),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-address-service-probe-worker" =>data_worker(k,i,d,m,u,c,"address-service"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-address-space-probe-worker" =>data_worker(k,i,d,m,u,c,"address-space"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-host-gles-probe-worker" =>data_worker(k,i,d,m,u,c,"host-gles"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-host-context-probe-worker" =>data_worker(k,i,d,m,u,c,"host-context"),

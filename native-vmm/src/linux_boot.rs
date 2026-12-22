@@ -84,6 +84,7 @@ enum Goal {
     AospVisual,
     AospHostVisual,
     AospAddressSpace,
+    AospAddressService,
     PciAddressSpace,
     AospHostEgl,
     AospHostContext,
@@ -104,7 +105,7 @@ impl Goal {
         match self {
             Self::LinuxPid1 => BOOT_ARGS,
             Self::GoldfishPipe { .. } | Self::GoldfishRender { .. } | Self::GoldfishTriangle { .. } | Self::GoldfishTexture { .. } | Self::GoldfishConfig { .. } | Self::GoldfishFbo { .. } | Self::GoldfishHostDraw { .. } => GOLDFISH_BOOT_ARGS,
-            Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospAddressSpace | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles => AOSP_GOLDFISH_BOOT_ARGS,
+            Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospAddressSpace | Self::AospAddressService | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles => AOSP_GOLDFISH_BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
@@ -114,12 +115,12 @@ impl Goal {
         }
     }
     fn aosp_mount_lane(self) -> bool {
-        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu | Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospAddressSpace | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles)
+        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu | Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospAddressSpace | Self::AospAddressService | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles)
     }
-    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles) }
-    fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
-    fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
-    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::GoldfishConfig { .. }|Self::GoldfishFbo { .. }|Self::GoldfishHostDraw { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospAddressService|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles) }
+    fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospAddressService|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospAddressService|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::GoldfishConfig { .. }|Self::GoldfishFbo { .. }|Self::GoldfishHostDraw { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospAddressSpace|Self::AospAddressService|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
     fn ram_size(self) -> usize { if self.data_lane() { DATA_RAM } else { RAM } }
     fn description(self) -> &'static str {
         match self {
@@ -146,6 +147,7 @@ impl Goal {
             Self::AospEglBootstrap => "stock AOSP HVC1 /data, VirtIO GPU control and Rust EGL-unavailable diagnostic read",
             Self::AospVisual => "stock AOSP visual capture from actual complete guest scanout",
             Self::AospHostVisual => "stock AOSP system driver and actual complete guest scanout",
+            Self::AospAddressService => "stock Goldfish allocator service and mapped BAR allocation",
             Self::AospAddressSpace => "stock Goldfish address-space driver and actual registered ping page",
             Self::PciAddressSpace => "real guest Goldfish PCI shared aperture read/write/zero reuse",
             Self::AospHostEgl => "stock AOSP real system EGL driver version and offscreen configuration read",
@@ -267,7 +269,7 @@ impl Layout {
         }
         if goal.aosp_mount_lane() {
             let text=check_bootconfig(initrd)?;
-            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_goldfish_bootconfig(text) {
+            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospAddressService|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_goldfish_bootconfig(text) {
                 return Err(invalid("AOSP Goldfish probe requires the exact stock fixture bootconfig fields"));
             }
             if goal==Goal::AospGpu && !aosp_graphics_log::fixed_property_present(text) {
@@ -918,8 +920,13 @@ struct AddressRun {
     linux:bool,
     configured_reported:bool,
     handle_reported:bool,
+    service:bool,
+    service_open_reported:bool,
+    service_map_reported:bool,
+    service_write_reported:bool,
+    last_sample:Option<Instant>,
 }
-struct AddressMemory<'a>{ram:&'a mut Mapping,backing:&'a mut Mapping,dma_enabled:bool}
+struct AddressMemory<'a>{ram:&'a mut Mapping,backing:&'a mut Mapping}
 impl goldfish_address_space::AddressSpaceMemory for AddressMemory<'_>{
     fn zero_aperture(&mut self,offset:u64,len:usize)->bool {
         let Ok(start)=usize::try_from(offset)else{return false;};
@@ -934,8 +941,13 @@ impl goldfish_address_space::AddressSpaceMemory for AddressMemory<'_>{
     }
     fn read_guest_ping(&mut self,gpa:u64)->Option<[u8;goldfish_address_space::PING_BYTES]>{
         let start=usize::try_from(gpa).ok()?;
-        if !self.dma_enabled || !self.writable_guest_ram(gpa,goldfish_address_space::PING_BYTES){return None;}
+        if !self.writable_guest_ram(gpa,goldfish_address_space::PING_BYTES){return None;}
         self.ram.read::<{goldfish_address_space::PING_BYTES}>(start).ok()
+    }
+    fn write_guest_ping(&mut self,gpa:u64,record:&[u8;goldfish_address_space::PING_BYTES])->bool{
+        // Synchronous mailbox copied during MMIO; the stock driver enables
+        // memory decoding, not bus mastering. Both directions are bounded RAM.
+        self.writable_guest_ram(gpa,record.len())&&self.ram.put(gpa as usize,record).is_ok()
     }
 }
 impl AddressRun{
@@ -945,7 +957,7 @@ impl AddressRun{
         let backing=Mapping::new(length,MAP_PRIVATE|MAP_ANONYMOUS,-1).map_err(|e|at("Goldfish shared aperture",e))?;
         let model=goldfish_address_space::AddressSpace::new(AREA_BASE,AREA_SIZE).ok_or_else(||invalid("Goldfish aperture layout"))?;
         Ok(Self{pci:goldfish_address_space_pci::AddressPci::new(),model,backing,config:0,mapped:false,linux,
-            configured_reported:false,handle_reported:false})
+            configured_reported:false,handle_reported:false,service:false,service_open_reported:false,service_map_reported:false,service_write_reported:false,last_sample:None})
     }
     fn sync_aperture(&mut self,vm:&File)->Result<()>{
         use goldfish_address_space_pci::{AREA_BASE,AREA_SIZE};
@@ -1006,7 +1018,7 @@ impl AddressRun{
         if data.len()!=4{return Err(invalid("Goldfish control MMIO expects 32-bit register"));}
         if write{
             let value=u32::from_le_bytes(data.try_into().unwrap());
-            let mut mem=AddressMemory{ram,backing:&mut self.backing,dma_enabled:self.pci.bus_master_enabled()};
+            let mut mem=AddressMemory{ram,backing:&mut self.backing};
             let result=self.model.write(offset,4,value,&mut mem);
             if let Err(e)=result{
                 self.observe_stock();
@@ -1028,6 +1040,11 @@ impl AddressRun{
         !self.linux&&self.mapped&&self.model.configured()&&p.page_seen&&p.phys_seen&&p.handles_created>0&&p.handle_echoes>0&&
             p.ping_registrations>0&&p.ping_echoes>0
     }
+    fn stock_service_proof(&self)->bool{
+        let p=self.model.progress();
+        self.stock_proof()&&self.service_open_reported&&self.service_map_reported&&
+            p.service_opens>0&&p.service_maps>0&&p.service_reply_writes>=p.service_opens.saturating_add(p.service_maps).saturating_add(p.service_frees)
+    }
     fn observe_stock(&mut self){
         if self.linux{return;}
         let p=self.model.progress();
@@ -1039,9 +1056,27 @@ impl AddressRun{
             self.handle_reported=true;
             eprintln!("AOSP Goldfish address-space driver: guest handle and validated ping page echoed");
         }
+        if !self.service||!self.handle_reported{return;}
+        if p.service_opens>0&&!self.service_open_reported{
+            self.service_open_reported=true;
+            eprintln!("AOSP Goldfish host allocator: guest selector5 opened with actual mailbox reply");
+        }
+        if self.service_open_reported&&p.service_maps>0&&p.service_reply_writes>=2&&!self.service_map_reported{
+            self.service_map_reported=true;
+            eprintln!("AOSP Goldfish host allocator: guest mapped an exclusive BAR1 allocation with actual mailbox reply");
+        }
+        if self.service_map_reported&&!self.service_write_reported&&self.last_sample.is_none_or(|t|t.elapsed()>=Duration::from_millis(100)){
+            self.last_sample=Some(Instant::now());
+            if self.model.service_ranges().into_iter().any(|(off,len)|self.backing.read_dynamic(off as usize,len.min(4096) as usize).is_ok_and(|bytes|bytes.iter().any(|&b|b!=0))){
+                self.service_write_reported=true;
+                eprintln!("AOSP Goldfish host allocator: guest wrote initialized mapped BAR1 storage");
+            }
+        }
     }
     fn report(&self){
         let p=self.model.progress();
+        if self.service{eprintln!("Goldfish host allocator diagnostic: opens={} maps={} frees={} failures={} mailbox-replies={} active-maps={} guest-write={}",
+            p.service_opens,p.service_maps,p.service_frees,p.service_failures,p.service_reply_writes,p.active_service_maps,self.service_write_reported);}
         eprintln!("Goldfish address-space diagnostic: mapped={} page={} phys={} allocations={} frees={} zeroed-bytes={} status-reads={} handles={} ping-registrations={} handle-echoes={} ping-echoes={} unsupported-pings={} failed-ops={}",
             self.mapped,p.page_seen,p.phys_seen,p.allocations,p.frees,p.zeroed_bytes,p.status_reads,p.handles_created,
             p.ping_registrations,p.handle_echoes,p.ping_echoes,p.unsupported_pings,p.failed_ops);
@@ -1605,6 +1640,10 @@ pub fn boot_aosp_address_space_probe(image_path:&Path,initrd_path:&Path,disk_pat
 {
     boot_aosp_data_fixture(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,Goal::AospAddressSpace)
 }
+pub fn boot_aosp_address_service_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path,
+    metadata_path:&Path,userdata_path:&Path,cache_path:&Path)->Result<()>{
+    boot_aosp_data_fixture(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,Goal::AospAddressService)
+}
 pub fn boot_aosp_host_visual_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path,
     metadata_path:&Path,userdata_path:&Path,cache_path:&Path,output:&Path)->Result<()>
 {
@@ -1667,8 +1706,10 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     // Declare the isolated backing before VM/vCPU fds, so it remains
     // valid until the VM is closed. No KVM slot is installed until BAR1
     // has been assigned and PCI memory decoding enabled by this guest.
-    let mut address=if matches!(goal,Goal::PciAddressSpace|Goal::AospAddressSpace){
-        Some(AddressRun::new(goal==Goal::PciAddressSpace)?)
+    let mut address=if matches!(goal,Goal::PciAddressSpace|Goal::AospAddressSpace|Goal::AospAddressService){
+        let mut a=AddressRun::new(goal==Goal::PciAddressSpace)?;
+        if goal==Goal::AospAddressService{a.model.enable_host_allocator();a.service=true;}
+        Some(a)
     }else{None};
     let vm=new_fd(&kvm,KVM_CREATE_VM,0).map_err(|e|at("KVM_CREATE_VM",e))?;
     if scalar(&kvm,KVM_CHECK_EXTENSION,KVM_CAP_SET_TSS_ADDR).map_err(|e|at("KVM_CHECK_EXTENSION for TSS",e))?>0 {
@@ -1716,7 +1757,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Goal::AospEglBootstrap|Goal::AospVisual=>Some(goldfish_smoke::Run::egl_bootstrap()),
         Goal::AospHostEgl=>Some(goldfish_smoke::Run::host_egl()?),
         Goal::AospHostContext=>Some(goldfish_smoke::Run::host_context()?),
-        Goal::AospHostGles|Goal::AospHostVisual|Goal::AospAddressSpace=>Some(goldfish_smoke::Run::host_gles()?),
+        Goal::AospHostGles|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospAddressService=>Some(goldfish_smoke::Run::host_gles()?),
         _=>None,
     };
     let mut touch = match goal {
@@ -1737,7 +1778,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     let mut saw_hvc_traffic = false;
     let mut pci = match goal {
         Goal::PciStorage => Some(virtio_pci::Pci::linux()),
-        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospAddressSpace | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
+        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospAddressSpace | Goal::AospAddressService | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
         _ => None,
     };
     let mut userdata_reported = false;
@@ -1761,7 +1802,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
-            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && vm_started.elapsed()>=Duration::from_secs(180) {
+            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospAddressService|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && vm_started.elapsed()>=Duration::from_secs(180) {
                 return Err(invalid("stock ACPI/Goldfish observation reached its time budget without all real proofs"));
             }
             if let Some(a)=address.as_mut(){a.observe_stock();}
@@ -1826,7 +1867,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                 if let Some(log)=&mut hvc_mount {
                     let bytes=console.device.take_diagnostic();
                     log.receive(&bytes);
-                    if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_hvc_reported {
+                    if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospAddressSpace|Goal::AospAddressService|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_hvc_reported {
                         if let Some(line)=log.exact_line() {
                             eprintln!("AOSP guest HVC1 /data mount evidence: {line}");
                             stock_hvc_reported=true;
@@ -1944,13 +1985,26 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                     let stage_proof = match goal {
                         Goal::AospData => log.second_stage && userdata_reported && log.data_mounted,
-                        Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospAddressSpace | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles => log.second_stage && userdata_reported &&
+                        Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospAddressSpace | Goal::AospAddressService | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles => log.second_stage && userdata_reported &&
                             hvc_mount.as_ref().and_then(|h|h.exact_line()).is_some(),
                         Goal::AospSecondStage => log.second_stage,
                         _ => log.mounted == ALL_MOUNTS,
                     };
                     if aosp_reported && gpt_reported && scratch_reported && stage_proof {
-                        if goal==Goal::AospAddressSpace {
+                        if goal==Goal::AospAddressService {
+                            if gpu_control_reported {
+                                if let Some(a)=address.as_ref().filter(|a|a.stock_service_proof()){
+                                    let p=a.model.progress();
+                                    eprintln!("AOSP Goldfish host allocator counters: opens={} maps={} frees={} mailbox-replies={}",p.service_opens,p.service_maps,p.service_frees,p.service_reply_writes);
+                                    eprintln!("AOSP Goldfish host allocator observation: stock mailbox and exclusive BAR allocation; gralloc/HWC UI unverified");
+                                    return Ok(());
+                                }
+                                let start=gpu_grace_started.get_or_insert_with(Instant::now);
+                                if start.elapsed()>=Duration::from_secs(90){
+                                    return Err(invalid("stock /data and GPU control passed, but real Goldfish allocator open/map not observed"));
+                                }
+                            }
+                        } else if goal==Goal::AospAddressSpace {
                             if gpu_control_reported {
                                 if address.as_ref().is_some_and(|a|a.stock_proof()) {
                                     eprintln!("AOSP Goldfish address-space observation: actual driver register configuration and handle/ping page echo; gralloc services unverified");
