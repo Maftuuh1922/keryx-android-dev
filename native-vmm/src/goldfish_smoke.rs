@@ -12,6 +12,9 @@ const REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=1\n";
 const HOLDOUT_REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=0\n";
 const RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE=1";
 const HOLDOUT_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE_HOLDOUT=1";
+const TRIANGLE_A:&[u8]=b"NATIVE_GOLDFISH_TRIANGLE_A=1";
+const TRIANGLE_B:&[u8]=b"NATIVE_GOLDFISH_TRIANGLE_B=1";
+const TRIANGLE_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_TRIANGLE_HOLDOUT=1";
 const RENDER_A:&[u8]=b"NATIVE_GOLDFISH_RENDER_A=1";
 const RENDER_B:&[u8]=b"NATIVE_GOLDFISH_RENDER_B=1";
 const RENDER_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_RENDER_HOLDOUT=1";
@@ -55,7 +58,7 @@ pub struct Run {
     irq_succeeded: bool,
     negotiated: bool,
     channel: Option<goldfish_pipe::ChannelKey>,
-    proof: [u8;32],
+    proof: [u8;64],
     proof_len: usize,
     bad_line: bool,
     receipt: Option<bool>,
@@ -69,12 +72,16 @@ impl Run {
             stock: None,renderer:None,render_receipt:None,
             pm: goldfish_acpi::Pm1::default(),
             holdout, requested:0, sent:false, irq_level:false, irq_succeeded:false, negotiated:false,
-            channel:None, proof:[0;32], proof_len:0, bad_line:false, receipt:None, driver_seen:false,
+            channel:None, proof:[0;64], proof_len:0, bad_line:false, receipt:None, driver_seen:false,
         }
     }
 
     pub fn render(pattern:u8)->Self {
-        Self {renderer:Some(RenderFixture::new(pattern)),..Self::new(false)}
+        Self {renderer:Some(RenderFixture::new(pattern,false)),..Self::new(false)}
+    }
+
+    pub fn triangle(pattern:u8)->Self {
+        Self {renderer:Some(RenderFixture::new(pattern,true)),..Self::new(false)}
     }
 
     pub fn stock() -> Self {
@@ -115,8 +122,11 @@ impl Run {
     pub fn mmio(&mut self, ram:&mut Mapping, off:usize, write:bool, data:&mut[u8])->Result<()> {
         self.device.access(&mut GuestRam(ram),off,write,data).map_err(|e|at("Goldfish pipe MMIO",e))?;
         if !write && off==goldfish_pipe::REG_VERSION && data==goldfish_pipe::DEVICE_VERSION.to_le_bytes() {
-            if self.renderer.is_some() && !self.negotiated {
-                eprintln!("Goldfish renderer driver evidence: driver 4 -> device 2");
+            if let Some(render)=&self.renderer {
+                if !self.negotiated {
+                    if render.triangle {eprintln!("Goldfish triangle driver evidence: driver 4 -> device 2");}
+                    else {eprintln!("Goldfish renderer driver evidence: driver 4 -> device 2");}
+                }
             }
             if self.stock.is_some() && !self.negotiated {
                 eprintln!("AOSP Goldfish driver evidence: driver 4 -> device 2");
@@ -144,8 +154,10 @@ impl Run {
                     eprintln!("Goldfish fixture PIO: GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe");
                     return Ok(());
                 }
-                if self.renderer.is_some() {
-                    let pattern=match &self.proof[..n] {RENDER_A=>0,RENDER_B=>1,RENDER_HOLDOUT=>2,_=>return Ok(())};
+                if let Some(render)=&self.renderer {
+                    let pattern=if render.triangle {
+                        match &self.proof[..n] {TRIANGLE_A=>0,TRIANGLE_B=>1,TRIANGLE_HOLDOUT=>2,_=>return Ok(())}
+                    } else {match &self.proof[..n] {RENDER_A=>0,RENDER_B=>1,RENDER_HOLDOUT=>2,_=>return Ok(())}};
                     if self.render_receipt.replace(pattern).is_some() {return Err(invalid("duplicate Goldfish renderer guest receipt"));}
                     return Ok(());
                 }
@@ -248,6 +260,13 @@ impl Run {
                 return Err(invalid("Goldfish renderer receipt preceded complete real pixel read"));
             }
             if pattern!=render.pattern {return Err(invalid("Goldfish renderer guest receipt differs from selected fixture"));}
+            if render.triangle {
+                eprintln!("Goldfish triangle evidence: live PUID, 2 compiled shaders, 1 linked program, 1 clear, 1 draw, 1 flush, 192 actual RGBA bytes read");
+                let line=match pattern {0=>TRIANGLE_A,1=>TRIANGLE_B,_=>TRIANGLE_HOLDOUT};
+                eprintln!("Goldfish triangle guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
+                if pattern==2 {return Err(invalid("Goldfish triangle holdout reached guest, but expected pixels differ"));}
+                return Ok(true);
+            }
             eprintln!("Goldfish renderer evidence: live PUID, 2 clears, 1 flush, 60 actual RGBA bytes read");
             let line=match pattern {0=>RENDER_A,1=>RENDER_B,_=>RENDER_HOLDOUT};
             eprintln!("Goldfish renderer guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
@@ -284,6 +303,7 @@ struct RenderFixture {
     session:fixture_gl::Session,
     owner:OwnerId,
     pattern:u8,
+    triangle:bool,
     channels:BTreeMap<u32,RendererPipe>,
     complete:bool,
 }
@@ -300,11 +320,35 @@ fn expected_scene(pattern:u8)->[u8;60] {
     }
     bytes
 }
+// This oracle is entirely outside the renderer. Coordinates are sample
+// centers doubled to integers; no sample lies on the sloped edge.
+fn expected_triangle(pattern:u8)->[u8;192] {
+    let mut bytes=[0;192];
+    for y in 0..6 {
+        for x in 0..8 {
+            let s=6*(2*x+1)+5*(2*y+1);
+            let rgba=if pattern==1 {
+                if x<7 && s>84 {[0,255,0,255]} else {[0,0,0,255]}
+            } else if x>=1 && s<72 {[255,0,0,255]} else {[0,0,255,255]};
+            bytes[(y*8+x)*4..(y*8+x+1)*4].copy_from_slice(&rgba);
+        }
+    }
+    bytes
+}
+
+fn matches_counts(triangle:bool,d:fixture_gl::Progress)->bool {
+    if triangle {
+        d.clears==1 && d.flushes==1 && d.readbacks==1 && d.draws==1 &&
+            d.compiled_shaders==2 && d.linked_programs==1
+    } else {
+        d.clears==2 && d.flushes==1 && d.readbacks==1 && d.draws==0
+    }
+}
 impl RenderFixture {
-    fn new(pattern:u8)->Self {
-        let mut session=fixture_gl::Session::new();
+    fn new(pattern:u8,triangle:bool)->Self {
+        let mut session=if triangle {fixture_gl::Session::with_triangles()} else {fixture_gl::Session::new()};
         let owner=session.create_owner().expect("new isolated renderer owner");
-        Self {session,owner,pattern,channels:BTreeMap::new(),complete:false}
+        Self {session,owner,pattern,triangle,channels:BTreeMap::new(),complete:false}
     }
     fn receive(&mut self,device:&mut goldfish_pipe::Device,negotiated:bool)->Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -331,7 +375,7 @@ impl RenderFixture {
                 if progress.bytes_read>=end && registered.contains(&puid) &&
                     self.session.bound_puid(c.pipe)==Some(puid) {
                     let d=self.session.diagnostics(c.pipe).ok_or_else(||invalid("renderer fixture diagnostics missing"))?;
-                    if d.clears==2 && d.flushes==1 && d.readbacks==1 {self.complete=true;}
+                    if matches_counts(self.triangle,d) {self.complete=true;}
                 }
             }
             // Feed actual guest stream input. Only a decoded real readback can
@@ -354,8 +398,8 @@ impl RenderFixture {
                     if let (Some(old),Some(new))=(before,after) {
                         if new.readbacks>old.readbacks {
                             let puid=self.session.bound_puid(c.pipe).filter(|id|registered.contains(id)).ok_or_else(||invalid("renderer read lacked a consumed live PUID"))?;
-                            if c.pixel_end.is_some() || reply.as_slice()!=expected_scene(self.pattern) ||
-                                new.clears!=2 || new.flushes!=1 || new.readbacks!=1 {
+                            let exact=if self.triangle {reply.as_slice()==expected_triangle(self.pattern)} else {reply.as_slice()==expected_scene(self.pattern)};
+                            if c.pixel_end.is_some() || !exact || !matches_counts(self.triangle,new) {
                                 return Err(invalid("renderer fixture produced unexpected real pixels or operation counts"));
                             }
                             c.pixel_end=Some((c.written,puid));
@@ -404,6 +448,22 @@ mod tests {
         assert_eq!(&a[56..60],&[255,0,0,255]);
         assert_eq!(&a[4..8],&[0,255,0,255]);
         assert_eq!(&b[56..60],&[255,255,255,255]);
+    }
+
+    #[test]
+    fn triangle_exact_receipt_and_independent_pixel_oracle() {
+        let mut run=Run::triangle(2);
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_DRIVER=1\n").unwrap();
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_TRIANGLE_HOLDOUT=1\n").unwrap();
+        assert_eq!(run.render_receipt,Some(2));
+        assert!(!run.renderer.as_ref().unwrap().complete);
+        let a=expected_triangle(0);
+        let b=expected_triangle(1);
+        assert_eq!(a,expected_triangle(2));
+        assert_ne!(a,b);
+        assert_eq!(a.chunks_exact(4).filter(|p|*p==[255,0,0,255]).count(),15);
+        assert_eq!(b.chunks_exact(4).filter(|p|*p==[0,255,0,255]).count(),15);
+        assert_eq!(&a[188..192],&[0,0,255,255]);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 pub mod bootstrap;
 pub mod fixture_gl;
+mod fixture_triangle;
 pub mod session;
 pub mod service;
 pub mod wire;

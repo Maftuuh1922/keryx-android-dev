@@ -3,7 +3,7 @@
 //! Config 0 is only the fixture's declared RGBA8 offscreen profile. It is not
 //! advertised by the stock host configuration query, which remains unsupported.
 //! Packet reference: https://github.com/google/gfxstream/tree/main/guest
-use crate::{bootstrap, wire, invalid};
+use crate::{bootstrap, wire, invalid, fixture_triangle as tri};
 use std::{collections::BTreeMap, io::{self, Result}};
 
 pub use bootstrap::{OwnerId, PipeId};
@@ -24,6 +24,9 @@ pub struct Progress {
     pub clears:u32,
     pub flushes:u32,
     pub readbacks:u32,
+    pub compiled_shaders:u32,
+    pub linked_programs:u32,
+    pub draws:u32,
 }
 
 struct Image { w:usize, h:usize, pixels:Vec<u8> }
@@ -72,6 +75,7 @@ struct Context {
     color:[u8;4],
     scissor:bool,
     box_px:Option<[i32;4]>,
+    pipeline:tri::Pipeline,
 }
 struct Surface { image:Image, attached:Option<u32>, dirty:bool }
 struct ColorBuffer { image:Image, ready:bool }
@@ -95,6 +99,27 @@ impl Cpu {
     fn state(&mut self)->Result<&mut Context>{
         let id=self.binding()?[0];
         self.contexts.get_mut(&id).ok_or_else(||invalid("missing fixture context"))
+    }
+    fn triangle(&mut self,op:u32,p:&[u8])->Result<Vec<u8>> {
+        use tri::Effect;
+        let (reply,effect)=self.state()?.pipeline.execute(op,p)?;
+        match effect {
+            Effect::None=>{},
+            Effect::Compile=>self.progress.compiled_shaders+=1,
+            Effect::Link=>self.progress.linked_programs+=1,
+            Effect::Draw(draw)=>{
+                let [context,surface,_]=self.binding()?;
+                let state=&self.contexts[&context];
+                let scissor=if state.scissor {state.box_px} else {None};
+                let target=self.surfaces.get_mut(&surface).ok_or_else(||invalid("missing fixture triangle draw surface"))?;
+                let img=&mut target.image;
+                if draw.rasterize(&mut img.pixels,img.w,img.h,scissor)>0 {
+                    target.dirty=true;
+                    self.progress.draws+=1;
+                }
+            }
+        }
+        Ok(reply)
     }
     fn execute(&mut self,op:u32,p:&[u8])->Result<Vec<u8>> {
         let at=|i|word(p,i);
@@ -209,7 +234,8 @@ enum Stage { Name, Process, Flags(u8), Render }
 struct Channel {
     owner:OwnerId,
     stage:Stage,
-    buf:[u8;40],
+    buf:[u8;tri::MAX_PACKET],
+    triangle_packet:bool,
     used:usize,
     packet_len:usize,
     ops:usize,
@@ -218,6 +244,7 @@ struct Channel {
 }
 
 pub struct Session {
+    triangles:bool,
     bootstrap:bootstrap::Session,
     channels:BTreeMap<PipeId,Channel>,
 }
@@ -226,12 +253,15 @@ impl Default for Session {
 }
 impl Session {
     pub fn new()->Self{
-        Self {bootstrap:bootstrap::Session::with_mode(bootstrap::BootstrapMode::ControlDiagnostics),channels:BTreeMap::new()}
+        Self {triangles:false,bootstrap:bootstrap::Session::with_mode(bootstrap::BootstrapMode::ControlDiagnostics),channels:BTreeMap::new()}
+    }
+    pub fn with_triangles()->Self {
+        Self {triangles:true,..Self::new()}
     }
     pub fn create_owner(&mut self)->Result<OwnerId>{self.bootstrap.create_owner().map_err(wire_fault)}
     pub fn open_pipe(&mut self,owner:OwnerId)->Result<PipeId>{
         let id=self.bootstrap.open_pipe(owner).map_err(wire_fault)?;
-        self.channels.insert(id,Channel {owner,stage:Stage::Name,buf:[0;40],used:0,packet_len:0,ops:0,scope:None,cpu:Cpu::default()});
+        self.channels.insert(id,Channel {owner,stage:Stage::Name,buf:[0;tri::MAX_PACKET],triangle_packet:false,used:0,packet_len:0,ops:0,scope:None,cpu:Cpu::default()});
         Ok(id)
     }
     pub fn close_owner(&mut self,owner:OwnerId)->bool{
@@ -278,14 +308,20 @@ impl Session {
                     c.buf[c.used]=b;c.used+=1;
                     if c.used==8 {
                         let op=word(&c.buf,0);
+                        let n=word(&c.buf,1) as usize;
+                        c.triangle_packet=false;
                         c.packet_len=match op {
                             10000=>8, 10033|10069|10015=>16,
                             10008|10010|10012|10017=>20,
                             10009|10011|10014|10016|2063|2086|2090=>12,
                             2064|2144=>24, 10023=>40,
+                            _ if self.triangles=>{
+                                c.triangle_packet=true;
+                                tri::packet_size(op,n).ok_or_else(||invalid("unsupported triangle fixture opcode or length"))?
+                            }
                             _=>return Err(invalid("unknown fixture opcode; no pixel upload or EGL support")),
                         };
-                        if word(&c.buf,1) as usize!=c.packet_len{return Err(invalid("invalid fixture packet length"));}
+                        if n!=c.packet_len{return Err(invalid("invalid fixture packet length"));}
                     }
                     if c.used<8||c.used!=c.packet_len {continue;}
                     if c.ops==MAX_COMMANDS{return Err(invalid("fixture opcode budget exhausted"));}
@@ -298,7 +334,8 @@ impl Session {
                         out
                     }else{
                         if c.scope.is_none(){return Err(invalid("fixture render resource requires a live process binding"));}
-                        c.cpu.execute(op,&packet[8..])?
+                        if c.triangle_packet {c.cpu.triangle(op,&packet[8..])?}
+                        else {c.cpu.execute(op,&packet[8..])?}
                     };
                     c.used=0;
                     out
@@ -382,12 +419,12 @@ mod tests {
                 }else if x>=3&&y>=1 {[255,255,255,255]} else {[0,0,255,255]}
             })).collect();
             assert_eq!(&reply[4..],expected.as_slice());
-            assert_eq!(session.diagnostics(render),Some(Progress {clears:2,flushes:1,readbacks:1}));
+            assert_eq!(session.diagnostics(render),Some(Progress {clears:2,flushes:1,readbacks:1,..Progress::default()}));
             assert_eq!(val(command(&mut session,render,10017,&[0;3])),1);
             for (op,id) in [(10009,context),(10011,surface),(10014,buffer)] {
                 assert!(command(&mut session,render,op,&[id]).is_empty());
             }
-            assert_eq!(session.diagnostics(render),Some(Progress {clears:2,flushes:1,readbacks:1}));
+            assert_eq!(session.diagnostics(render),Some(Progress {clears:2,flushes:1,readbacks:1,..Progress::default()}));
             assert!(session.close_pipe(process));
             assert!(session.feed(render,&frame(10008,&[0,0,2])).is_err());
         }
@@ -412,4 +449,103 @@ mod tests {
         assert!(session.feed(pipe,&frame(10024,&[])).is_err());
         assert!(session.diagnostics(pipe).is_none());
     }
+    fn raw(op:u32,body:&[u8])->Vec<u8>{
+        let mut p=op.to_le_bytes().to_vec();
+        p.extend_from_slice(&((8+body.len()) as u32).to_le_bytes());
+        p.extend_from_slice(body); p
+    }
+
+    fn shader(s:&mut Session,id:PipeId,stage:u32,source:&[u8],compiled:bool)->u32{
+        let shader=val(command(s,id,2074,&[stage]));
+        let n=source.len() as u32;
+        let body=[shader.to_le_bytes().as_slice(),&n.to_le_bytes(),source,&n.to_le_bytes()].concat();
+        assert!(s.feed(id,&raw(2254,&body)).unwrap().is_empty());
+        assert!(command(s,id,2068,&[shader]).is_empty());
+        assert_eq!(val(command(s,id,2115,&[shader,0x8b81,4])),u32::from(compiled));
+        shader
+    }
+
+    #[test]
+    fn shader_and_vertices_determine_the_actual_8x6_guest_frame() {
+        for scene in 0..2 {
+            let mut s=Session::with_triangles();
+            let (_,id)=open(&mut s);
+            let ctx=val(command(&mut s,id,10008,&[0,0,2]));
+            let surface=val(command(&mut s,id,10010,&[0,8,6]));
+            let color=val(command(&mut s,id,10012,&[8,6,RGBA]));
+            command(&mut s,id,10015,&[surface,color]);
+            assert_eq!(val(command(&mut s,id,10017,&[ctx,surface,surface])),1);
+            let frag=if scene==0 {
+                b"precision mediump float; void main() {gl_FragColor=vec4(1.0,0.0,0.0,1.0);}\0"
+            }else{
+                b"precision mediump float; void main() {gl_FragColor=vec4(0.0,1.0,0.0,1.0);}\0"
+            };
+            let v=shader(&mut s,id,0x8b31,b"attribute vec2 a_pos; void main(){gl_Position=vec4(a_pos,0.0,1.0);}\0",true);
+            let f=shader(&mut s,id,0x8b30,frag,true);
+            let prog=val(command(&mut s,id,2073,&[]));
+            command(&mut s,id,2049,&[prog,v]);
+            command(&mut s,id,2049,&[prog,f]);
+            let attr=[prog.to_le_bytes().as_slice(),&0u32.to_le_bytes(),&6u32.to_le_bytes(),b"a_pos\0"].concat();
+            assert!(s.feed(id,&raw(2050,&attr)).unwrap().is_empty());
+            command(&mut s,id,2137,&[prog]);
+            assert_eq!(val(command(&mut s,id,2112,&[prog,0x8b82,4])),1);
+            let lookup=[prog.to_le_bytes().as_slice(),&6u32.to_le_bytes(),b"a_pos\0"].concat();
+            assert_eq!(val(s.feed(id,&raw(2105,&lookup)).unwrap()),0);
+            command(&mut s,id,2178,&[prog]);
+            command(&mut s,id,2189,&[0,0,8,6]);
+            command(&mut s,id,2091,&[0]);
+            let coords:[f32;6]=if scene==0 {[-0.75,-1.0,0.5,-1.0,-0.75,1.0]}
+                else {[0.75,-1.0,0.75,1.0,-0.5,1.0]};
+            let mut attr=Vec::new();
+            for value in [0u32,2,0x1406]{attr.extend(value.to_le_bytes());}
+            attr.push(0);
+            attr.extend(0u32.to_le_bytes());
+            attr.extend(24u32.to_le_bytes());
+            for coord in coords {attr.extend(coord.to_le_bytes());}
+            attr.extend(24u32.to_le_bytes());
+            let packed=raw(2249,&attr);
+            assert_eq!(packed.len(),57);
+            for bytes in packed.chunks(2){assert!(s.feed(id,bytes).unwrap().is_empty());}
+            let zero=0f32.to_bits(); let one=1f32.to_bits();
+            command(&mut s,id,2064,&[zero,zero,if scene==0 {one}else{zero},one]);
+            command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+            command(&mut s,id,2088,&[4,0,3]);
+            assert_eq!(val(command(&mut s,id,10016,&[surface])),0);
+            let bytes=command(&mut s,id,10023,&[color,0,0,8,6,RGBA,UNSIGNED_BYTE,192]);
+            let expected:Vec<_>=(0..6).flat_map(|y|(0..8).flat_map(move|x|{
+                let e=6*(2*x+1)+5*(2*y+1);
+                if scene==0 {if x>=1&&e<72 {[255,0,0,255]}else{[0,0,255,255]}}
+                else if x<7&&e>84 {[0,255,0,255]}else{[0,0,0,255]}
+            })).collect();
+            assert_eq!(bytes,expected);
+            assert_eq!(s.diagnostics(id),Some(Progress{clears:1,flushes:1,readbacks:1,compiled_shaders:2,linked_programs:1,draws:1}));
+            command(&mut s,id,2178,&[0]);
+            command(&mut s,id,2078,&[prog]);
+            command(&mut s,id,2080,&[v]);
+            command(&mut s,id,2080,&[f]);
+        }
+    }
+
+    #[test]
+    fn unsupported_shader_fails_compile_and_link_and_default_rejects_triangles(){
+        let mut s=Session::with_triangles();
+        let (_,id)=open(&mut s);
+        setup(&mut s,id);
+        let v=shader(&mut s,id,0x8b31,b"attribute vec2 a_pos; void main(){gl_Position=vec4(a_pos,0.0,0.5);}\0",false);
+        let f=shader(&mut s,id,0x8b30,b"precision mediump float; void main(){gl_FragColor=vec4(0.5,0.25,0.75,1.0);}\0",true);
+        let prog=val(command(&mut s,id,2073,&[]));
+        command(&mut s,id,2049,&[prog,v]);
+        command(&mut s,id,2049,&[prog,f]);
+        command(&mut s,id,2137,&[prog]);
+        assert_eq!(val(command(&mut s,id,2112,&[prog,0x8b82,4])),0);
+        assert_eq!(s.diagnostics(id).unwrap().compiled_shaders,1);
+        assert_eq!(s.diagnostics(id).unwrap().linked_programs,0);
+        assert!(s.feed(id,&frame(2178,&[prog])).is_err());
+
+        let mut old=Session::new();
+        let (_,id)=open(&mut old);
+        setup(&mut old,id);
+        assert!(old.feed(id,&frame(2074,&[0x8b31])).is_err());
+    }
+
 }

@@ -257,3 +257,28 @@ This is stronger than an internal process rendering test: genuine guest
 commands now produce and read actual pixels across the Goldfish device.
 It is still a minimal Linux fixture, not Android EGL, general GLES,
 SurfaceFlinger, Android Home, APK, GApps, or performance proof.
+
+### Positive Linux guest-driven shader and triangle validation
+
+The isolated `goldfish-triangle-smoke` follows the real GLES2 wire subset
+for an explicit offscreen test. It creates vertex and fragment shaders,
+submits actual source, checks compile/link status, selects the linked
+program and supplies guest vertex values. The Rust backend supports only
+the implemented, tightly validated shader language subset and triangle
+path; unsupported shader syntax/commands must never masquerade as general
+EGL/GLES support. It runs no external emulator or graphics service.
+
+Independent 8×6 scenes exercise actual geometry and color rather than
+uploaded output. Pattern A maps clip-space vertices to pixel-space
+(1,0),(6,0),(1,6), drawing red over blue; pattern B maps to
+(7,0),(7,6),(2,6), drawing green over black. A separate holdout expects
+one different channel byte while sending the same real pattern A.
+The host oracle checks all 192 RGBA bytes, actual completed guest reads,
+real process registration and typed compile/link/clear/draw/flush counts.
+The separate guest calculates its expectations from pixel-center geometry.
+These remain Linux fixture tests; stock Android EGL, general GLES,
+SurfaceFlinger, Home and application rendering are not established.
+
+The shader/vertex protocol fields were checked against the
+[QPR2 generated GLES2 encoder](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_enc.cpp)
+and [opcode definitions](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_opcodes.h), including the packed shader string (2254), raw vertex attribute data (2249) and compile/link output slots.

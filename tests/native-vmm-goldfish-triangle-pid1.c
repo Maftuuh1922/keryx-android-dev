@@ -1,0 +1,354 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/io.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <time.h>
+#include <unistd.h>
+
+#define ACPI_BUS "/sys/bus/acpi/devices"
+#define MISC "goldfish_pipe_dprctd"
+#define DEVICE "/dev/" MISC
+
+static _Noreturn void fail(const char *reason) {
+    dprintf(STDERR_FILENO, "GOLDFISH_FIXTURE_FAIL=%s errno=%d\n", reason, errno);
+    for (;;) pause();
+}
+
+static int read_line(const char *path, char *out, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t count = read(fd, out, cap - 1);
+    close(fd);
+    if (count <= 0 || (size_t)count >= cap - 1) return 0;
+    out[count] = '\0';
+    return 1;
+}
+
+static int real_hid(char name[32]) {
+    DIR *dir = opendir(ACPI_BUS);
+    if (!dir) return 0;
+    struct dirent *entry;
+    unsigned matches = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *id = entry->d_name;
+        if (strlen(id) != 11 || strncmp(id, "GFSH0003:", 9) ||
+            !isxdigit((unsigned char)id[9]) || !isxdigit((unsigned char)id[10])) continue;
+        char path[128], hid[32];
+        snprintf(path, sizeof(path), ACPI_BUS "/%.*s/hid", 11, id);
+        if (!read_line(path, hid, sizeof(hid)) || strcmp(hid, "GFSH0003\n")) continue;
+        memcpy(name, id, 12);
+        ++matches;
+    }
+    closedir(dir);
+    return matches == 1;
+}
+
+static int driver_bound(const char *id) {
+    char path[PATH_MAX], physical[PATH_MAX], platform[PATH_MAX], link[PATH_MAX];
+    snprintf(path, sizeof(path), ACPI_BUS "/%s/physical_node", id);
+    if (!realpath(path, physical)) return 0;
+    snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s", id);
+    if (!realpath(path, platform) || strcmp(physical, platform)) return 0;
+    snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s/driver", id);
+    ssize_t n = readlink(path, link, sizeof(link) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(link) - 1) return 0;
+    link[n] = '\0';
+    const char *last = strrchr(link, '/');
+    return last && !strcmp(last + 1, "goldfish_pipe");
+}
+
+static int open_misc(void) {
+    char hint[64], after;
+    unsigned maj, min;
+    if (!read_line("/sys/class/misc/" MISC "/dev", hint, sizeof(hint)) ||
+        sscanf(hint, "%u:%u%c", &maj, &min, &after) != 3 || after != '\n' || maj != 10 || min >= (1u << 20))
+        fail("misc-sysfs-dev-number");
+    dev_t id = makedev(maj, min);
+    /* The stock kernel need not use devtmpfs. Create only the misc node
+     * attested by its actual driver, within this disposable guest initramfs. */
+    if (mknod(DEVICE, S_IFCHR | 0600, id) < 0 && errno != EEXIST) fail("misc-mknod");
+    struct stat attr;
+    if (lstat(DEVICE, &attr) < 0 || !S_ISCHR(attr.st_mode) || attr.st_rdev != id) fail("misc-node-identity");
+    int fd = open(DEVICE, O_RDWR | O_CLOEXEC | O_NOFOLLOW);  /* Blocking by design. */
+    if (fd < 0 || fstat(fd, &attr) < 0 || !S_ISCHR(attr.st_mode) || attr.st_rdev != id) fail("misc-open");
+    return fd;
+}
+
+
+
+#ifndef GOLDFISH_TRIANGLE_VARIANT
+#define GOLDFISH_TRIANGLE_VARIANT 0
+#endif
+#if GOLDFISH_TRIANGLE_VARIANT < 0 || GOLDFISH_TRIANGLE_VARIANT > 2
+#error "Goldfish triangle fixture expects A=0, B=1, or comparison holdout=2"
+#endif
+
+enum {
+    WIDTH = 8, HEIGHT = 6, FRAME_BYTES = WIDTH * HEIGHT * 4,
+    RC_CREATE_CONTEXT = 10008, RC_DESTROY_CONTEXT = 10009,
+    RC_CREATE_SURFACE = 10010, RC_DESTROY_SURFACE = 10011,
+    RC_CREATE_COLOR_BUFFER = 10012, RC_CLOSE_COLOR_BUFFER = 10014,
+    RC_ATTACH_COLOR_BUFFER = 10015, RC_FLUSH_WINDOW = 10016, RC_MAKE_CURRENT = 10017,
+    RC_READ_COLOR_BUFFER = 10023, RC_SET_PUID = 10033,
+    GL_ATTACH_SHADER = 2049, GL_BIND_ATTRIB_LOCATION = 2050,
+    GL_CLEAR = 2063, GL_CLEAR_COLOR = 2064, GL_COMPILE_SHADER = 2068,
+    GL_CREATE_PROGRAM = 2073, GL_CREATE_SHADER = 2074, GL_DELETE_PROGRAM = 2078,
+    GL_DELETE_SHADER = 2080, GL_DISABLE = 2086, GL_DISABLE_ATTRIB = 2087,
+    GL_DRAW_ARRAYS = 2088, GL_ENABLE_ATTRIB = 2091, GL_GET_ATTRIB_LOCATION = 2105,
+    GL_GET_PROGRAM_IV = 2112, GL_GET_SHADER_IV = 2115, GL_LINK_PROGRAM = 2137,
+    GL_USE_PROGRAM = 2178, GL_VIEWPORT = 2189, GL_ATTRIB_DATA = 2249, GL_SHADER_STRING = 2254,
+    GL_TRIANGLES = 0x0004, GL_SCISSOR_TEST = 0x0c11, GL_RGBA = 0x1908,
+    GL_UNSIGNED_BYTE = 0x1401, GL_FLOAT = 0x1406, GL_COLOR_BUFFER_BIT = 0x4000,
+    GL_FRAGMENT_SHADER = 0x8b30, GL_VERTEX_SHADER = 0x8b31,
+    GL_COMPILE_STATUS = 0x8b81, GL_LINK_STATUS = 0x8b82,
+};
+
+static void write_exact(int fd, const void *bytes, size_t count, const char *fault) {
+    const uint8_t *cursor = bytes;
+    while (count) {
+        ssize_t wrote = write(fd, cursor, count);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) fail(fault);
+        cursor += (size_t)wrote;
+        count -= (size_t)wrote;
+    }
+}
+
+static void read_exact(int fd, void *bytes, size_t count, const char *fault) {
+    uint8_t *cursor = bytes;
+    while (count) {
+        ssize_t got = read(fd, cursor, count); /* Actual blocking Goldfish driver read. */
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) fail(fault);
+        cursor += (size_t)got;
+        count -= (size_t)got;
+    }
+}
+
+static void put32(uint8_t *b, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) b[i] = (uint8_t)(value >> (8 * i));
+}
+
+static uint32_t get32(const uint8_t *b) {
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i) value |= (uint32_t)b[i] << (8 * i);
+    return value;
+}
+
+static uint32_t read_word(int fd, const char *fault) {
+    uint8_t b[4];
+    read_exact(fd, b, sizeof(b), fault);
+    return get32(b);
+}
+
+static void packet(int fd, uint32_t opcode, const uint32_t *words, size_t count) {
+    uint8_t wire[40];
+    if (count > (sizeof(wire) - 8) / 4) fail("triangle-fixed-packet-size");
+    const size_t bytes = 8 + count * 4;
+    put32(wire, opcode);
+    put32(wire + 4, (uint32_t)bytes);
+    for (size_t i = 0; i < count; ++i) put32(wire + 8 + i * 4, words[i]);
+    write_exact(fd, wire, bytes, "triangle-fixed-wire-write");
+}
+
+static void pio_receipt(const char *line) {
+    for (size_t i = 0; line[i]; ++i) outb((uint8_t)line[i], 0xe9);
+}
+
+static uint32_t compile_shader(int fd, uint32_t type, const char *source, size_t length) {
+    packet(fd, GL_CREATE_SHADER, (const uint32_t[]){type}, 1);
+    uint32_t shader = read_word(fd, "shader-create-reply");
+    if (!shader) fail("zero-shader-handle");
+    uint8_t wire[256];
+    if (!length || length > sizeof(wire) - 20 || source[length - 1] != '\0')
+        fail("fixture-shader-source-length");
+    put32(wire, GL_SHADER_STRING);
+    put32(wire + 4, (uint32_t)(20 + length));
+    put32(wire + 8, shader);
+    put32(wire + 12, (uint32_t)length);
+    memcpy(wire + 16, source, length); /* Actual GLSL ES input, with final NUL. */
+    put32(wire + 16 + length, (uint32_t)length);
+    write_exact(fd, wire, 20 + length, "shader-source-write");
+    packet(fd, GL_COMPILE_SHADER, (const uint32_t[]){shader}, 1);
+    packet(fd, GL_GET_SHADER_IV, (const uint32_t[]){shader, GL_COMPILE_STATUS, 4}, 3);
+    if (read_word(fd, "shader-compile-status-reply") != 1) fail("shader-compilation-failed");
+    return shader;
+}
+
+static uint32_t link_program(int fd, uint32_t vertex, uint32_t fragment) {
+    packet(fd, GL_CREATE_PROGRAM, NULL, 0);
+    uint32_t program = read_word(fd, "program-create-reply");
+    if (!program) fail("zero-program-handle");
+    packet(fd, GL_ATTACH_SHADER, (const uint32_t[]){program, vertex}, 2);
+    packet(fd, GL_ATTACH_SHADER, (const uint32_t[]){program, fragment}, 2);
+    const char attr[] = "a_pos";
+    uint8_t bind[20 + sizeof(attr)];
+    put32(bind, GL_BIND_ATTRIB_LOCATION);
+    put32(bind + 4, sizeof(bind));
+    put32(bind + 8, program);
+    put32(bind + 12, 0);
+    put32(bind + 16, sizeof(attr));
+    memcpy(bind + 20, attr, sizeof(attr));
+    write_exact(fd, bind, sizeof(bind), "bind-attribute-write");
+    packet(fd, GL_LINK_PROGRAM, (const uint32_t[]){program}, 1);
+    packet(fd, GL_GET_PROGRAM_IV, (const uint32_t[]){program, GL_LINK_STATUS, 4}, 3);
+    if (read_word(fd, "program-link-status-reply") != 1) fail("program-link-failed");
+    uint8_t query[16 + sizeof(attr)];
+    put32(query, GL_GET_ATTRIB_LOCATION);
+    put32(query + 4, sizeof(query));
+    put32(query + 8, program);
+    put32(query + 12, sizeof(attr));
+    memcpy(query + 16, attr, sizeof(attr));
+    write_exact(fd, query, sizeof(query), "query-attribute-write");
+    if (read_word(fd, "attribute-location-reply") != 0) fail("unexpected-attribute-location");
+    return program;
+}
+
+static void vertex_data(int fd) {
+    /* Three real vec2s in IEEE754, not pixels. CCW with exact viewport
+     * boundaries and no reference pixel centers on a triangle edge. */
+    static const uint32_t a[] = {
+        UINT32_C(0xbf400000), UINT32_C(0xbf800000), /* -0.75, -1.0 */
+        UINT32_C(0x3f000000), UINT32_C(0xbf800000), /*  0.5,  -1.0 */
+        UINT32_C(0xbf400000), UINT32_C(0x3f800000)  /* -0.75,  1.0 */
+    };
+    static const uint32_t b[] = {
+        UINT32_C(0x3f400000), UINT32_C(0xbf800000), /*  0.75, -1.0 */
+        UINT32_C(0x3f400000), UINT32_C(0x3f800000), /*  0.75,  1.0 */
+        UINT32_C(0xbf000000), UINT32_C(0x3f800000)  /* -0.5,   1.0 */
+    };
+    const uint32_t *v = GOLDFISH_TRIANGLE_VARIANT == 1 ? b : a;
+    uint8_t wire[57];
+    put32(wire, GL_ATTRIB_DATA);
+    put32(wire + 4, sizeof(wire));
+    put32(wire + 8, 0);        /* a_pos index */
+    put32(wire + 12, 2);       /* vec2 */
+    put32(wire + 16, GL_FLOAT);
+    wire[20] = 0;              /* GL_FALSE normalized */
+    put32(wire + 21, 0);       /* packed stride; deliberately unaligned on the wire */
+    put32(wire + 25, 24);      /* generated input-buffer length */
+    for (unsigned i = 0; i < 6; ++i) put32(wire + 29 + i * 4, v[i]);
+    put32(wire + 53, 24);      /* API data length */
+    write_exact(fd, wire, sizeof(wire), "triangle-vertex-data-write");
+}
+
+static void verify_pixels(const uint8_t actual[FRAME_BYTES]) {
+    const int b = GOLDFISH_TRIANGLE_VARIANT == 1;
+    const int holdout = GOLDFISH_TRIANGLE_VARIANT == 2;
+    unsigned covered = 0, wrong_oracle_differences = 0;
+    for (unsigned y = 0; y < HEIGHT; ++y) for (unsigned x = 0; x < WIDTH; ++x) {
+        /* Independent pixel-center closed form, no raster reuse. The
+         * oblique edge sums are odd at centers, so neither equality can tie. */
+        unsigned diagonal = 6 * (2 * x + 1) + 5 * (2 * y + 1);
+        const int inside = b ? (x < 7 && diagonal > 84) : (x >= 1 && diagonal < 72);
+        const uint8_t want[4] = {(!b && inside) ? 255 : 0, (b && inside) ? 255 : 0,
+                                 (!b && !inside) ? 255 : 0, 255};
+        covered += inside;
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            const uint8_t got = actual[(y * WIDTH + x) * 4 + channel];
+            if (got != want[channel]) fail("triangle-independent-pixel-mismatch");
+            uint8_t deliberate_wrong_oracle = want[channel];
+            if (holdout && x == 7 && y == 5 && channel == 0) deliberate_wrong_oracle = 1;
+            wrong_oracle_differences += got != deliberate_wrong_oracle;
+        }
+    }
+    if (!covered || covered == WIDTH * HEIGHT) fail("triangle-invalid-reference-coverage");
+    if (wrong_oracle_differences != (holdout ? 1u : 0u)) fail("triangle-holdout-reference-mismatch");
+}
+
+int main(void) {
+    if (getpid() != 1) return 25;
+    if (mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) && errno != EBUSY) fail("sysfs");
+    char id[32];
+    if (!real_hid(id)) fail("acpi-hid-not-enumerated");
+    int module = open("/modules/goldfish_pipe.ko", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (module < 0 || (syscall(SYS_finit_module, module, "", 0) < 0 && errno != EEXIST)) fail("stock-module-load");
+    close(module);
+    int bound = 0;
+    for (unsigned i = 0; i < 150; ++i) {
+        if (driver_bound(id)) { bound = 1; break; }
+        (void)nanosleep(&(struct timespec){ .tv_nsec = 20 * 1000 * 1000 }, NULL);
+    }
+    if (!bound) fail("no-driver-bound-to-acpi-platform-device");
+
+    int process = open_misc(), graphics = open_misc();
+    if (ioperm(0xe9, 1, 1)) fail("pio-permission");
+    pio_receipt("NATIVE_GOLDFISH_DRIVER=1\n");
+
+    const char process_service[] = "pipe:GLProcessPipe";
+    const char render_service[] = "pipe:opengles";
+    write_exact(process, process_service, sizeof(process_service), "process-selector");
+    uint8_t confirm[4];
+    put32(confirm, 100);
+    write_exact(process, confirm, sizeof(confirm), "process-confirm");
+    uint8_t puid[8];
+    read_exact(process, puid, sizeof(puid), "process-puid-read");
+    if (get32(puid) == 0 && get32(puid + 4) == 0) fail("zero-puid");
+    write_exact(graphics, render_service, sizeof(render_service), "graphics-selector");
+    const uint8_t flags[4] = {0};
+    write_exact(graphics, flags, sizeof(flags), "graphics-flags");
+    packet(graphics, RC_SET_PUID, (const uint32_t[]){get32(puid), get32(puid + 4)}, 2);
+
+    /* Config 0 selects an internal fixture surface, not a stock EGL config. */
+    packet(graphics, RC_CREATE_CONTEXT, (const uint32_t[]){0, 0, 2}, 3);
+    uint32_t context = read_word(graphics, "context-create-reply");
+    packet(graphics, RC_CREATE_SURFACE, (const uint32_t[]){0, WIDTH, HEIGHT}, 3);
+    uint32_t surface = read_word(graphics, "surface-create-reply");
+    packet(graphics, RC_CREATE_COLOR_BUFFER, (const uint32_t[]){WIDTH, HEIGHT, GL_RGBA}, 3);
+    uint32_t buffer = read_word(graphics, "buffer-create-reply");
+    if (!context || !surface || !buffer) fail("zero-render-resource");
+    packet(graphics, RC_ATTACH_COLOR_BUFFER, (const uint32_t[]){surface, buffer}, 2);
+    packet(graphics, RC_MAKE_CURRENT, (const uint32_t[]){context, surface, surface}, 3);
+    if (read_word(graphics, "bind-reply") != 1) fail("render-current-rejected");
+
+    const char vertex[] = "attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    const char red[] = "precision mediump float; void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }";
+    const char green[] = "precision mediump float; void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }";
+    uint32_t vs = compile_shader(graphics, GL_VERTEX_SHADER, vertex, sizeof(vertex));
+    uint32_t fs = GOLDFISH_TRIANGLE_VARIANT == 1 ?
+        compile_shader(graphics, GL_FRAGMENT_SHADER, green, sizeof(green)) :
+        compile_shader(graphics, GL_FRAGMENT_SHADER, red, sizeof(red));
+    uint32_t program = link_program(graphics, vs, fs);
+    packet(graphics, GL_USE_PROGRAM, (const uint32_t[]){program}, 1);
+    packet(graphics, GL_VIEWPORT, (const uint32_t[]){0, 0, WIDTH, HEIGHT}, 4);
+    packet(graphics, GL_DISABLE, (const uint32_t[]){GL_SCISSOR_TEST}, 1);
+    const uint32_t one = UINT32_C(0x3f800000);
+    packet(graphics, GL_CLEAR_COLOR, (const uint32_t[]){0, 0, GOLDFISH_TRIANGLE_VARIANT == 1 ? 0 : one, one}, 4);
+    packet(graphics, GL_CLEAR, (const uint32_t[]){GL_COLOR_BUFFER_BIT}, 1);
+    vertex_data(graphics);
+    packet(graphics, GL_ENABLE_ATTRIB, (const uint32_t[]){0}, 1);
+    packet(graphics, GL_DRAW_ARRAYS, (const uint32_t[]){GL_TRIANGLES, 0, 3}, 3);
+    packet(graphics, RC_FLUSH_WINDOW, (const uint32_t[]){surface}, 1);
+    if (read_word(graphics, "flush-reply") != 0) fail("render-flush-rejected");
+    packet(graphics, RC_READ_COLOR_BUFFER,
+           (const uint32_t[]){buffer, 0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, FRAME_BYTES}, 8);
+    uint8_t result[FRAME_BYTES];
+    read_exact(graphics, result, sizeof(result), "triangle-rgba-read");
+    verify_pixels(result);
+
+    packet(graphics, GL_DISABLE_ATTRIB, (const uint32_t[]){0}, 1);
+    packet(graphics, GL_USE_PROGRAM, (const uint32_t[]){0}, 1);
+    packet(graphics, GL_DELETE_PROGRAM, (const uint32_t[]){program}, 1);
+    packet(graphics, GL_DELETE_SHADER, (const uint32_t[]){fs}, 1);
+    packet(graphics, GL_DELETE_SHADER, (const uint32_t[]){vs}, 1);
+    packet(graphics, RC_MAKE_CURRENT, (const uint32_t[]){0, 0, 0}, 3);
+    if (read_word(graphics, "unbind-reply") != 1) fail("render-unbind-rejected");
+    packet(graphics, RC_DESTROY_CONTEXT, (const uint32_t[]){context}, 1);
+    packet(graphics, RC_DESTROY_SURFACE, (const uint32_t[]){surface}, 1);
+    packet(graphics, RC_CLOSE_COLOR_BUFFER, (const uint32_t[]){buffer}, 1);
+    pio_receipt(GOLDFISH_TRIANGLE_VARIANT == 1 ? "NATIVE_GOLDFISH_TRIANGLE_B=1\n" :
+                GOLDFISH_TRIANGLE_VARIANT == 2 ? "NATIVE_GOLDFISH_TRIANGLE_HOLDOUT=1\n" :
+                "NATIVE_GOLDFISH_TRIANGLE_A=1\n");
+    for (;;) pause(); /* Renderer and registered process channels stay open. */
+}

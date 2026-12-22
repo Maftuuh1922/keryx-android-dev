@@ -82,12 +82,13 @@ enum Goal {
     PciTouch(virtio_touch::FixtureGesture),
     GoldfishPipe { holdout: bool },
     GoldfishRender {pattern:u8},
+    GoldfishTriangle {pattern:u8},
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
         match self {
             Self::LinuxPid1 => BOOT_ARGS,
-            Self::GoldfishPipe { .. } | Self::GoldfishRender { .. } => GOLDFISH_BOOT_ARGS,
+            Self::GoldfishPipe { .. } | Self::GoldfishRender { .. } | Self::GoldfishTriangle { .. } => GOLDFISH_BOOT_ARGS,
             Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap => AOSP_GOLDFISH_BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
@@ -103,13 +104,14 @@ impl Goal {
     fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap) }
     fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
     fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
-    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
+    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
     fn ram_size(self) -> usize { if self.data_lane() { DATA_RAM } else { RAM } }
     fn description(self) -> &'static str {
         match self {
             Self::LinuxPid1 => "Linux PID 1 proof",
             Self::GoldfishPipe { .. } => "Goldfish guest IRQ, exact pipe reading, and guest receipt",
             Self::GoldfishRender { .. } => "Goldfish Linux fixture real RGBA clear/scissor readback",
+            Self::GoldfishTriangle { .. } => "Goldfish Linux fixture actual shader and triangle readback",
             Self::AospFirstStage => "AOSP first-stage init log",
             Self::VirtioStorage => "guest VirtIO MMIO block proof",
             Self::PciStorage => "guest VirtIO PCI block proof",
@@ -1248,6 +1250,11 @@ pub fn boot_goldfish_render_smoke(image_path:&Path,initrd_path:&Path,pattern:u8)
     run_linux_fixture(image_path,initrd_path,Goal::GoldfishRender {pattern},None,vec![])
 }
 
+pub fn boot_goldfish_triangle_smoke(image_path:&Path,initrd_path:&Path,pattern:u8)->Result<()> {
+    if pattern>2 {return Err(invalid("unknown Goldfish triangle fixture pattern"));}
+    run_linux_fixture(image_path,initrd_path,Goal::GoldfishTriangle {pattern},None,vec![])
+}
+
 pub fn boot_pci_touch_smoke(image_path:&Path,initrd_path:&Path,holdout:bool)->Result<()> {
     use virtio_touch::FixtureGesture::{Exact, WrongX};
     let fixture=if holdout {WrongX} else {Exact};
@@ -1412,7 +1419,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         console_goal: goal == Goal::PciConsole,
         gpu_goal: goal == Goal::PciGpu,
         touch_goal: matches!(goal,Goal::PciTouch(_)),
-        goldfish_goal: matches!(goal,Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }),
+        goldfish_goal: matches!(goal,Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }),
         ..Devices::default()
     };
     let mut block_irq = false;
@@ -1422,6 +1429,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     let mut goldfish = match goal {
         Goal::GoldfishPipe {holdout}=>Some(goldfish_smoke::Run::new(holdout)),
         Goal::GoldfishRender {pattern}=>Some(goldfish_smoke::Run::render(pattern)),
+        Goal::GoldfishTriangle {pattern}=>Some(goldfish_smoke::Run::triangle(pattern)),
         Goal::AospGoldfish=>Some(goldfish_smoke::Run::stock()),
         Goal::AospRenderBootstrap=>Some(goldfish_smoke::Run::bootstrap()),
         Goal::AospEglBootstrap=>Some(goldfish_smoke::Run::egl_bootstrap()),
@@ -1567,7 +1575,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                 }
             }
-            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)|Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }) {
+            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)|Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }) {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {
