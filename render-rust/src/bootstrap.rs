@@ -4,7 +4,9 @@
 //! for this backend's genuinely empty capability set. The default refuses
 //! version, EGL and configuration requests. An explicit diagnostics mode
 //! reports the control ABI, but returns unavailable for EGL version and strings.
-//! No mode implements or advertises EGL/GLES or returns a config or display.
+//! Host-EGL diagnostics additionally requires actual pbuffer rendering from a
+//! system driver before probing display version, strings and constrained configs.
+//! This does not implement guest context creation or guest GLES rendering.
 //!
 //! The caller MUST assign both pipes of a process the same trusted owner and
 //! give separate principals different owners. Raw Goldfish channel IDs and
@@ -104,7 +106,13 @@ struct Owner {
     processes: BTreeMap<u64, PipeId>,
 }
 
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct HostEglDiagnostics {
+    pub driver_major:i32,pub driver_minor:i32,
+    pub egl_versions:u32,pub egl_strings:u32,pub config_counts:u32,pub config_tables:u32,pub config_choices:u32,
+}
 struct Pipe {
+    host_progress:HostEglDiagnostics,
     owner: OwnerId,
     ingress: Ingress,
     bound: Option<u64>,
@@ -116,12 +124,24 @@ struct Pipe {
 
 #[derive(Default)]
 pub struct Session {
+    host:Option<crate::host_egl::HostEgl>,
     mode: BootstrapMode,
     owners: BTreeMap<OwnerId, Owner>,
     pipes: BTreeMap<PipeId, Pipe>,
 }
 impl Session {
     pub fn new() -> Self { Self::default() }
+
+    /// Opt in to verified, driver-backed host metadata. Never falls back to a
+    /// fabricated success. No host display, C pointers or GL context persist.
+    pub fn with_host_egl()->std::io::Result<Self>{
+        let host=crate::host_egl::HostEgl::probe()?;
+        Ok(Self{host:Some(host),mode:BootstrapMode::ControlDiagnostics,..Self::default()})
+    }
+    pub fn host_egl_diagnostics(&self,pipe:PipeId)->Option<HostEglDiagnostics>{
+        self.host.as_ref()?;
+        Some(self.pipes.get(&pipe)?.host_progress)
+    }
 
     pub fn with_mode(mode: BootstrapMode) -> Self {
         Self { mode, ..Self::default() }
@@ -144,7 +164,8 @@ impl Session {
         if self.pipes.len() >= MAX_PIPES {return Err(Fault::Limit);}
         let id = PipeId(next_id()?);
         self.pipes.insert(id, Pipe {
-            owner, ingress: Ingress::new(Entry::VirtioGpuPipe),
+            owner, ingress: if self.host.is_some(){Ingress::host_configs(Entry::VirtioGpuPipe)}else{Ingress::new(Entry::VirtioGpuPipe)},
+            host_progress:self.host.as_ref().map(|h|HostEglDiagnostics{driver_major:h.major,driver_minor:h.minor,..Default::default()}).unwrap_or_default(),
             bound: None, events: 0, output_bytes: 0,
             diagnostics:ControlProgress::default(), last_render_request:None,
         });
@@ -259,6 +280,53 @@ impl Session {
                     // HostConnection emits its one-way rcSetPuid.
                     append_status(&mut reply,pipe.output_bytes,0,CONTROL_ABI_VERSION)?;
                     pipe.diagnostics.control_version_replies+=1;
+                }
+                Event::RenderRequest(q @ (Request::EglVersion|Request::EglString{..}|Request::ConfigCount|
+                    Request::Configs{..}|Request::ConfigChoice{..})) if self.host.is_some()=>{
+                    if !pipe.bound.is_some_and(|puid|owner.processes.contains_key(&puid)){return Err(Fault::OwnerRequired);}
+                    let host=self.host.as_ref().unwrap();
+                    let start=reply.len();
+                    match q {
+                        Request::EglVersion=>{
+                            append_status(&mut reply,pipe.output_bytes,8,1)?;
+                            reply[start..start+4].copy_from_slice(&host.major.to_le_bytes());
+                            reply[start+4..start+8].copy_from_slice(&host.minor.to_le_bytes());
+                            pipe.host_progress.egl_versions+=1;
+                        }
+                        Request::EglString{name,capacity}=>{
+                            let s=host.egl_string(name).unwrap_or("").as_bytes();
+                            let cap=capacity as usize;
+                            let size=(s.len()+1) as i32;
+                            let status=if s.is_empty(){0}else if cap<size as usize{-size}else{size};
+                            append_status(&mut reply,pipe.output_bytes,cap,status)?;
+                            if status>0{reply[start..start+s.len()].copy_from_slice(s);}
+                            pipe.host_progress.egl_strings+=1;
+                        }
+                        Request::ConfigCount=>{
+                            append_status(&mut reply,pipe.output_bytes,4,1)?;
+                            reply[start..start+4].copy_from_slice(&(crate::host_egl::ATTRIBUTES.len() as u32).to_le_bytes());
+                            pipe.host_progress.config_counts+=1;
+                        }
+                        Request::Configs{capacity}=>{
+                            let need=(8*crate::host_egl::ATTRIBUTES.len()) as u32;
+                            let status=if capacity<need{-(need as i32)}else{1};
+                            append_status(&mut reply,pipe.output_bytes,capacity as usize,status)?;
+                            if status==1{
+                                for (i,value) in host.config_words().enumerate(){
+                                    let off=start+i*4;reply[off..off+4].copy_from_slice(&value.to_le_bytes());
+                                }
+                            }
+                            pipe.host_progress.config_tables+=1;
+                        }
+                        Request::ConfigChoice{words,used,output_bytes}=>{
+                            let status=host.choose(&words[..used as usize]);
+                            // A single actual host row was selected and proven;
+                            // its guest-visible index is zero, not EGL_CONFIG_ID.
+                            append_status(&mut reply,pipe.output_bytes,output_bytes as usize,status)?;
+                            pipe.host_progress.config_choices+=1;
+                        }
+                        _=>unreachable!()
+                    }
                 }
                 Event::RenderRequest(Request::EglVersion)
                     if self.mode==BootstrapMode::ControlDiagnostics =>
@@ -486,4 +554,55 @@ mod tests {
         assert_eq!(s.feed(pipe,&limit),Err(Fault::Limit));
         assert_eq!(s.feed(pipe,&ext(1)),Err(Fault::NoPipe));
     }
+    #[test]
+    #[cfg(target_os="linux")]
+    #[ignore="requires an actual EGL driver; no mock or fallback"]
+    fn live_scoped_driver_negotiation_and_lease_revocation() {
+        let mut s=Session::with_host_egl().unwrap();
+        let (owner,registration,puid)=baseline(&mut s);
+        let id=s.open_pipe(owner).unwrap();
+        s.feed(id,RENDER).unwrap(); s.feed(id,&set(puid)).unwrap();
+        let req=|op:u32,words:&[u32]|{
+            let mut v=op.to_le_bytes().to_vec();
+            v.extend(((8+4*words.len()) as u32).to_le_bytes());
+            for w in words {v.extend(w.to_le_bytes());} v
+        };
+        let w=|a:&[u8],i:usize| i32::from_le_bytes(a[i*4..i*4+4].try_into().unwrap());
+        let r=s.feed(id,EGL_VERSION).unwrap();
+        assert_eq!(w(&r,2),1); assert!(w(&r,0)>=1);
+        let q=s.feed(id,&req(10002,&[0x3053,0,0])).unwrap();
+        let needed=-w(&q,0);assert!(needed>1);
+        let r=s.feed(id,&req(10002,&[0x3053,needed as u32,needed as u32])).unwrap();
+        assert_eq!(&r[..needed as usize-1],s.host.as_ref().unwrap().vendor.as_bytes());
+        assert_eq!(&r[needed as usize..],&needed.to_le_bytes());
+        assert_eq!(s.feed(id,&req(10002,&[0x3055,4,4])).unwrap(),[0;8]);
+        let r=s.feed(id,EGL_CONFIG_COUNT).unwrap();
+        let columns=w(&r,0) as usize;assert_eq!(columns,crate::host_egl::ATTRIBUTES.len());assert_eq!(w(&r,1),1);
+        let cap=8*columns as u32;
+        assert_eq!(w(&s.feed(id,&req(10005,&[4,4])).unwrap(),1),-(cap as i32));
+        let r=s.feed(id,&req(10005,&[cap,cap])).unwrap(); assert_eq!(w(&r,2*columns),1);
+        for (i,&attr) in crate::host_egl::ATTRIBUTES.iter().enumerate(){
+            assert_eq!(w(&r,i),attr);
+            let val=w(&r,columns+i);
+            match attr {
+                0x3021..=0x3024=>assert_eq!(val,8),
+                0x3027=>assert_eq!(val,0x3051),
+                0x3028=>assert_eq!(val,s.host.as_ref().unwrap().config_id),
+                0x3033=>assert_eq!(val,1),
+                0x3040|0x3042=>assert_eq!(val,0),
+                _=>{}
+            }
+        }
+        for (surface,ret) in [(4,0),(1,1)] {
+            let q=req(10006,&[20,0x3033,surface,0x3040,0,0x3038,20,4,1]);
+            let mut r=Vec::new();
+            for byte in q.chunks(1){r.extend(s.feed(id,byte).unwrap());}
+            assert_eq!(w(&r,0),0);assert_eq!(w(&r,1),ret);
+        }
+        let d=s.host_egl_diagnostics(id).unwrap();
+        assert_eq!((d.egl_versions,d.egl_strings,d.config_counts,d.config_tables,d.config_choices),(1,3,1,2,2));
+        s.close_pipe(registration);
+        assert_eq!(s.feed(id,EGL_VERSION),Err(Fault::OwnerRequired));
+    }
+
 }

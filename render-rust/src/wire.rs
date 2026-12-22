@@ -21,7 +21,8 @@ const RENDER_SELECTOR: &[u8] = b"pipe:opengles\0";
 const PROCESS_SELECTOR: &[u8] = b"pipe:GLProcessPipe\0";
 const SELECTOR_MAX: usize = PROCESS_SELECTOR.len();
 const HEADER_SIZE: usize = 8;
-const MAX_REQUEST: usize = 20;
+const MAX_ATTR_WORDS: usize = 32; // up to 16 explicit (name,value) pairs
+const MAX_REQUEST: usize = 24+4*(MAX_ATTR_WORDS+1);
 const PROCESS_CONFIRM: [u8; 4] = 100u32.to_le_bytes();
 
 const GET_RENDERER_VERSION: u32 = 10000;
@@ -50,6 +51,7 @@ pub enum Request {
     EglString { name: u32, capacity: u32 },
     GlString { name: u32, capacity: u32 },
     ConfigCount,
+    ConfigChoice { words:[u32;MAX_ATTR_WORDS], used:u8, output_bytes:u32 },
     Configs { capacity: u32 },
     HostExtensions { capacity: u32 },
     SetProcessId { guest_claimed_puid: u64 },
@@ -110,6 +112,7 @@ enum Stage {
 }
 
 pub struct Ingress {
+    host_configs:bool,
     stage: Stage,
     used: usize,
     // All accepted initial requests fit this fixed stack buffer. No guest
@@ -124,8 +127,10 @@ impl Ingress {
             Entry::ConnectedRender => Stage::RenderFlags,
             Entry::ConnectedProcess => Stage::ProcessConfirm,
         };
-        Self { stage, used: 0, packet: [0; MAX_REQUEST] }
+        Self { host_configs:false,stage, used: 0, packet: [0; MAX_REQUEST] }
     }
+
+    pub(crate) fn host_configs(entry:Entry)->Self {Self{host_configs:true,..Self::new(entry)}}
 
     /// Delivers completed, fully validated events in order. A later error
     /// closes the decoder permanently; earlier completed events remain delivered.
@@ -208,10 +213,12 @@ impl Ingress {
                 if self.used == HEADER_SIZE {
                     let opcode = self.word(0);
                     let reported = self.word(4);
-                    if !(HEADER_SIZE as u32..=MAX_REQUEST as u32).contains(&reported) {
+                    let limit=if self.host_configs && opcode==10006 {MAX_REQUEST as u32}else{20};
+                    if !(HEADER_SIZE as u32..=limit).contains(&reported) {
                         return Err(Fault::PacketLength { reported });
                     }
                     let expected = match opcode {
+                        10006 if self.host_configs && reported>=24 && reported%4==0=>reported,
                         GET_RENDERER_VERSION => 8,
                         GET_CONFIG_COUNT => 12,
                         GET_EGL_VERSION | GET_CONFIGS | GET_HOST_EXTENSIONS | SET_PUID => 16,
@@ -266,6 +273,19 @@ impl Ingress {
                 } else {
                     Request::GlString { name, capacity }
                 }
+            }
+            10006 if self.host_configs => {
+                let n=self.word(8) as usize;
+                if n>(MAX_ATTR_WORDS+1)*4 || (n!=0 && n%8!=4) || self.used!=24+n || self.word(12+n) as usize!=n {
+                    return Err(invalid);
+                }
+                let bytes=self.word(16+n); let slots=self.word(20+n);
+                if slots>MAX_REPLY_STORAGE/4 || bytes!=0 && bytes!=slots*4 {return Err(invalid);}
+                let used=(n/4).saturating_sub(1);
+                if n!=0 && self.word(12+4*used)!=0x3038{return Err(invalid);}
+                let mut words=[0;MAX_ATTR_WORDS];
+                for (i,v) in words[..used].iter_mut().enumerate(){*v=self.word(12+i*4);}
+                Request::ConfigChoice{words,used:used as u8,output_bytes:bytes}
             }
             GET_CONFIGS => {
                 let capacity = sized_output(self.word(8), self.word(12))?;

@@ -1,0 +1,52 @@
+name: System EGL pbuffer and Rust wire proof (host only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-host-egl.yml"
+      - "tests/native-vmm-host-egl.py"
+      - "render-rust/**"
+permissions:
+  contents: read
+jobs:
+  independent-system-driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_NET_OFFLINE: "true"
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install distro-supplied EGL/GLES and software DRI for the headless runner
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri
+      - name: Build release probe and run independent driver comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          target=$(mktemp -d "$RUNNER_TEMP/system-egl-target.XXXXXX")
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR=$(mktemp -d "$RUNNER_TEMP/surfaceless-runtime.XXXXXX")
+          cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir "$target"
+          cargo build --locked --offline --release --manifest-path render-rust/Cargo.toml \
+            --target-dir "$target" --bin keryx-host-egl-proof
+          mkdir -m 700 host-egl-evidence
+          timeout --kill-after=3s 90s python3 -IB tests/native-vmm-host-egl.py \
+            "$target/release/keryx-host-egl-proof" >host-egl-evidence/driver-and-wire.json
+          cat host-egl-evidence/driver-and-wire.json
+          echo 'Host-only Mesa test: actual surfaceless EGL context, two readback scenes, independent shader oracle and wire queries. No Android display or hardware-acceleration claim.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save bounded driver results (no guest display)
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-host-egl-proof
+          path: host-egl-evidence/driver-and-wire.json
+          if-no-files-found: error
+          retention-days: 7

@@ -59,12 +59,20 @@ impl StockRequests {
     pub fn egl_bootstrap() -> Self {
         Self { bootstrap:Some(Bootstrap::with_mode(BootstrapMode::ControlDiagnostics)), ..Self::default() }
     }
+    pub fn host_egl() -> io::Result<Self> {
+        let session=Session::with_host_egl()?;
+        let bootstrap=Bootstrap::with_session(session,true);
+        eprintln!("AOSP host EGL evidence: real surfaceless driver initialized and pbuffer readback verified");
+        Ok(Self {bootstrap:Some(bootstrap),..Self::default()})
+    }
+    pub fn host_config_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_table_read)}
     pub fn egl_diagnostic_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.egl_read)}
     pub fn is_bootstrap(&self)->bool {self.bootstrap.is_some()}
     pub fn bootstrap_extension_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.extension_read)}
     pub fn report_bootstrap(&self) {
         if let Some(b)=&self.bootstrap {
             eprintln!("AOSP Rust bootstrap diagnostic: extension-reply-read={}, PUID-reply-read={}, ABI-read={}, live-binding={}, EGL-unavailable-read={}, refused={}", b.extension_read,b.process_read,b.version_read,b.binding_seen,b.egl_read,b.refused);
+            if b.host {eprintln!("AOSP host EGL diagnostic: version-read={}, config-count-read={}, config-table-read={}",b.host_version_read,b.host_count_read,b.host_table_read);}
         }
     }
     pub fn opengles_seen(&self)->bool { self.opengles }
@@ -133,6 +141,10 @@ struct Live {
     version_end: Option<u64>,
     verified_binding: Option<u64>,
     egl_end: Option<u64>,
+    host_version_end: Option<u64>,
+    host_count_end: Option<u64>,
+    host_dimensions: Option<(u32,u32)>,
+    host_table_end: Option<u64>,
 }
 struct Bootstrap {
     session: Session,
@@ -146,6 +158,10 @@ struct Bootstrap {
     version_read: bool,
     binding_seen: bool,
     egl_read: bool,
+    host:bool,
+    host_version_read:bool,
+    host_count_read:bool,
+    host_table_read:bool,
     refused: u64,
 }
 impl Bootstrap {
@@ -153,9 +169,11 @@ impl Bootstrap {
         Self::with_mode(BootstrapMode::RegistrationOnly)
     }
     fn with_mode(mode:BootstrapMode)->Self {
-        let mut session=Session::with_mode(mode);
+        Self::with_session(Session::with_mode(mode),false)
+    }
+    fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -183,7 +201,7 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
@@ -207,6 +225,23 @@ impl Bootstrap {
                 self.egl_read=true;
                 eprintln!("AOSP Rust EGL reply: guest read all 12 unavailable-status bytes");
             }
+            let has_host_version=c.host_version_end.is_some_and(|end| progress.bytes_read>=end);
+            let has_host_count=c.host_count_end.is_some_and(|end| progress.bytes_read>=end);
+            if self.host && has_extension && has_version && c.verified_binding.is_some() {
+                if has_host_version && !self.host_version_read {
+                    self.host_version_read=true;
+                    eprintln!("AOSP host EGL version reply: guest read all 12 initialized-status bytes");
+                }
+                if has_host_version && has_host_count && !self.host_count_read {
+                    self.host_count_read=true;
+                    eprintln!("AOSP host EGL config count reply: guest read all 8 bytes");
+                }
+                if has_host_version && has_host_count && c.host_table_end.is_some_and(|end| progress.bytes_read>=end)
+                    && !self.host_table_read {
+                    self.host_table_read=true;
+                    eprintln!("AOSP host EGL config table reply: guest read complete driver-backed table");
+                }
+            }
             // Drain bounded blocks; no guest data is logged. Render decoder
             // owns selectors, stream flags, process confirmation and framing.
             let mut refused=false;
@@ -224,9 +259,11 @@ impl Bootstrap {
                         }
                     }
                     let before=self.session.diagnostics(c.pipe);
+                    let host_before=self.session.host_egl_diagnostics(c.pipe);
                     let previous_binding=self.session.bound_puid(c.pipe);
                     let Ok(reply)=self.session.feed(c.pipe,&[byte]) else {refused=true;break;};
                     let after=self.session.diagnostics(c.pipe);
+                    let host_after=self.session.host_egl_diagnostics(c.pipe);
                     let binding=self.session.bound_puid(c.pipe);
                     if binding!=previous_binding && has_extension && has_version {
                         if let Some(puid)=binding.filter(|id|consumed_processes.contains(id)) {
@@ -256,6 +293,34 @@ impl Bootstrap {
                     if c.kind==SelectorStatus::GlProcess && reply.len()==8 && c.process_end.is_none() {
                         c.process_end=Some(c.queued);
                         c.process_id=Some(u64::from_le_bytes(reply.as_slice().try_into().expect("eight byte process id")));
+                    }
+                    if self.host && c.kind==SelectorStatus::Opengles && has_extension && has_version &&
+                        c.verified_binding.is_some() && c.verified_binding==binding {
+                        if let (Some(old),Some(new))=(host_before,host_after) {
+                            if new.egl_versions>old.egl_versions && reply.len()==12 &&
+                                reply[8..]==1i32.to_le_bytes() &&
+                                reply[..4]==(new.driver_major as i32).to_le_bytes() &&
+                                reply[4..8]==(new.driver_minor as i32).to_le_bytes() &&
+                                c.host_version_end.is_none() {
+                                c.host_version_end=Some(c.queued);
+                            }
+                            if has_host_version && new.config_counts>old.config_counts && reply.len()==8 {
+                                let attrs=u32::from_le_bytes(reply[..4].try_into().unwrap());
+                                let rows=u32::from_le_bytes(reply[4..].try_into().unwrap());
+                                if (1..=64).contains(&attrs) && (1..=128).contains(&rows) {
+                                    c.host_dimensions=Some((attrs,rows));
+                                    c.host_count_end=Some(c.queued);
+                                }
+                            }
+                            if has_host_version && has_host_count && new.config_tables>old.config_tables && reply.len()>=4 {
+                                if let Some((attrs,rows))=c.host_dimensions {
+                                    let needed=4usize*(attrs as usize)*(1+rows as usize)+4;
+                                    if reply.len()==needed && reply[needed-4..]==rows.to_le_bytes() {
+                                        c.host_table_end=Some(c.queued);
+                                    }
+                                }
+                            }
+                        }
                     }
                     if let (Some(before),Some(after))=(before,after) {
                         if c.kind==SelectorStatus::Opengles && has_extension &&

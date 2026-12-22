@@ -117,6 +117,14 @@ impl Run {
         Self {stock:Some(aosp_goldfish::StockRequests::egl_bootstrap()),..Self::new(false)}
     }
 
+    pub fn host_egl()->Result<Self> {
+        Ok(Self {stock:Some(aosp_goldfish::StockRequests::host_egl()?),..Self::new(false)})
+    }
+
+    pub fn host_config_read(&self)->bool {
+        self.stock.as_ref().is_some_and(|s|s.host_config_read())
+    }
+
     pub fn egl_diagnostic_read(&self)->bool {
         self.stock.as_ref().is_some_and(|s|s.egl_diagnostic_read())
     }

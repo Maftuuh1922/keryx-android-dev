@@ -433,3 +433,31 @@ If the observation reaches the real graphics failure or its time bound
 without a qualifying frame, the probe fails with typed diagnostics and
 publishes no image. This is designed to satisfy screenshot requests
 honestly, even while stock EGL/SurfaceFlinger remain unimplemented.
+
+### Opt-in Rust-to-system-EGL adapter (user-approved)
+
+The user chose Rust plus a system GPU driver to accelerate the path
+toward a real Android display. The VMM, guest transport and protocol
+adapter remain first-party Rust. No Android Emulator/AVD executable,
+C++ Gfxstream renderer or external virtual machine is used. The strict
+CPU Rust fixture and the previous stock EGL-unavailable mode remain
+available unchanged. The new optional mode uses local system
+`libEGL.so.1` and `libGLESv2.so.2` through fixed typed FFI calls.
+
+The host must initialize a genuine surfaceless EGL display, choose an
+actual RGBA8 pbuffer config, create a real ES context and pbuffer, and
+verify real GL clear/scissor/readback before opening the diagnostic
+guest mode. Failure is an error, not a fabricated EGL version. Native
+driver EGL version and bounded projected config table are served only
+in the explicit host-EGL diagnostic probe. We strip window/client API
+and conformance promises that the guest wire adapter cannot yet honor,
+do not pass arbitrary host extensions through, and close on unsupported
+operations. Reporting actual host driver version is not a claim that
+the guest-facing GLES/EGL implementation is complete.
+
+The new stock gate requires the exact original Android boot/storage,
+Goldfish/PUID/RenderControl exchange, and completed guest reads of the
+real driver version and config-count/config-table bytes. The separate
+host test compares actual driver-rendered pbuffer bytes against an
+independent oracle. This is the next step toward guest EGL resources
+and SurfaceFlinger, not a stock Android screenshot.
