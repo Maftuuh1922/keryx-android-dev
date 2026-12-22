@@ -23,7 +23,7 @@ BOOT_DEVICES = "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0"
 VBMETA_KEYS = ("androidboot.vbmeta.size", "androidboot.vbmeta.hash_alg",
                "androidboot.vbmeta.digest")
 MAGIC = b"#BOOTCONFIG\n"
-GRAPHICS_LOGCAT = "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I"
+GRAPHICS_LOGCAT = "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I,RanchuHwc:I,mapper.ranchu:I,allocator-service.ranchu:I,init:I"
 
 
 def require(condition, message):

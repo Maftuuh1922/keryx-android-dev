@@ -2204,6 +2204,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Err(invalid(format!("KVM exit budget exhausted before {}", goal.description())))
     })();
     if let Some(a)=&address {a.report();}
+    if let Some(g)=devices.aosp.as_ref().and_then(|d|d.graphics.as_ref()){g.report();}
     if result.is_err() {
         let tail=devices.serial_tail();
         if let Some(goldfish)=&goldfish {goldfish.report_stock_state();}

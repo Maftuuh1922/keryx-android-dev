@@ -131,6 +131,9 @@ impl StockRequests {
                 eprintln!("AOSP stock primary display diagnostic: create-requests={} created-replies={} pose-requests={} pose-replies={} guest-create-reads={} guest-pose-reads={} created={} posed={}",
                     p.create_requests,p.created_replies,p.pose_requests,p.pose_replies,b.display_create_reads,b.display_pose_reads,p.created,p.posed);
             }
+            if b.color_mode {
+                eprintln!("AOSP stock render lifecycle diagnostic: guest-render-closes={} guest-process-closes={} revoked-render-leases={} host-render-rejections={}", b.guest_render_closes,b.guest_process_closes,b.revoked_render_leases,b.host_render_rejections);
+            }
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }
     }
@@ -243,6 +246,11 @@ struct Bootstrap {
     fb_param_mask:u32,
     display_create_reads:u32,
     display_pose_reads:u32,
+    guest_render_closes:u32,
+    guest_process_closes:u32,
+    revoked_render_leases:u32,
+    host_render_rejections:u32,
+    close_checkpoints:u8,
     color_ids_read:BTreeSet<u32>,
     color_receipts:u32,
     color_bound:u32,
@@ -264,6 +272,18 @@ struct Bootstrap {
 
     refused: u64,
 }
+fn report_render_close(session:&Session,pipe:PipeId,reason:&'static str,budget:&mut u8){
+    if *budget>=16{return;}
+    if let Some(p)=session.pipe_checkpoint(pipe).or_else(||session.refused_pipe_checkpoint(pipe)){
+        let n=usize::from(p.recent_count).min(p.recent_opcodes.len());
+        if p.accepted_commands==0{return;}
+        let recent=if n==0{"none".to_owned()}else{
+            p.recent_opcodes[..n].iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+        };
+        eprintln!("AOSP stock render close checkpoint: reason={reason} accepted={} recent={recent}",p.accepted_commands);
+        *budget+=1;
+    }
+}
 impl Bootstrap {
     fn new()->Self {
         Self::with_mode(BootstrapMode::RegistrationOnly)
@@ -273,7 +293,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,display:None,fb_param_reads:0,fb_param_mask:0,display_create_reads:0,display_pose_reads:0,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,display:None,fb_param_reads:0,fb_param_mask:0,display_create_reads:0,display_pose_reads:0,guest_render_closes:0,guest_process_closes:0,revoked_render_leases:0,host_render_rejections:0,close_checkpoints:0,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -281,6 +301,16 @@ impl Bootstrap {
             (!active.contains(&c.key)).then_some(id)).collect();
         for id in detached {
             let old=self.channels.remove(&id).expect("detached channel");
+            // The device drops the key on actual guest CMD_CLOSE. Host
+            // rejection and lease-revocation remove their entries separately.
+            if self.color_mode && device.progress(old.key).is_none(){
+                if old.kind==SelectorStatus::Opengles {
+                    self.guest_render_closes=self.guest_render_closes.saturating_add(1);
+                    report_render_close(&self.session,old.pipe,"guest-close",&mut self.close_checkpoints);
+                }else if old.kind==SelectorStatus::GlProcess {
+                    self.guest_process_closes=self.guest_process_closes.saturating_add(1);
+                }
+            }
             if let Some(handle)=old.ref_handle{self.session.close_color_ref(id);self.color_ids_read.remove(&handle);}
             self.session.close_pipe(old.pipe);
         }
@@ -313,6 +343,10 @@ impl Bootstrap {
             // Close the actual transport, rather than reusing old DMA offsets.
             if self.context_mode && c.verified_binding.is_some_and(|id|
                 !consumed_processes.contains(&id) || self.session.bound_puid(c.pipe)!=Some(id)) {
+                if self.color_mode&&c.kind==SelectorStatus::Opengles{
+                    self.revoked_render_leases=self.revoked_render_leases.saturating_add(1);
+                    report_render_close(&self.session,c.pipe,"lease-revoked",&mut self.close_checkpoints);
+                }
                 self.session.close_pipe(c.pipe);
                 self.channels.remove(&key.guest_id());
                 device.host_close(key)?;
@@ -700,6 +734,10 @@ impl Bootstrap {
                 if refused {break;}
             }
             if refused {
+                if self.color_mode&&c.kind==SelectorStatus::Opengles{
+                    self.host_render_rejections=self.host_render_rejections.saturating_add(1);
+                    report_render_close(&self.session,c.pipe,"host-rejected",&mut self.close_checkpoints);
+                }
                 if let Some(handle)=c.ref_handle{self.session.close_color_ref(key.guest_id());self.color_ids_read.remove(&handle);}
                 self.session.close_pipe(c.pipe);
                 self.channels.remove(&key.guest_id());

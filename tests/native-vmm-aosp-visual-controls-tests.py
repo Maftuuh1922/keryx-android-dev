@@ -83,6 +83,42 @@ class VisualControls(unittest.TestCase):
         self.assertEqual((rc,png,r["verified"],r["stock_primary_display_diagnostic"]["guest-pose-reads"]),(1,False,False,2))
         for rows in ([row,row],[row+" private"],[row.replace("guest-pose-reads=2","guest-pose-reads=3")],[row.replace("created=true","created=false")]):
             self.assertIsNone(V["primary_diagnostic"](rows)["stock_primary_display_diagnostic"])
+    def test_graphics_log_health_private_and_not_scanout(self):
+        pre=V["LOG_PREFIX"]
+        good=pre+"hvc-bytes=500 hvc-lines=4 parsed=3 selected=1 overlong=1 com1-lines=18"
+        noframe=[x for x in positive if x not in (CAP,V["FRAME_OBS"],PASS)]+[V["HOST_NO_FRAME"]]
+        rc,png,r=run(noframe+[good,"AOSP guest HVC1 graphics diagnostic: secret arbitrary guest payload"],"host-positive",1)
+        self.assertEqual((rc,png,r["verified"],r["stock_graphics_log_counts"]["selected"]),(1,False,False,1))
+        self.assertNotIn("secret",json.dumps(r))
+        prefix="AOSP stock graphics milestone: "
+        rc,png,r=run(noframe+[prefix+"renderengine_gl_info",prefix+"hwc_primary_config",prefix+"private app"],"host-positive",1)
+        self.assertEqual((rc,png,r["verified"],r["stock_graphics_milestones"]),(1,False,False,["renderengine_gl_info","hwc_primary_config"]))
+        self.assertNotIn("private app",json.dumps(r))
+        labels=("hwc_hotplug_missing","hwc_swapchain","hwc_display_create","hwc_pose","gralloc_allocate",
+                "gralloc_import","egl_native_window","egl_image_import","hwc_service_exit",
+                "allocator_service_exit","graphics_abort","skia_gl_interface","skia_direct_context","skia_texture",
+                "primary_display_config","primary_display_disconnected")
+        pref="AOSP stock graphics failure category: "
+        rc,png,r=run(noframe+[good,*[pref+x for x in labels],pref+labels[0],
+            pref+"unpublished secret label","AOSP guest COM1 diagnostic: "+pref+"context_create"],"host-positive",1)
+        self.assertEqual((rc,png,r["verified"],r["observed_stock_graphics_categories"]),(1,False,False,list(labels)))
+        self.assertNotIn("secret",json.dumps(r))
+        h=V["graphics_log_health"]
+        self.assertEqual(h(["AOSP guest COM1 diagnostic: "+good])["stock_graphics_log_diagnostic_status"],"absent")
+        for bad in ([good,good],[good+" raw"],[good.replace("selected=1","selected=4")],
+                    [good.replace("overlong=1","overlong=2")],[good.replace("hvc-bytes=500","hvc-bytes=3")],
+                    [good.replace("500","18446744073709551616")]):
+            self.assertIsNone(h(bad)["stock_graphics_log_counts"])
+        zero=pre+"hvc-bytes=0 hvc-lines=0 parsed=0 selected=0 overlong=0 com1-lines=0"
+        self.assertEqual(h([zero])["stock_graphics_log_counts"]["hvc-lines"],0)
+    def test_render_close_is_a_lifecycle_observation_not_an_exit_cause(self):
+        n=V["CLOSE_PREFIX"]+"guest-render-closes=20 guest-process-closes=3 revoked-render-leases=1 host-render-rejections=0"
+        pt=V["POINT_PREFIX"]+"reason=guest-close accepted=19 recent=10007,10062,10063,10015"
+        rc,png,r=run([x for x in positive if x not in (CAP,V["FRAME_OBS"],PASS)]+[pt,n,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,r["verified"],r["stock_render_close_checkpoints_first_16"][0]["recent_opcodes"]),(1,False,False,[10007,10062,10063,10015]))
+        for bad in ([n,n,pt],[n]+[pt]*17,[n,pt+" private"],[n,pt.replace("10007","94915")],
+                    [n,pt.replace("accepted=19","accepted=2")],[n.replace("closes=20","closes=4294967296"),pt]):
+            self.assertIsNone(V["render_lifecycle"](bad)["stock_render_lifecycle_counters"])
     def test_legacy_control_is_not_an_image_and_does_not_mask_failures(self):
         rc,png,r=run(legacy,"legacy-negative",1)
         self.assertEqual((rc,png,r["negative_control_verified"],r["verified"]),(0,False,True,False))

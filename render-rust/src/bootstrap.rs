@@ -207,7 +207,23 @@ pub struct HostEglDiagnostics {
     pub current_context:u32,pub current_draw:u32,pub current_read:u32,
     pub egl_versions:u32,pub egl_strings:u32,pub config_counts:u32,pub config_tables:u32,pub config_choices:u32,
 }
+/// Payload-free bounded tail of fully accepted RenderControl/GLES commands.
+/// A successful API call can have a failure status; these are transport facts,
+/// not Android app/driver identity, positive results, or proof of a frame.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct RenderPipeCheckpoint {
+    pub accepted_commands:u32,pub recent_opcodes:[u32;4],pub recent_count:u8,
+}
+impl RenderPipeCheckpoint {
+    fn accept(&mut self,opcode:u32){
+        if usize::from(self.recent_count)==self.recent_opcodes.len(){self.recent_opcodes.rotate_left(1);}
+        else{self.recent_count+=1;}
+        self.recent_opcodes[usize::from(self.recent_count)-1]=opcode;
+        self.accepted_commands=self.accepted_commands.saturating_add(1);
+    }
+}
 struct Pipe {
+    checkpoint:RenderPipeCheckpoint,
     host_progress:HostEglDiagnostics,
     owner: OwnerId,
     ingress: Ingress,
@@ -224,6 +240,7 @@ pub struct Session {
     display:Option<DisplayProfile>,display_state:PrimaryDisplay,
     colors:Option<crate::color_registry::Registry>,
     last_refusal:Option<(PipeId,u32)>,
+    last_refused_checkpoint:Option<(PipeId,RenderPipeCheckpoint)>,
     host:Option<crate::host_egl::HostEgl>,
     mode: BootstrapMode,
     owners: BTreeMap<OwnerId, Owner>,
@@ -264,6 +281,10 @@ impl Session {
     pub fn last_refused_opcode(&self,id:PipeId)->Option<u32>{
         self.last_refusal.filter(|(pipe,_)|*pipe==id).map(|(_,op)|op)
     }
+    pub fn pipe_checkpoint(&self,pipe:PipeId)->Option<RenderPipeCheckpoint>{Some(self.pipes.get(&pipe)?.checkpoint)}
+    pub fn refused_pipe_checkpoint(&self,pipe:PipeId)->Option<RenderPipeCheckpoint>{
+        self.last_refused_checkpoint.filter(|(p,_)|*p==pipe).map(|(_,pc)|pc)
+    }
     pub fn host_egl_diagnostics(&self,pipe:PipeId)->Option<HostEglDiagnostics>{
         self.host.as_ref()?;
         Some(self.pipes.get(&pipe)?.host_progress)
@@ -291,6 +312,7 @@ impl Session {
         let id = PipeId(next_id()?);
         self.pipes.insert(id, Pipe {
             owner, ingress: if self.colors.is_some(){Ingress::color_live(Entry::VirtioGpuPipe)}else if self.context.is_some(){Ingress::host_live(Entry::VirtioGpuPipe)}else if self.host.is_some(){Ingress::host_configs(Entry::VirtioGpuPipe)}else{Ingress::new(Entry::VirtioGpuPipe)},
+            checkpoint:RenderPipeCheckpoint::default(),
             host_progress:self.host.as_ref().map(|h|HostEglDiagnostics{driver_major:h.major,driver_minor:h.minor,es1_verified:self.host_context_es1().unwrap_or(false),es1_egl_error:self.host_context_es1_egl_error().unwrap_or(0),..Default::default()}).unwrap_or_default(),
             bound: None, events: 0, output_bytes: 0,
             diagnostics:ControlProgress::default(), last_render_request:None,
@@ -354,6 +376,7 @@ impl Session {
         if result.is_ok() {
             self.pipes.insert(id, pipe);
         } else {
+            self.last_refused_checkpoint=Some((id,pipe.checkpoint));
             if let Some(h)=&mut self.context{
                 let op=if matches!(result,Err(Fault::Wire(_))){pipe.ingress.last_opcode()}else{pipe.last_render_request.as_ref().map(Request::opcode)};
                 self.last_refusal=op.map(|n|(id,n)); h.close_pipe(id);
@@ -379,8 +402,10 @@ impl Session {
         let mut reply = Vec::new();
         let mut registration = None;
         let total_events = events.len();
+        let mut checkpoint=pipe.checkpoint;
         for event in events {
             if let Event::RenderRequest(request)=&event {
+                checkpoint.accept(request.opcode());
                 pipe.last_render_request=Some(request.clone());
             }
             match event {
@@ -559,6 +584,7 @@ impl Session {
             }
         }
         if let Some(puid) = registration {owner.processes.insert(puid,id);}
+        pipe.checkpoint=checkpoint;
         pipe.events += total_events;
         pipe.output_bytes += reply.len();
         Ok(reply)
@@ -604,6 +630,23 @@ mod tests {
         assert_ne!(puid,0);
         assert_ne!(puid,u64::MAX);
         (owner,process,puid)
+    }
+
+    #[test]
+    fn pipe_checkpoint_tracks_only_accepted_batches_without_payload_or_cross_channel_alias(){
+        let mut s=Session::with_mode(BootstrapMode::ControlDiagnostics);let(owner,_,puid)=baseline(&mut s);
+        let a=s.open_pipe(owner).unwrap();let b=s.open_pipe(owner).unwrap();
+        for id in [a,b]{s.feed(id,RENDER).unwrap();}
+        assert_eq!(s.pipe_checkpoint(a),Some(RenderPipeCheckpoint::default()));
+        s.feed(a,&set(puid)).unwrap();
+        let mut batch=ext(1);batch.extend(VERSION);batch.extend(EGL_VERSION);batch.extend(ext(3));
+        for v in batch.chunks(3){s.feed(a,v).unwrap();}
+        let tail=RenderPipeCheckpoint{accepted_commands:5,recent_count:4,recent_opcodes:[10069,10000,10001,10069]};
+        assert_eq!(s.pipe_checkpoint(a),Some(tail));assert_eq!(s.pipe_checkpoint(b),Some(Default::default()));
+        let mut bad=VERSION.to_vec();bad.extend([0xee,0xff,0,0,8,0,0,0]);
+        assert!(s.feed(a,&bad).is_err());assert!(s.pipe_checkpoint(a).is_none());
+        assert_eq!(s.refused_pipe_checkpoint(a),Some(tail));assert!(s.refused_pipe_checkpoint(b).is_none());
+        assert!(s.close_pipe(b));assert!(s.refused_pipe_checkpoint(b).is_none());
     }
 
     #[test]

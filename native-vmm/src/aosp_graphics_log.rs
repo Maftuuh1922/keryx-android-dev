@@ -1,9 +1,8 @@
 //! Bounded stock AOSP graphics diagnostics. It cannot drive the guest.
 //! Boot filter is an exact, opt-in string understood by ranchu goldfish-logcat.
-pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I\"\n";
-const MAX_LINE:usize=384;
-const MAX_HVC_ROWS:usize=32;
-const MAX_COM1_ROWS:usize=16;
+pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I,RanchuHwc:I,mapper.ranchu:I,allocator-service.ranchu:I,init:I\"\n";
+const MAX_LINE:usize=1024;
+
 
 pub fn fixed_property_present(text:&[u8])->bool{
     let mut declarations=text.split_inclusive(|b|*b==b'\n').filter(|line|{
@@ -61,8 +60,13 @@ fn hvc_row(raw:&[u8])->Option<(&str,&str,String)>{
         !ids(word(&mut rest)?)||!ids(word(&mut rest)?){return None;}
     let priority=word(&mut rest)?;
     if !matches!(priority,"V"|"D"|"I"|"W"|"E"|"F"){return None;}
-    let tag=word(&mut rest)?;
-    let body=rest.trim_start_matches(' ').strip_prefix(':')?.trim_start_matches(' ');
+    // liblog FORMAT_THREADTIME uses %-8.*s: a minimum width, so
+    // long names such as SurfaceFlinger have no space before the colon.
+    // Parse the actual delimiter, not a whitespace-separated tag token.
+    let (tag,body)=rest.trim_start_matches(' ').split_once(':')?;
+    let tag=tag.trim_end_matches(' ');
+    if tag.is_empty()||!tag.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'|b'/')){return None;}
+    let body=body.trim_start_matches(' ');
     if body.is_empty(){return None;}
     Some((priority,tag,body.to_ascii_lowercase()))
 }
@@ -75,8 +79,19 @@ fn failure_category(raw:&[u8])->Option<&'static str>{
     let debug=tag=="DEBUG" && priority=="F" && msg.starts_with("abort message:");
     let core=matches!(tag,"SurfaceFlinger"|"RenderEngine"|"EGL"|"EGL_emulation"|"libEGL") || debug;
     let error=matches!(priority,"E"|"F"|"W");
+    if tag=="init" {return service_exit_category(msg);}
     if !error {return None;}
     if core {
+        if contains_any(msg,&["hwc did not hotplug","initial display configuration failed"]) {return Some("hwc_hotplug_missing");}
+        if msg.contains("failed to configure the primary display"){return Some("primary_display_config");}
+        if msg.contains("primary display is disconnected"){return Some("primary_display_disconnected");}
+        if msg.contains("grglmakenativeinterface() failed"){return Some("skia_gl_interface");}
+        if msg.contains("grdirectcontext creation failed"){return Some("skia_direct_context");}
+        if msg.contains("failed to create a valid texture"){return Some("skia_texture");}
+        if contains_any(msg,&["eglcreatewindowsurface","egl_bad_native_window","egl_bad_match","bad native window"]) &&
+            contains_any(msg,&["fail","error","bad","unable","cannot"]) {return Some("egl_native_window");}
+        if contains_any(msg,&["eglcreateimage","eglimagetarget","egl_bad_parameter","native buffer import"]) &&
+            contains_any(msg,&["fail","error","bad","unable","cannot"]) {return Some("egl_image_import");}
         if contains_any(msg,&["no suitable eglconfig found, trying","no suitable eglconfig found; trying"]) {return Some("config_retry");}
         if contains_any(msg,&["no suitable eglconfig","no eglconfig","failed to find egl config","could not find egl config","couldn't find egl config"]) {return Some("config_missing");}
         if msg.contains("eglquerystring")&&contains_any(msg,&["failed","failure","null"]) {return Some("egl_query");}
@@ -91,7 +106,19 @@ fn failure_category(raw:&[u8])->Option<&'static str>{
         contains_any(msg,&["failed to establish connection with the host","failed to connect to opengles pipe","failed to get rendercontrol encoder","host connection failed"]) {
         return Some("host_connection");
     }
-    if (core||tag=="hwc"||tag=="servicemanager"||tag=="AndroidRuntime")&&
+    let hwc=matches!(tag,"hwc"|"RanchuHwc");
+    let allocator=matches!(tag,"mapper.ranchu"|"allocator-service.ranchu");
+    if hwc&&contains_any(msg,&["failed","failure","unable","cannot","could not"]) {
+        if contains_any(msg,&["failed to allocate drm ahb","swapchain","swap chain"]) {return Some("hwc_swapchain");}
+        if contains_any(msg,&["set display pose","setdisplaypose","setting host display pose"]) {return Some("hwc_pose");}
+        if contains_any(msg,&["create display","createdisplay","creating host display"]) {return Some("hwc_display_create");}
+    }
+    if allocator&&contains_any(msg,&["failed","failure","unable","cannot","could not","error"]) {
+        if contains_any(msg,&["import","map buffer","mapping buffer"]) {return Some("gralloc_import");}
+        if contains_any(msg,&["allocat","buffer"]) {return Some("gralloc_allocate");}
+    }
+    if debug&&graphics_name(msg){return Some("graphics_abort");}
+    if (core||hwc||allocator||tag=="servicemanager"||tag=="AndroidRuntime")&&
         contains_any(msg,&["failed","failure","unable","cannot","not found","unavailable"]) {
         if contains_any(msg,&["graphics.allocator","graphics.mapper","gralloc"]) {return Some("gralloc");}
         if contains_any(msg,&["graphics.composer","hwcomposer","icomposer","composer service"]) {return Some("composer");}
@@ -99,8 +126,33 @@ fn failure_category(raw:&[u8])->Option<&'static str>{
     None
 }
 
+// Distinguish service exit from successful start or normal shutdown. We do
+// not infer a crash from repeated host color-buffer allocations.
+fn service_exit_category(lower:&str)->Option<&'static str>{
+    if !lower.contains("service ") {return None;}
+    let nonzero=lower.split_once("exited with status ").is_some_and(|(_,tail)|
+        tail.split_ascii_whitespace().next().is_some_and(|n|n.trim_end_matches(',').parse::<i32>().is_ok_and(|v|v!=0)));
+    let signalled=lower.contains("killed by signal ")||lower.contains("received signal ");
+    if !(nonzero||signalled){return None;}
+    if contains_any(lower,&["'surfaceflinger'","\"surfaceflinger\""]){return Some("surfaceflinger_exit");}
+    if contains_any(lower,&["hwcomposer","graphics.composer","vendor.hwcomposer","composer3-service"]){return Some("hwc_service_exit");}
+    if contains_any(lower,&["graphics.allocator","allocator-service.ranchu","graphics.mapper","mapper.ranchu"]){return Some("allocator_service_exit");}
+    None
+}
+fn milestone(raw:&[u8])->Option<&'static str>{
+    let (priority,tag,lower)=hvc_row(raw)?;
+    if priority!="I"{return None;}
+    match tag {
+        "RenderEngine" if lower.starts_with("opengl es informations:")=>Some("renderengine_gl_info"),
+        "RanchuHwc" if lower.starts_with("primary display config:")=>Some("hwc_primary_config"),
+        _=>None,
+    }
+}
 fn hvc_finding(raw:&[u8])->Option<Finding>{
     let (priority,tag,lower)=hvc_row(raw)?;
+    if tag=="init" {
+        return service_exit_category(&lower).map(|c|if c=="surfaceflinger_exit"{Finding::HardFailure}else{Finding::Trace});
+    }
     if tag=="DEBUG" {
         return (priority=="F"&&lower.starts_with("abort message: ")&&graphics_name(&lower))
             .then_some(Finding::Trace);
@@ -110,7 +162,7 @@ fn hvc_finding(raw:&[u8])->Option<Finding>{
             .then_some(Finding::Trace);
     }
     let dedicated=matches!(tag,"SurfaceFlinger"|"RenderEngine"|"HostConnection"|"hwc"|"gfxstream"|"GFXSTREAM"|
-        "vulkan"|"EGL"|"EGL_emulation"|"libEGL");
+        "vulkan"|"EGL"|"EGL_emulation"|"libEGL"|"RanchuHwc"|"mapper.ranchu"|"allocator-service.ranchu");
     if !(dedicated || (matches!(tag,"AndroidRuntime"|"servicemanager") && graphics_name(&lower))) ||
         !progress(&lower)
     {return None;}
@@ -140,10 +192,15 @@ fn com1_finding(body:&str)->Option<Finding>{
 pub struct Graphics{
     line:Vec<u8>,
     overflow:bool,
-    hvc_rows:usize,
-    com1_rows:usize,
+    hvc_bytes:u64,
+    hvc_lines:u64,
+    parsed:u64,
+    selected:u64,
+    overlong:u64,
+    com1_lines:u64,
     failed:bool,
     categories:std::collections::BTreeSet<&'static str>,
+    milestones:std::collections::BTreeSet<&'static str>,
 }
 impl Graphics{
     fn category(&mut self,category:&'static str) {
@@ -152,19 +209,20 @@ impl Graphics{
         }
     }
     pub fn hvc(&mut self,b:&[u8]){
+        self.hvc_bytes=self.hvc_bytes.saturating_add(b.len() as u64);
         for &v in b{
             if v==b'\n'{
-                if !self.overflow{
-                    if let Some(category)=failure_category(&self.line){self.category(category);}
-                    if let Some(event)=hvc_finding(&self.line){
-                        let is_first_hard=event==Finding::HardFailure&&!self.failed;
-                        self.failed|=event==Finding::HardFailure;
-                        if self.hvc_rows<MAX_HVC_ROWS||is_first_hard{
-                            let line=String::from_utf8_lossy(&self.line);
-                            eprintln!("AOSP guest HVC1 graphics diagnostic: {}",line.trim_end_matches('\r'));
-                            self.hvc_rows+=1;
-                        }
-                    }
+                self.hvc_lines=self.hvc_lines.saturating_add(1);
+                if self.overflow {self.overlong=self.overlong.saturating_add(1);}
+                else {
+                    if hvc_row(&self.line).is_some(){self.parsed=self.parsed.saturating_add(1);}
+                    let category=failure_category(&self.line);
+                    let finding=hvc_finding(&self.line);
+                    let stage=milestone(&self.line);
+                    if let Some(stage)=stage{if self.milestones.insert(stage){eprintln!("AOSP stock graphics milestone: {stage}");}}
+                    if category.is_some()||finding.is_some()||stage.is_some(){self.selected=self.selected.saturating_add(1);}
+                    if let Some(category)=category{self.category(category);}
+                    if let Some(event)=finding{self.failed|=event==Finding::HardFailure;}
                 }
                 self.line.clear();self.overflow=false;
             }else if self.line.len()<MAX_LINE {self.line.push(v);}
@@ -172,15 +230,18 @@ impl Graphics{
         }
     }
     pub fn com1(&mut self,body:&str){
+        self.com1_lines=self.com1_lines.saturating_add(1);
+        if safe(body.as_bytes())&&body.starts_with("init: "){
+            if let Some(category)=service_exit_category(&body.to_ascii_lowercase()){self.category(category);}
+        }
         if let Some(event)=com1_finding(body){
             if event==Finding::HardFailure{self.category("surfaceflinger_exit");}
-            let is_first_hard=event==Finding::HardFailure&&!self.failed;
             self.failed|=event==Finding::HardFailure;
-            if self.com1_rows<MAX_COM1_ROWS||is_first_hard{
-                eprintln!("AOSP guest COM1 graphics diagnostic: {body}");
-                self.com1_rows+=1;
-            }
         }
+    }
+    pub fn report(&self){
+        eprintln!("AOSP stock graphics log diagnostic: hvc-bytes={} hvc-lines={} parsed={} selected={} overlong={} com1-lines={}",
+            self.hvc_bytes,self.hvc_lines,self.parsed,self.selected,self.overlong,self.com1_lines);
     }
     pub fn hard_failure_seen(&self)->bool{self.failed}
 }
@@ -198,7 +259,7 @@ mod tests{
     }
     #[test]
     fn selected_real_graphics_messages_separate_hard_failure_from_optional_warning(){
-        let fmt=|tag:&str,priority:&str,msg:&str| format!("12-20 00:12:17.291   712   717 {priority} {tag:15}: {msg}");
+        let fmt=|tag:&str,priority:&str,msg:&str| format!("12-20 00:12:17.291   712   717 {priority} {tag:8}: {msg}");
         let hard=fmt("SurfaceFlinger","E","Failed to initialize EGL");
         assert_eq!(hvc_finding(hard.as_bytes()),Some(Finding::HardFailure));
         let backend=fmt("GFXSTREAM","E","Failed to connect to opengles pipe");
@@ -229,6 +290,24 @@ mod tests{
         assert_eq!(com1_finding("init: Service 'surfaceflinger' (pid 71) exited with status 1"),Some(Finding::HardFailure));
         assert_eq!(com1_finding("init: Service 'surfaceflinger' (pid 71) exited with status 0"),Some(Finding::Trace));
         assert!(com1_finding("init: starting service 'unrelated'").is_none());
+        assert_eq!(failure_category(fmt("SurfaceFlinger","F","Initial display configuration failed: HWC did not hotplug").as_bytes()),Some("hwc_hotplug_missing"));
+        assert_eq!(failure_category(fmt("RanchuHwc","E","Failed to create swapchain").as_bytes()),Some("hwc_swapchain"));
+        assert_eq!(failure_category(fmt("allocator-service.ranchu","E","Failed to allocate buffer").as_bytes()),Some("gralloc_allocate"));
+        assert_eq!(failure_category(fmt("mapper.ranchu","E","Failed to import buffer").as_bytes()),Some("gralloc_import"));
+        assert_eq!(failure_category(fmt("EGL_emulation","E","eglCreateWindowSurface failed").as_bytes()),Some("egl_native_window"));
+        assert_eq!(failure_category(fmt("init","I","Service 'vendor.hwcomposer' (pid 81) killed by signal 6").as_bytes()),Some("hwc_service_exit"));
+        assert_eq!(failure_category(fmt("init","I","Service 'vendor.hwcomposer' (pid 81) exited with status 0").as_bytes()),None);
+        assert!(hvc_row(b"12-20 00:12:17.291   712   717 E Fake Tag: no suitable EGLConfig").is_none());
+        assert_eq!(g.hvc_lines,2);assert_eq!(g.parsed,2);assert_eq!(g.selected,2);
+        assert_eq!(failure_category(fmt("RenderEngine","F","GrGLMakeNativeInterface() failed").as_bytes()),Some("skia_gl_interface"));
+        assert_eq!(failure_category(fmt("DEBUG","F","Abort message: 'GrDirectContext creation failed'").as_bytes()),Some("skia_direct_context"));
+        assert_eq!(failure_category(fmt("RanchuHwc","E","Failed to allocate drm ahb").as_bytes()),Some("hwc_swapchain"));
+        let mut long=vec![b'x';MAX_LINE+1];long.push(b'\n');g.hvc(&long);
+        assert_eq!(g.overlong,1);assert_eq!(g.parsed,2);
+        assert_eq!(milestone(fmt("RenderEngine","I","OpenGL ES informations:").as_bytes()),Some("renderengine_gl_info"));
+        assert_eq!(milestone(fmt("RanchuHwc","I","primary display config: ...").as_bytes()),Some("hwc_primary_config"));
+        assert!(milestone(fmt("unrelated","I","primary display config: ...").as_bytes()).is_none());
+
     }
 }
 

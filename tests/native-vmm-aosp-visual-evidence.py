@@ -95,6 +95,47 @@ def primary_diagnostic(lines):
     return dict(stock_primary_display_diagnostic_status=("valid" if valid else "invalid_or_ambiguous" if candidates else "absent"),
                 stock_primary_display_diagnostic=data)
 
+LOG_PREFIX="AOSP stock graphics log diagnostic: "
+LOG_KEYS=("hvc-bytes","hvc-lines","parsed","selected","overlong","com1-lines")
+LOG_RE=re.compile(re.escape(LOG_PREFIX)+" ".join(k+r"=(0|[1-9][0-9]{0,19})" for k in LOG_KEYS))
+
+def graphics_log_health(lines):
+    """Native reader's bounded counters; never expose logcat or guest identifiers."""
+    rows=[LOG_RE.fullmatch(x) for x in lines if x.startswith(LOG_PREFIX)]
+    vals=tuple(map(int,rows[0].groups())) if len(rows)==1 and rows[0] else ()
+    valid=False
+    if vals and max(vals)<=0xffffffffffffffff:
+        n,total,parsed,selected,overlong,_=vals
+        valid=selected<=parsed and parsed+overlong<=total<=n
+    milestone_prefix="AOSP stock graphics milestone: "
+    milestones=[label for label in ("renderengine_gl_info","hwc_primary_config") if milestone_prefix+label in lines]
+    return dict(stock_graphics_milestones=milestones,stock_graphics_log_diagnostic_status=("valid" if valid else "invalid_or_ambiguous" if rows else "absent"),
+                stock_graphics_log_counts=dict(zip(LOG_KEYS,vals)) if valid else None)
+
+CLOSE_PREFIX="AOSP stock render lifecycle diagnostic: "
+CLOSE_KEYS=("guest-render-closes","guest-process-closes","revoked-render-leases","host-render-rejections")
+CLOSE_SUM=re.compile(re.escape(CLOSE_PREFIX)+" ".join(k+r"=(0|[1-9][0-9]{0,9})" for k in CLOSE_KEYS))
+POINT_PREFIX="AOSP stock render close checkpoint: "
+POINT_RE=re.compile(re.escape(POINT_PREFIX)+r"reason=(guest-close|lease-revoked|host-rejected) accepted=([1-9][0-9]{0,9}) recent=(none|[1-9][0-9]{0,4}(?:,[1-9][0-9]{0,4}){0,3})")
+
+def render_lifecycle(lines):
+    records=[CLOSE_SUM.fullmatch(x) for x in lines if x.startswith(CLOSE_PREFIX)]
+    points=[POINT_RE.fullmatch(x) for x in lines if x.startswith(POINT_PREFIX)]
+    vals=tuple(map(int,records[0].groups())) if len(records)==1 and records[0] else ()
+    valid=bool(vals) and max(vals)<=0xffffffff and len(points)<=16
+    kept=[]
+    if valid:
+        for m in points:
+            if not m:valid=False;break
+            reason,n,ops=m.groups();n=int(n)
+            ops=[] if ops=="none" else [int(k) for k in ops.split(",")]
+            if n>0xffffffff or n<len(ops) or any(not (1000<=k<4000 or 10000<=k<11000) for k in ops):
+                valid=False;break
+            kept.append(dict(reason=reason,accepted=n,recent_opcodes=ops))
+    return dict(stock_render_lifecycle_status=("valid" if valid else "invalid_or_ambiguous" if records or points else "absent"),
+                stock_render_lifecycle_counters=dict(zip(CLOSE_KEYS,vals)) if valid else None,
+                stock_render_close_checkpoints_first_16=kept if valid else None)
+
 
 class Invalid(Exception):
     """Only fixed public diagnostic codes may be passed to this exception."""
@@ -152,7 +193,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
-    report.update(surface_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines))
+    report.update(surface_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

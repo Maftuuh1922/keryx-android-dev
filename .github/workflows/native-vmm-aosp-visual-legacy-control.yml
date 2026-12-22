@@ -78,7 +78,7 @@ jobs:
           expected = {"androidboot.hardware": "ranchu",
                       "androidboot.boot_devices": "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0",
                       **avb,
-                      "androidboot.logcat": "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I"}
+                      "androidboot.logcat": "*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:V,DEBUG:F,servicemanager:I,RanchuHwc:I,mapper.ranchu:I,allocator-service.ranchu:I,init:I"}
           text = receipt["bootconfig_text"]
           lines = re.findall(r'^([a-z0-9._]+) = "([^"]*)"\n', text, re.M)
           assert len(lines) == len(expected) and dict(lines) == expected
