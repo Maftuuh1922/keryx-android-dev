@@ -1,0 +1,135 @@
+name: Native Rust VMM Linux ACPI Goldfish pipe evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-vmm-goldfish.yml"
+      - "tests/native-vmm-goldfish-*"
+      - "tests/extract-goldfish-stock-module.py"
+      - "tests/extract-aosp-init-fixture.py"
+      - "tests/inspect-aosp-disk.py"
+      - "native-vmm/src/*acpi*.rs"
+      - "native-vmm/src/*goldfish*.rs"
+      - "native-vmm/src/linux_boot.rs"
+      - "native-vmm/src/main.rs"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-linux-acpi-goldfish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build native Rust VMM and a minimal Linux fixture with the matching stock driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$PWD/evidence-goldfish"
+          mkdir "$evidence"
+          test -c /dev/kvm
+          cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
+          cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
+          fixture=$(mktemp -d "$RUNNER_TEMP/native-goldfish.XXXXXXXX")
+          printf 'GOLDFISH_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+          if ! command -v debugfs || ! python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends e2fsprogs liblz4-1
+          fi
+          base=https://dl.google.com/android/repository/sys-img/android
+          get() {
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+              --location --retry 2 --connect-timeout 15 --max-time 360 --max-filesize "$3" \
+              --output "$2" "$base/$1"
+          }
+          exec 3>&2
+          trap 'tail -n 50 "$evidence/fixture-build.log" | sed "s/^/fixture log | /" >&3' ERR
+          {
+            get sys-img2-3.xml "$fixture/repository.xml" 8388608
+            get x86_64-37.2_r08.zip "$fixture/aosp.zip" 1122332599
+            timeout --kill-after=5s 175s python3 tests/extract-aosp-init-fixture.py \
+              "$fixture/repository.xml" "$fixture/aosp.zip" "$fixture"
+            timeout --kill-after=5s 175s python3 tests/extract-goldfish-stock-module.py \
+              "$fixture/aosp.zip" "$fixture/goldfish_pipe.ko" > "$evidence/stock-module-receipt.json"
+            python3 tests/native-vmm-goldfish-fixture.py "$fixture" > "$evidence/linux-fixture-receipt.json"
+          } > "$evidence/fixture-build.log" 2>&1
+          trap - ERR
+          exec 3>&-
+          status=0
+          "$fixture/goldfish-init" > "$evidence/outside-pid1.log" 2>&1 || status=$?
+          [[ "$status" == 25 && ! -s "$evidence/outside-pid1.log" ]]
+      - name: Verify actual ACPI driver bind, Goldfish wake IRQ, and alternate response rejection
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$GOLDFISH_FIXTURE"
+          evidence="$GITHUB_WORKSPACE/evidence-goldfish"
+          binary="$GITHUB_WORKSPACE/native-vmm/target/release/android-agent-native-vmm"
+          isolated=$(mktemp -d "$RUNNER_TEMP/native-goldfish-run.XXXXXXXX")
+          cd "$fixture"
+          sha256sum aosp-bzImage goldfish_pipe.ko goldfish-initramfs.cpio > "$evidence/guest-inputs.sha256"
+          run_guest() (
+            local mode="$1"
+            shift
+            cd "$isolated"
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm && [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || exit 125
+            env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 90s \
+              "$binary" goldfish-pipe-smoke --kernel "$fixture/aosp-bzImage" \
+              --initramfs "$fixture/goldfish-initramfs.cpio" "$@" > "$evidence/$mode.log" 2>&1
+          )
+          positive=0
+          holdout=0
+          run_guest goldfish-positive || positive=$?
+          run_guest goldfish-holdout --holdout || holdout=$?
+          sha256sum --check --strict "$evidence/guest-inputs.sha256" | tee "$evidence/guest-inputs-unchanged.txt"
+          printf 'positive_exit_status=%s\nholdout_exit_status=%s\n' "$positive" "$holdout" > "$evidence/exit-status.txt"
+          good="$evidence/goldfish-positive.log"
+          bad="$evidence/goldfish-holdout.log"
+          bind='Goldfish fixture COM1: GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe'
+          wire='Goldfish pipe transport evidence: driver 4 -> device 2; exact request and 29 reply bytes; IRQ serviced'
+          if [[ "$positive" != 0 || "$holdout" != 1 ]] \
+             || ! grep -Fxq "$bind" "$good" || ! grep -Fxq "$bind" "$bad" \
+             || ! grep -Fxq "$wire" "$good" || ! grep -Fxq "$wire" "$bad" \
+             || ! grep -Fxq 'Goldfish pipe guest receipt: NATIVE_GOLDFISH_PIPE=1' "$good" \
+             || ! grep -Fxq 'Goldfish pipe guest receipt: NATIVE_GOLDFISH_PIPE_HOLDOUT=1' "$bad" \
+             || ! grep -Fxq 'GUEST_GOLDFISH_PIPE=PASS' "$good" \
+             || ! grep -Fxq 'GOLDFISH_PIPE_SMOKE=PASS' "$good" \
+             || ! grep -Fxq 'android-agent-native-vmm: Goldfish pipe holdout reached guest, but the reply differs' "$bad" \
+             || grep -Eq '^(GUEST_GOLDFISH_PIPE|GOLDFISH_PIPE_SMOKE)=PASS$' "$bad" \
+             || grep -Fxq 'Goldfish pipe guest receipt: NATIVE_GOLDFISH_PIPE=1' "$bad"; then
+            echo 'Goldfish bind, genuine transport/IRQ, or wrong-reply evidence incomplete.' >&2
+            for log in "$good" "$bad"; do
+              if [[ -f "$log" ]]; then tail -n 80 "$log" | sed 's/^/fixture log | /' >&2; fi
+            done
+            exit 1
+          fi
+          grep -E '^(Goldfish fixture COM1: GOLDFISH_FIXTURE_DRIVER=|Goldfish pipe (transport evidence|guest receipt):)' "$good" "$bad"
+          {
+            echo '### Native Goldfish ACPI discovery and real Linux driver pipe verified'
+            echo 'A minimal Linux guest used the exact SDK kernel/module pair. It discovered GFSH0003, bound its stock Goldfish driver, performed the version 4→2 exchange, and consumed a bounded test-only reply through the real blocking read/IRQ path.'
+            echo 'The same driver delivered a one-byte-alternate reply, correctly rejected as positive. No Android init, framework, UI, graphics service or host emulator was used.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save text-only Linux Goldfish evidence
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-linux-goldfish-evidence
+          path: evidence-goldfish/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save text-only Linux Goldfish diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-vmm-linux-goldfish-failure
+          path: evidence-goldfish/
+          if-no-files-found: ignore
+          retention-days: 7
