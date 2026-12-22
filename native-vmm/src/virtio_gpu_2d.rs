@@ -148,11 +148,35 @@ struct Resource {
     backing:Option<Backing>,
 }
 
+/// Two bits per scanout pixel distinguish never-transferred (0), successfully
+/// DMA-read (1), and read then presented (3). The existing frame() path
+/// remains available for ordinary partial-damage display semantics.
+struct Capture {
+    state:Vec<u8>,
+    presented:usize,
+    varied:std::sync::OnceLock<bool>,
+}
+impl Capture {
+    fn new(pixels:usize)->Result<Self,u32>{
+        Ok(Self{state:reserve_zeros(pixels.div_ceil(4))?,presented:0,varied:Default::default()})
+    }
+    fn reset(&mut self){self.state.fill(0);self.presented=0;self.varied.take();}
+    fn mark_dma(&mut self,index:usize){
+        self.state[index/4]|=1<<((index%4)*2);
+    }
+    fn mark_presented(&mut self,index:usize){
+        let shift=(index%4)*2;
+        let state=&mut self.state[index/4];
+        if (*state>>shift)&3==1 {*state|=2<<shift;self.presented+=1;}
+    }
+}
+
 struct Scanout {
     id:u32,
     rect:Rect,
     rgba:Vec<u8>,
     generation:Option<u64>,
+    capture:Capture,
 }
 
 /// The last flushed bounds of scanout zero, with packed RGBA byte order.
@@ -186,6 +210,24 @@ impl Gpu2d {
     pub fn frame(&self)->Option<Frame<'_>> {
         let s=self.scanout.as_ref()?;
         Some(Frame{width:s.rect.w as u32,height:s.rect.h as u32,generation:s.generation?,rgba:&s.rgba})
+    }
+    /// Read-only evidence from this device, not a generated image. A frame
+    /// qualifies only once every displayed pixel was transferred from guest
+    /// RAM *after* the current SET_SCANOUT and subsequently flushed in bounds.
+    /// Two different visible pixel colours are also required; no guest OS or
+    /// "Home" identity is inferred from colour variation.
+    pub fn guest_scanout_frame(&self)->Option<Frame<'_>> {
+        let s=self.scanout.as_ref()?;
+        if s.capture.presented!=s.rect.w*s.rect.h {return None;}
+        let frame=self.frame()?;
+        let varied=s.capture.varied.get_or_init(|| {
+            // Compare visible RGB over black, so transparent garbage or an
+            // unused X channel cannot turn a blank frame into screen evidence.
+            let visible=|p:&[u8]|[0,1,2].map(|i|(u16::from(p[i])*u16::from(p[3])+127)/255);
+            let first=visible(&s.rgba[..4]);
+            s.rgba.chunks_exact(4).skip(1).any(|p|visible(p)!=first)
+        });
+        (*varied).then_some(frame)
     }
     pub fn transfers(&self)->u64 {self.successful_transfers}
     pub fn flushes_to_scanout(&self)->u64 {self.presented_flushes}
@@ -296,10 +338,14 @@ impl Gpu2d {
         if !rect.within(res.width,res.height) || rect.w>self.width as usize || rect.h>self.height as usize {
             return Err(ERR_INVALID_PARAMETER);
         }
-        if self.scanout.as_ref().is_some_and(|s|s.id==id && s.rect==rect){ return Ok(()); }
+        if let Some(s)=self.scanout.as_mut().filter(|s|s.id==id && s.rect==rect) {
+            // Keep the normal displayed frame; start a fresh evidence epoch.
+            s.capture.reset(); return Ok(());
+        }
         let mut rgba=reserve_zeros(rect.w*rect.h*BPP)?;
         for alpha in rgba[3..].iter_mut().step_by(BPP){*alpha=255;}
-        self.scanout=Some(Scanout{id,rect,rgba,generation:None});
+        let capture=Capture::new(rect.w*rect.h)?;
+        self.scanout=Some(Scanout{id,rect,rgba,generation:None,capture});
         Ok(())
     }
 
@@ -323,6 +369,14 @@ impl Gpu2d {
             let first=(rect.y+y)*stride+rect.x*BPP;
             res.raw[first..first+row_bytes].copy_from_slice(row);
         }
+        if let Some(s)=self.scanout.as_mut().filter(|s|s.id==id) {
+            if let Some(done)=rect.intersection(s.rect) {
+                for y in done.y..done.y+done.h {
+                    let row=(y-s.rect.y)*s.rect.w+done.x-s.rect.x;
+                    for pixel in row..row+done.w {s.capture.mark_dma(pixel);}
+                }
+            }
+        }
         self.successful_transfers=self.successful_transfers.saturating_add(1);
         Ok(())
     }
@@ -336,10 +390,13 @@ impl Gpu2d {
             let src=(y*r.width+diff.x)*BPP;
             let dst=((y-s.rect.y)*s.rect.w+(diff.x-s.rect.x))*BPP;
             let len=diff.w*BPP;
-            for (raw,rgba) in r.raw[src..src+len].chunks_exact(BPP).zip(s.rgba[dst..dst+len].chunks_exact_mut(BPP)) {
+            for (i,(raw,rgba)) in r.raw[src..src+len].chunks_exact(BPP)
+                .zip(s.rgba[dst..dst+len].chunks_exact_mut(BPP)).enumerate() {
                 rgba.copy_from_slice(&r.format.rgba(raw));
+                s.capture.mark_presented(dst/BPP+i);
             }
         }
+        s.capture.varied.take();
         self.presented_flushes=self.presented_flushes.saturating_add(1);
         s.generation=Some(self.presented_flushes);
         Ok(())
@@ -555,4 +612,66 @@ mod tests {
         assert_eq!(g.resident,0);
         assert!(g.resources.is_empty() && g.frame().is_none());
     }
+    #[test]
+    fn capture_requires_complete_guest_bytes_after_selection_and_presentation() {
+        let mut g=Gpu2d::default();
+        let mut m=ram();
+        let dim=16; let bytes=16*16*4;
+        for id in [1,2] {
+            assert_ok(&mut g,&m,RESOURCE_CREATE_2D,&words(&[id,67,dim,dim]));
+            assert_ok(&mut g,&m,ATTACH_BACKING,&backing(id,&[(0x3000,bytes)]));
+        }
+        for p in m.bytes[0x3000..0x3000+bytes].chunks_exact_mut(4){p.copy_from_slice(&[1,2,3,255]);}
+        m.bytes[0x3000]=10;
+        let scan=words(&[0,0,dim,dim,0,1]);
+        let flush=words(&[0,0,dim,dim,1,0]);
+        assert_ok(&mut g,&m,TRANSFER_TO_HOST_2D,&transfer(1,0,0,dim,dim,0));
+        assert_ok(&mut g,&m,SET_SCANOUT,&scan);
+        assert_ok(&mut g,&m,TRANSFER_TO_HOST_2D,&transfer(2,0,0,dim,dim,0));
+        assert_ok(&mut g,&m,RESOURCE_FLUSH,&flush);
+        assert!(g.frame().is_some() && g.guest_scanout_frame().is_none());
+        assert_ok(&mut g,&m,TRANSFER_TO_HOST_2D,&transfer(1,0,0,16,8,0));
+        assert_ok(&mut g,&m,RESOURCE_FLUSH,&flush);
+        assert!(g.guest_scanout_frame().is_none(),"stale backfilled pixels not counted");
+        m.fail.set(Some(0x3330));
+        assert_eq!(response(&mut g,&m,TRANSFER_TO_HOST_2D,&transfer(1,0,8,16,8,512)),ERR_UNSPEC);
+        assert_ok(&mut g,&m,RESOURCE_FLUSH,&flush);
+        assert!(g.guest_scanout_frame().is_none(),"failed DMA is not evidence");
+        m.fail.set(None);
+        assert_ok(&mut g,&m,TRANSFER_TO_HOST_2D,&transfer(1,0,8,16,8,512));
+        assert_ok(&mut g,&m,RESOURCE_FLUSH,&words(&[0,0,16,8,1,0]));
+        assert!(g.guest_scanout_frame().is_none(),"wrong flush rectangle");
+        assert_ok(&mut g,&m,RESOURCE_FLUSH,&words(&[0,8,16,8,1,0]));
+        let frame=g.guest_scanout_frame().unwrap();
+        assert_eq!((frame.width,frame.height),(16,16));
+        assert_eq!(frame.rgba,&m.bytes[0x3000..0x3000+bytes]);
+        // Borrowed bytes represent the presented device storage, not a live
+        // guest mapping: RAM writes by themselves must not change the receipt.
+        m.bytes[0x3000]=99;
+        assert_eq!(g.guest_scanout_frame().unwrap().rgba[0],10);
+        assert_ok(&mut g,&m,SET_SCANOUT,&scan);
+        assert!(g.guest_scanout_frame().is_none());
+    }
+    #[test]
+    fn capture_rejects_uniform_or_invisible_pixels_and_invalidates_visibility_cache(){
+        let mut g=Gpu2d::default(); let mut m=ram();
+        assert_ok(&mut g,&m,RESOURCE_CREATE_2D,&words(&[1,67,16,16]));
+        assert_ok(&mut g,&m,ATTACH_BACKING,&backing(1,&[(0x4000,1024)]));
+        assert_ok(&mut g,&m,SET_SCANOUT,&words(&[0,0,16,16,0,1]));
+        for (i,(p,q,visible)) in [
+            ([0,0,0,255],[0,0,0,255],false),
+            ([255,0,10,0],[5,80,0,0],false),
+            ([90,20,40,255],[90,20,40,255],false),
+            ([90,20,40,255],[90,20,42,255],true),
+            ([90,20,40,255],[90,20,40,255],false),
+        ].into_iter().enumerate() {
+            for px in m.bytes[0x4000..0x4400].chunks_exact_mut(4){px.copy_from_slice(&p);}
+            m.bytes[0x43fc..0x4400].copy_from_slice(&q);
+            assert_ok(&mut g,&m,TRANSFER_TO_HOST_2D,&transfer(1,0,0,16,16,0));
+            assert_ok(&mut g,&m,RESOURCE_FLUSH,&words(&[0,0,16,16,1,0]));
+            assert_eq!(g.guest_scanout_frame().is_some(),visible,"case {i}");
+        }
+        g.reset();assert!(g.guest_scanout_frame().is_none());
+    }
+
 }

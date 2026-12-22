@@ -413,3 +413,23 @@ their independent oracles and the altered one-byte expectation was
 rejected only after authentic render/readback, with exit status 1.
 This proves a real render-to-texture path and not stock EGL initialization
 or Android Home.
+
+### Stock native Android visual capture attempt
+
+`aosp-visual-probe` runs the same exact stock Android kernel, CPIO,
+standard verified-boot parameters, read-only system image and private
+scratch as the prior EGL diagnostic. It requests a fresh raw RGBA
+output path, continues after the truthful EGL-unavailable response,
+and observes the actual VirtIO GPU display. It only writes a frame
+when the current scanout has complete guest-DMA/visible-flush provenance
+since its selection and contains nonuniform visible pixels.
+No fixed fixture image, reference pattern, desktop mockup, bootanimation
+asset, or older SDK emulator screenshot is accepted. A successful
+capture would still be only a stock guest scanout, not necessarily Home.
+
+The root also requires first and second Android init, genuine encrypted
+`/data` mount via HVC, actual userdata read, and successful GPU control.
+If the observation reaches the real graphics failure or its time bound
+without a qualifying frame, the probe fails with typed diagnostics and
+publishes no image. This is designed to satisfy screenshot requests
+honestly, even while stock EGL/SurfaceFlinger remain unimplemented.
