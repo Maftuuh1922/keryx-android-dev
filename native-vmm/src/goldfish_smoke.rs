@@ -12,6 +12,9 @@ const REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=1\n";
 const HOLDOUT_REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=0\n";
 const RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE=1";
 const HOLDOUT_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE_HOLDOUT=1";
+const FBO_A:&[u8]=b"NATIVE_GOLDFISH_FBO_A=1";
+const FBO_B:&[u8]=b"NATIVE_GOLDFISH_FBO_B=1";
+const FBO_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_FBO_HOLDOUT=1";
 const CONFIG_A:&[u8]=b"NATIVE_GOLDFISH_CONFIG_A=1";
 const CONFIG_B:&[u8]=b"NATIVE_GOLDFISH_CONFIG_B=1";
 const CONFIG_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_CONFIG_HOLDOUT=1";
@@ -98,6 +101,10 @@ impl Run {
         Self {renderer:Some(RenderFixture::new(pattern,3)),..Self::new(false)}
     }
 
+    pub fn fbo(pattern:u8)->Self {
+        Self {renderer:Some(RenderFixture::new(pattern,4)),..Self::new(false)}
+    }
+
     pub fn stock() -> Self {
         Self {stock:Some(aosp_goldfish::StockRequests::default()),..Self::new(false)}
     }
@@ -138,7 +145,8 @@ impl Run {
         if !write && off==goldfish_pipe::REG_VERSION && data==goldfish_pipe::DEVICE_VERSION.to_le_bytes() {
             if let Some(render)=&self.renderer {
                 if !self.negotiated {
-                    if render.mode==3 {eprintln!("Goldfish config driver evidence: driver 4 -> device 2");}
+                    if render.mode==4 {eprintln!("Goldfish FBO driver evidence: driver 4 -> device 2");}
+                    else if render.mode==3 {eprintln!("Goldfish config driver evidence: driver 4 -> device 2");}
                     else if render.mode==2 {eprintln!("Goldfish texture driver evidence: driver 4 -> device 2");}
                     else if render.mode==1 {eprintln!("Goldfish triangle driver evidence: driver 4 -> device 2");}
                     else {eprintln!("Goldfish renderer driver evidence: driver 4 -> device 2");}
@@ -171,7 +179,9 @@ impl Run {
                     return Ok(());
                 }
                 if let Some(render)=&self.renderer {
-                    let pattern=if render.mode==3 {
+                    let pattern=if render.mode==4 {
+                        match &self.proof[..n] {FBO_A=>0,FBO_B=>1,FBO_HOLDOUT=>2,_=>return Ok(())}
+                    } else if render.mode==3 {
                         match &self.proof[..n] {CONFIG_A=>0,CONFIG_B=>1,CONFIG_HOLDOUT=>2,_=>return Ok(())}
                     } else if render.mode==2 {
                         match &self.proof[..n] {TEXTURE_A=>0,TEXTURE_B=>1,TEXTURE_HOLDOUT=>2,_=>return Ok(())}
@@ -280,6 +290,13 @@ impl Run {
                 return Err(invalid("Goldfish renderer receipt preceded complete real pixel read"));
             }
             if pattern!=render.pattern {return Err(invalid("Goldfish renderer guest receipt differs from selected fixture"));}
+            if render.mode==4 {
+                eprintln!("Goldfish FBO evidence: live PUID, 1 incomplete check, 1 complete check, 2 FBO clears, 16 FBO RGBA bytes read, 0 source pixel upload bytes, 1 textured draw, 1 flush, 192 actual RGBA bytes read");
+                let line=match pattern {0=>FBO_A,1=>FBO_B,_=>FBO_HOLDOUT};
+                eprintln!("Goldfish FBO guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
+                if pattern==2 {return Err(invalid("Goldfish FBO holdout reached guest, but expected pixels differ"));}
+                return Ok(true);
+            }
             if render.mode==3 {
                 eprintln!("Goldfish config evidence: live PUID, 4 config queries, 1 selected, 1 no match, 2 selected-config clears, 1 flush, 60 actual RGBA bytes read");
                 let line=match pattern {0=>CONFIG_A,1=>CONFIG_B,_=>CONFIG_HOLDOUT};
@@ -332,6 +349,7 @@ struct RendererPipe {
     written:u64,
     process:Option<(u64,u64)>,
     pixel_end:Option<(u64,u64)>, // guest read target and bound PUID
+    fbo_end:Option<u64>, // exact independent source framebuffer readback
 }
 struct RenderFixture {
     session:fixture_gl::Session,
@@ -393,8 +411,36 @@ fn expected_texture(pattern:u8)->[u8;192] {
     bytes
 }
 
+// Independent two-stage pixel oracles. The 2x2 framebuffer is populated
+// entirely by guest clears, not by an uploaded texture. Sampling expands
+// it to the full 8x6 target (second pattern mirrors the U coordinate).
+fn expected_fbo_source(pattern:u8)->[u8;16] {
+    if pattern==1 {
+        [0,255,255,255, 0,255,255,255, 0,255,255,255, 255,0,255,255]
+    } else {
+        [0,255,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255]
+    }
+}
+fn expected_fbo_output(pattern:u8)->[u8;192] {
+    let src=expected_fbo_source(pattern);
+    let mut out=[0;192];
+    for y in 0..6 {
+        for x in 0..8 {
+            let tx=usize::from(x>=4)^usize::from(pattern==1);
+            let ty=usize::from(y>=3);
+            let i=(ty*2+tx)*4;
+            let at=(y*8+x)*4;
+            out[at..at+4].copy_from_slice(&src[i..i+4]);
+        }
+    }
+    out
+}
 fn matches_counts(mode:u8,d:fixture_gl::Progress)->bool {
     match mode {
+        4=> d.fbo_incomplete_checks==1 && d.fbo_complete_checks==1 && d.fbo_clears==2 &&
+            d.fbo_readbacks==1 && d.fbo_readback_bytes==16 && d.fbo_texture_allocations==1 &&
+            d.texture_uploads==0 && d.texture_upload_bytes==0 && d.clears==3 && d.draws==1 &&
+            d.textured_draws==1 && d.flushes==1 && d.readbacks==1 && d.compiled_shaders==2 && d.linked_programs==1,
         3=> d.config_queries==4 && d.config_chosen==1 && d.config_no_match==1 &&
             d.config_clears==2 && d.clears==2 && d.flushes==1 && d.readbacks==1 && d.draws==0,
         2=> d.clears==1 && d.flushes==1 && d.readbacks==1 && d.draws==1 &&
@@ -408,6 +454,7 @@ fn matches_counts(mode:u8,d:fixture_gl::Progress)->bool {
 impl RenderFixture {
     fn new(pattern:u8,mode:u8)->Self {
         let mut session=match mode {
+            4=>fixture_gl::Session::with_fbos(),
             3=>fixture_gl::Session::with_configs(),
             2=>fixture_gl::Session::with_textures(),
             1=>fixture_gl::Session::with_triangles(),
@@ -433,13 +480,14 @@ impl RenderFixture {
             if !self.channels.contains_key(&key.guest_id()) {
                 if self.channels.len()>=2 {return Err(invalid("renderer fixture permits two local pipes"));}
                 let pipe=self.session.open_pipe(self.owner).map_err(|_|invalid("renderer fixture pipe allocation failed"))?;
-                self.channels.insert(key.guest_id(),RendererPipe{key,pipe,written:0,process:None,pixel_end:None});
+                self.channels.insert(key.guest_id(),RendererPipe{key,pipe,written:0,process:None,pixel_end:None,fbo_end:None});
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("renderer fixture pipe");
             let progress=device.progress(key).expect("active Goldfish progress");
             if let Some((end,puid))=c.pixel_end {
                 if progress.bytes_read>=end && registered.contains(&puid) &&
-                    self.session.bound_puid(c.pipe)==Some(puid) {
+                    self.session.bound_puid(c.pipe)==Some(puid) &&
+                    (self.mode!=4 || c.fbo_end.is_some_and(|n|progress.bytes_read>=n)) {
                     let d=self.session.diagnostics(c.pipe).ok_or_else(||invalid("renderer fixture diagnostics missing"))?;
                     if matches_counts(self.mode,d) {self.complete=true;}
                 }
@@ -462,9 +510,16 @@ impl RenderFixture {
                         c.process=Some((u64::from_le_bytes(reply.as_slice().try_into().expect("eight-byte PUID")),c.written));
                     }
                     if let (Some(old),Some(new))=(before,after) {
+                        if self.mode==4 && new.fbo_readbacks>old.fbo_readbacks {
+                            if c.fbo_end.is_some() || reply.as_slice()!=expected_fbo_source(self.pattern) ||
+                                new.fbo_clears!=2 || new.fbo_readback_bytes!=16 {
+                                return Err(invalid("renderer fixture produced wrong actual FBO source pixels"));
+                            }
+                            c.fbo_end=Some(c.written);
+                        }
                         if new.readbacks>old.readbacks {
                             let puid=self.session.bound_puid(c.pipe).filter(|id|registered.contains(id)).ok_or_else(||invalid("renderer read lacked a consumed live PUID"))?;
-                            let exact=match self.mode {2=>reply.as_slice()==expected_texture(self.pattern),1=>reply.as_slice()==expected_triangle(self.pattern),_=>reply.as_slice()==expected_scene(self.pattern)};
+                            let exact=match self.mode {4=>reply.as_slice()==expected_fbo_output(self.pattern),2=>reply.as_slice()==expected_texture(self.pattern),1=>reply.as_slice()==expected_triangle(self.pattern),_=>reply.as_slice()==expected_scene(self.pattern)};
                             if c.pixel_end.is_some() || !exact || !matches_counts(self.mode,new) {
                                 return Err(invalid("renderer fixture produced unexpected real pixels or operation counts"));
                             }
@@ -560,6 +615,24 @@ mod tests {
         assert!(!run.renderer.as_ref().unwrap().complete);
         assert!(!matches_counts(3,fixture_gl::Progress::default()));
         assert_eq!(expected_scene(2),expected_scene(0));
+    }
+
+    #[test]
+    fn fbo_oracle_requires_both_real_passes_and_receipt_is_not_pixel_proof() {
+        let mut run=Run::fbo(2);
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_DRIVER=1\n").unwrap();
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_FBO_HOLDOUT=1\n").unwrap();
+        assert_eq!(run.render_receipt,Some(2));
+        assert!(!run.renderer.as_ref().unwrap().complete);
+        assert!(!matches_counts(4,fixture_gl::Progress::default()));
+        let a=expected_fbo_output(0);
+        let b=expected_fbo_output(1);
+        assert_eq!(a,expected_fbo_output(2));
+        assert_ne!(a,b);
+        assert_eq!(&a[0..4],&[0,255,0,255]);
+        assert_eq!(&a[188..192],&[255,0,0,255]);
+        assert_eq!(&b[160..164],&[255,0,255,255]);
+        assert_eq!(&b[188..192],&[0,255,255,255]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Bounded Linux-fixture 2D sampling and straight-alpha source-over.
 //! No external graphics, texture I/O, mip levels, or stock EGL claims.
-use crate::{fixture_triangle as tri, invalid};
+use crate::{fixture_gl::Image, fixture_triangle as tri, invalid};
 use std::{collections::BTreeMap, io::Result, sync::Arc};
 
 const MAX_SIDE: usize = 64;
@@ -19,25 +19,43 @@ pub(super) fn packet_size(op:u32,n:usize)->Option<usize>{
         _=>false,
     }).then_some(n)
 }
-struct Image {w:usize,h:usize,rgba:Vec<u8>}
 impl Image {
     fn sample(&self,[u,v]:[f64;2])->[u8;4] {
         let index=|t:f64,n:usize|((t.clamp(0.0,1.0)*n as f64).floor() as usize).min(n-1);
         let i=4*(index(v,self.h)*self.w+index(u,self.w));
-        self.rgba[i..i+4].try_into().unwrap()
+        self.pixels[i..i+4].try_into().unwrap()
     }
 }
 #[derive(Default)]
-struct Texture { sampling:u8, image:Option<Arc<Image>> }
+struct Texture { created:bool, sampling:u8, image:Option<Arc<Image>> }
 #[derive(Default)]
 pub(super) struct State {
     names:BTreeMap<u32,Texture>,
+    retired:BTreeMap<u32,Texture>,
     next:u32,
     bound:Option<u32>,
     blend_enabled:bool,
     source_over:bool,
 }
 impl State {
+    pub(super) fn bound_name(&self)->u32 {self.bound.unwrap_or(0)}
+    pub(super) fn created(&self,id:u32)->bool {self.names.get(&id).is_some_and(|t|t.created)}
+    pub(super) fn image(&self,id:u32)->Option<&Image> {
+        self.names.get(&id).or_else(||self.retired.get(&id))?.image.as_deref()
+    }
+    pub(super) fn image_mut(&mut self,id:u32)->Option<&mut Image> {
+        self.names.get_mut(&id).or_else(||self.retired.get_mut(&id))?.image.as_mut().map(Arc::make_mut)
+    }
+    pub(super) fn allocate_empty(&mut self,w:u32,h:u32)->Result<()> {
+        self.texture()?.image=Some(Arc::new(Image::new(w,h)?)); Ok(())
+    }
+    pub(super) fn delete_with_attachment(&mut self,id:u32,retained:bool) {
+        if let Some(t)=self.names.remove(&id) {if retained {self.retired.insert(id,t);}}
+        if self.bound==Some(id){self.bound=None;}
+    }
+    pub(super) fn collect_retired(&mut self,keep:impl Fn(u32)->bool) {
+        self.retired.retain(|&id,_|keep(id));
+    }
     fn texture(&mut self)->Result<&mut Texture>{
         self.bound.and_then(|id|self.names.get_mut(&id)).ok_or_else(||invalid("fixture needs a bound 2D texture"))
     }
@@ -45,7 +63,7 @@ impl State {
         let arg=|i:usize|u32::from_le_bytes(p[4*i..4*i+4].try_into().unwrap());
         match op {
             2048 if arg(0)==0x84c0=>{}, // Only texture unit 0 exists in this fixture.
-            2101 if arg(0)==1&&arg(1)==4&&self.names.len()<MAX_TEXTURES=>{
+            2101 if arg(0)==1&&arg(1)==4&&self.names.len()+self.retired.len()<MAX_TEXTURES=>{
                 self.next=self.next.checked_add(1).ok_or_else(||invalid("fixture texture handle exhausted"))?;
                 self.names.insert(self.next,Texture::default());
                 return Ok((self.next.to_le_bytes().to_vec(),false));
@@ -53,6 +71,7 @@ impl State {
             2054 if arg(0)==TEXTURE_2D=>{
                 let name=arg(1);
                 if name!=0&&!self.names.contains_key(&name){return Err(invalid("unknown fixture texture handle"));}
+                if let Some(t)=self.names.get_mut(&name){t.created=true;}
                 self.bound=(name!=0).then_some(name);
             }
             2081 if arg(0)==1&&arg(1)==4=>{
@@ -80,7 +99,7 @@ impl State {
                 if arg(8) as usize!=expected||p.len()!=36+expected {
                     return Err(invalid("fixture texture RGBA byte count mismatch"));
                 }
-                self.texture()?.image=Some(Arc::new(Image {w,h,rgba:p[36..].to_vec()}));
+                self.texture()?.image=Some(Arc::new(Image {w,h,pixels:p[36..].to_vec()}));
                 return Ok((Vec::new(),true));
             }
             2086|2090 if arg(0)==BLEND=>self.blend_enabled=op==2090,

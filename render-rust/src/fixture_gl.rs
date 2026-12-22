@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, io::{self, Result}};
 
 #[path="fixture_config.rs"]
 mod config;
+#[path="fixture_fbo.rs"]
+mod fbo;
 pub use bootstrap::{OwnerId, PipeId};
 const PROCESS: &[u8]=b"pipe:GLProcessPipe\0";
 const RENDER: &[u8]=b"pipe:opengles\0";
@@ -36,11 +38,18 @@ pub struct Progress {
     pub config_chosen:u32,
     pub config_no_match:u32,
     pub config_clears:u32,
+    pub fbo_clears:u32,
+    pub fbo_readbacks:u32,
+    pub fbo_readback_bytes:u32,
+    pub fbo_complete_checks:u32,
+    pub fbo_incomplete_checks:u32,
+    pub fbo_texture_allocations:u32,
 }
 
-struct Image { w:usize, h:usize, pixels:Vec<u8> }
+#[derive(Clone)]
+pub(super) struct Image { pub(super) w:usize, pub(super) h:usize, pub(super) pixels:Vec<u8> }
 impl Image {
-    fn new(w:u32,h:u32)->Result<Self> {
+    pub(super) fn new(w:u32,h:u32)->Result<Self> {
         let (w,h)=(w as usize,h as usize);
         if !(1..=MAX_SIDE).contains(&w)||!(1..=MAX_SIDE).contains(&h) {
             return Err(invalid("fixture surface dimensions out of range"));
@@ -85,6 +94,7 @@ struct Context {
     scissor:bool,
     box_px:Option<[i32;4]>,
     pipeline:tri::Pipeline,
+    fbo:fbo::State,
 }
 struct Surface { image:Image, attached:Option<u32>, dirty:bool }
 struct ColorBuffer { image:Image, ready:bool }
@@ -112,6 +122,15 @@ impl Cpu {
     }
     fn triangle(&mut self,op:u32,p:&[u8],textures:bool)->Result<Vec<u8>> {
         use tri::Effect;
+        if op==2088 && self.state()?.fbo.bound()!=0 {
+            let ctx=self.state()?;
+            let Some(t)=ctx.fbo.render_attachment(&ctx.pipeline.texture) else{return Ok(Vec::new());};
+            if ctx.pipeline.texture.bound_name()==t {
+                // Read/write feedback is outside this deterministic profile.
+                ctx.fbo.error(0x0502);
+                return Ok(Vec::new());
+            }
+        }
         let (reply,effect)=self.state()?.pipeline.execute(op,p,textures)?;
         match effect {
             Effect::None=>{},
@@ -120,6 +139,15 @@ impl Cpu {
             Effect::Upload(n)=>{
                 self.progress.texture_uploads+=1;
                 self.progress.texture_upload_bytes+=n as u32;
+            }
+            Effect::TexturedDraw(draw) if self.state()?.fbo.bound()!=0=>{
+                let ctx=self.state()?;
+                let texture=ctx.fbo.render_attachment(&ctx.pipeline.texture).unwrap();
+                let img=ctx.pipeline.texture.image_mut(texture).unwrap();
+                if draw.rasterize(&mut img.pixels,img.w,img.h,if ctx.scissor {ctx.box_px}else{None})>0 {
+                    self.progress.draws+=1;
+                    self.progress.textured_draws+=1;
+                }
             }
             Effect::TexturedDraw(draw)=>{
                 let [context,surface,_]=self.binding()?;
@@ -145,6 +173,26 @@ impl Cpu {
             }
         }
         Ok(reply)
+    }
+    fn framebuffer(&mut self,op:u32,p:&[u8])->Result<Vec<u8>> {
+        let [id,_,read]=self.binding()?;
+        let ctx=self.contexts.get_mut(&id).ok_or_else(||invalid("missing fixture context"))?;
+        if op==2140 {
+            let n=word(p,6) as usize;
+            let (w,h)=(word(p,2) as usize,word(p,3) as usize);
+            if w>MAX_SIDE || h>MAX_SIDE || n!=4*w*h || word(p,4)!=RGBA || word(p,5)!=UNSIGNED_BYTE {
+                return Err(invalid("bounded fixture ReadPixels requires exact RGBA8 dimensions and byte count"));
+            }
+            let bound=ctx.fbo.bound()!=0;
+            let img=if bound {
+                let Some(tex)=ctx.fbo.render_attachment(&ctx.pipeline.texture) else{return Ok(vec![0;n]);};
+                ctx.pipeline.texture.image(tex).unwrap()
+            }else {&self.surfaces[&read].image};
+            let bytes=img.read(word(p,0),word(p,1),word(p,2),word(p,3),word(p,6))?;
+            if bound {self.progress.fbo_readbacks+=1;self.progress.fbo_readback_bytes+=n as u32;}
+            return Ok(bytes);
+        }
+        ctx.fbo.execute(op,p,&mut ctx.pipeline.texture,&mut self.progress)
     }
     fn execute(&mut self,op:u32,p:&[u8],configs:bool)->Result<Vec<u8>> {
         let at=|i|word(p,i);
@@ -217,6 +265,16 @@ impl Cpu {
                 if r[2]<0||r[3]<0{return Err(invalid("negative fixture scissor extent"));}
                 self.state()?.box_px=Some(r);
             }
+            2063 if at(0)==COLOR_BUFFER_BIT && self.state()?.fbo.bound()!=0=>{
+                let ctx=self.state()?;
+                if let Some(texture)=ctx.fbo.render_attachment(&ctx.pipeline.texture) {
+                    let target=ctx.pipeline.texture.image_mut(texture).unwrap();
+                    if target.color_clear(ctx.color,if ctx.scissor {ctx.box_px}else{None}) {
+                        self.progress.clears+=1;
+                        self.progress.fbo_clears+=1;
+                    }
+                }
+            }
             2063 if at(0)==COLOR_BUFFER_BIT=>{
                 let [context,draw,_]=self.binding()?;
                 let state=self.contexts.get(&context).ok_or_else(||invalid("missing fixture context"))?;
@@ -285,8 +343,8 @@ struct Channel {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Mode { Clear, Triangles, Textures, Configs }
-impl Mode { fn textures(self)->bool { matches!(self,Self::Textures|Self::Configs) } }
+enum Mode { Clear, Triangles, Textures, Configs, Fbos }
+impl Mode { fn textures(self)->bool { matches!(self,Self::Textures|Self::Configs|Self::Fbos) } }
 
 pub struct Session {
     mode:Mode,
@@ -310,6 +368,8 @@ impl Session {
     pub fn with_configs()->Self {
         Self {mode:Mode::Configs,..Self::new()}
     }
+    /// Texture-backed framebuffer operations on a selected fixture context only.
+    pub fn with_fbos()->Self { Self {mode:Mode::Fbos,..Self::new()} }
     pub fn create_owner(&mut self)->Result<OwnerId>{self.bootstrap.create_owner().map_err(wire_fault)}
     pub fn open_pipe(&mut self,owner:OwnerId)->Result<PipeId>{
         let id=self.bootstrap.open_pipe(owner).map_err(wire_fault)?;
@@ -364,6 +424,7 @@ impl Session {
                         let n=word(&c.buf,1) as usize;
                         c.triangle_packet=false;
                         c.packet_len=match op {
+                            _ if self.mode==Mode::Fbos && fbo::frame_size(op,n) => n,
                             10004 if self.mode==Mode::Configs=>12,
                             10005 if self.mode==Mode::Configs=>16,
                             10006 if self.mode==Mode::Configs && (24..=config::MAX_CHOOSE_FRAME).contains(&n) && n%4==0=>n,
@@ -393,7 +454,9 @@ impl Session {
                     }else{
                         if c.scope.is_none(){return Err(invalid("fixture render resource requires a live process binding"));}
                         let textures=self.mode.textures();
-                        if c.triangle_packet||textures&&matches!(op,2086|2090)&&word(packet,2)==tex::BLEND {
+                        if self.mode==Mode::Fbos && fbo::frame_size(op,c.packet_len) {
+                            c.cpu.framebuffer(op,&packet[8..])?
+                        }else if c.triangle_packet||textures&&matches!(op,2086|2090)&&word(packet,2)==tex::BLEND {
                             c.cpu.triangle(op,&packet[8..],textures)?
                         }else {c.cpu.execute(op,&packet[8..],self.mode==Mode::Configs)?}
                     };
@@ -639,8 +702,9 @@ mod tests {
 
     #[test]
     fn guest_texture_wire_composites_two_actual_frames_from_uv_and_alpha(){
-        for (scene,configured) in [(0,false),(1,false),(0,true),(1,true)] {
-            let mut s=if configured {Session::with_configs()}else{Session::with_textures()};
+        for (scene,mode) in [(0,0),(1,0),(0,1),(1,1),(0,2),(1,2)] {
+            let (configured,fb)=(mode==1,mode==2);
+            let mut s=if configured {Session::with_configs()}else if fb {Session::with_fbos()}else{Session::with_textures()};
             let (_,id)=open(&mut s);
             if configured {
                 let r=command(&mut s,id,10006,&choose_words(&[(0x3033,1),(0x3040,0)],4,1));
@@ -673,7 +737,27 @@ mod tests {
             for (p,v) in [(0x2800,0x2600),(0x2801,0x2600),(0x2802,0x812f),(0x2803,0x812f)]{
                 command(&mut s,id,2156,&[0x0de1,p,v]);
             }
-            for bytes in upload(2,2,&TEXELS).chunks(3){assert!(s.feed(id,bytes).unwrap().is_empty());}
+            if fb {
+                let framebuffer=val(command(&mut s,id,2099,&[1,4]));
+                command(&mut s,id,2052,&[0x8d40,framebuffer]);
+                assert_eq!(val(command(&mut s,id,2062,&[0x8d40])),0x8cd7);
+                s.feed(id,&upload(2,2,&[])).unwrap();
+                command(&mut s,id,2095,&[0x8d40,0x8ce0,0x0de1,texture,0]);
+                assert_eq!(val(command(&mut s,id,2062,&[0x8d40])),0x8cd5);
+                command(&mut s,id,2090,&[SCISSOR_TEST]);
+                for (i,pixel) in TEXELS.chunks_exact(4).enumerate() {
+                    let color:Vec<_>=pixel.iter().map(|n|(f32::from(*n)/255.).to_bits()).collect();
+                    command(&mut s,id,2144,&[i as u32%2,i as u32/2,1,1]);
+                    command(&mut s,id,2064,&color);
+                    command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+                }
+                assert_eq!(command(&mut s,id,2140,&[0,0,2,2,RGBA,UNSIGNED_BYTE,16]),TEXELS);
+                command(&mut s,id,2086,&[SCISSOR_TEST]);
+                command(&mut s,id,2052,&[0x8d40,0]);
+                command(&mut s,id,2077,&[1,4,framebuffer]); // rendered texture outlives FBO
+            }else{
+                for bytes in upload(2,2,&TEXELS).chunks(3){assert!(s.feed(id,bytes).unwrap().is_empty());}
+            }
             command(&mut s,id,2090,&[tex::BLEND]);
             command(&mut s,id,2059,&[0x0302,0x0303,1,0x0303]);
             let w=1f32.to_bits();
@@ -702,8 +786,10 @@ mod tests {
                 table[tx+2*usize::from(y>=3)]
             })).collect();
             assert_eq!(rgba,expected,"texture scene {scene}");
-            assert_eq!(s.diagnostics(id),Some(Progress {clears:1,flushes:1,readbacks:1,compiled_shaders:2,
-                linked_programs:1,draws:1,texture_uploads:1,texture_upload_bytes:16,textured_draws:1,
+            assert_eq!(s.diagnostics(id),Some(Progress {clears:if fb {5}else{1},flushes:1,readbacks:1,compiled_shaders:2,
+                linked_programs:1,draws:1,texture_uploads:(!fb) as u32,texture_upload_bytes:if fb {0}else{16},textured_draws:1,
+                fbo_complete_checks:fb as u32,fbo_incomplete_checks:fb as u32,fbo_readbacks:fb as u32,
+                fbo_clears:if fb {4}else{0},fbo_readback_bytes:if fb {16}else{0},fbo_texture_allocations:fb as u32,
                 config_queries:configured as u32,config_chosen:configured as u32,config_clears:configured as u32,..Progress::default()}));
             command(&mut s,id,2054,&[0x0de1,0]);
             command(&mut s,id,2081,&[1,4,texture]);
@@ -829,6 +915,61 @@ mod tests {
         assert!(s.feed(other,&over[..8]).is_err());
         assert!(s.diagnostics(other).is_none());
         assert_eq!(word(&command(&mut s,id,10004,&[4]),1),1);
+    }
+
+    #[test]
+    fn framebuffer_lifetime_readback_and_query_errors_are_context_local() {
+        let mut s=Session::with_fbos();
+        let (_,id)=open(&mut s);
+        let [ctx,surf,_]=setup(&mut s,id);
+        let names=command(&mut s,id,2099,&[2,8]);
+        let (a,b)=(word(&names,0),word(&names,1));
+        let t=val(command(&mut s,id,2101,&[1,4]));
+        command(&mut s,id,2054,&[0x0de1,t]);
+        command(&mut s,id,2052,&[0x8d40,a]);
+        assert_eq!(val(command(&mut s,id,2111,&[0x8ca6,4])),a);
+        command(&mut s,id,2095,&[0x8d40,0x8ce0,0x0de1,t,0]);
+        assert_eq!(val(command(&mut s,id,2062,&[0x8d40])),0x8cd6); // image not allocated
+        command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+        assert_eq!(val(command(&mut s,id,2108,&[])),0x0506);
+        assert_eq!(val(command(&mut s,id,2108,&[])),0);
+        let other=val(command(&mut s,id,10008,&[0,0,2]));
+        command(&mut s,id,10017,&[other,surf,surf]);
+        command(&mut s,id,2052,&[0x8d40,a]);
+        assert_eq!(val(command(&mut s,id,2111,&[0x8ca6,4])),0);
+        assert_eq!(val(command(&mut s,id,2108,&[])),0x0502);
+        command(&mut s,id,10017,&[ctx,surf,surf]);
+        assert_eq!(val(command(&mut s,id,2111,&[0x8ca6,4])),a);
+        // Both attachments follow glTexImage2D redefinition.
+        s.feed(id,&upload(2,2,&[])).unwrap();
+        command(&mut s,id,2052,&[0x8d40,b]);
+        command(&mut s,id,2095,&[0x8d40,0x8ce0,0x0de1,t,0]);
+        s.feed(id,&upload(3,1,&[])).unwrap();
+        command(&mut s,id,2064,&[0,1f32.to_bits(),0,1f32.to_bits()]);
+        command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+        command(&mut s,id,2081,&[1,4,t]);
+        assert_eq!(val(command(&mut s,id,2062,&[0x8d40])),0x8cd7); // current bound attachment detached
+        assert_eq!(val(command(&mut s,id,2111,&[0x8069,4])),0);
+        command(&mut s,id,2052,&[0x8d40,a]);
+        assert_eq!(val(command(&mut s,id,2062,&[0x8d40])),0x8cd5); // different FBO retains storage
+        assert_eq!(command(&mut s,id,2140,&[0,0,3,1,RGBA,UNSIGNED_BYTE,12]),[0,255,0,255].repeat(3));
+        command(&mut s,id,2077,&[2,8,a,b]);
+        assert_eq!(val(command(&mut s,id,2111,&[0x8ca6,4])),0);
+        assert_eq!(val(command(&mut s,id,2108,&[])),0);
+    }
+
+    #[test]
+    fn framebuffer_malformed_frames_close_and_old_modes_reject_fbo() {
+        for mut old in [Session::new(),Session::with_triangles(),Session::with_textures(),Session::with_configs()] {
+            let (_,id)=open(&mut old);
+            assert!(old.feed(id,&frame(2099,&[1,4])).is_err());
+        }
+        for bad in [frame(2099,&[2,4]),frame(2077,&[2,8,1]),frame(2140,&[0,0,1,1,RGBA,UNSIGNED_BYTE,1000])] {
+            let mut s=Session::with_fbos();
+            let (_,id)=open(&mut s);
+            setup(&mut s,id);
+            assert!(s.feed(id,&bad).is_err());
+        }
     }
 
 }

@@ -165,7 +165,7 @@ pub(super) struct Pipeline {
     current:Option<u32>,
     attrib:[Option<Vec<[f32;2]>>;2],
     enabled:[bool;2],
-    texture:tex::State,
+    pub(super) texture:tex::State,
     viewport:Option<[i32;4]>,
 }
 

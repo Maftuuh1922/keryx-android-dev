@@ -375,3 +375,31 @@ capability queries restricted to implemented limits, then a test using
 Android's actual libEGL and a real pbuffer/context. Stock QPR2's
 `eglMakeCurrent`/RenderEngine needs considerably more than a config table.
 No stock EGL success, SurfaceFlinger boot or Home has been demonstrated.
+
+### Positive Linux guest-driven render-to-texture framebuffer
+
+The opt-in `goldfish-fbo-smoke` tests a real texture-backed framebuffer,
+resource binding, attachment and completeness checks. A 2×2 RGBA8
+texture is allocated without uploading pixel content. The guest observes
+an incomplete framebuffer before attachment, attaches the texture, then
+requires complete status. Two clear/scissor operations really modify the
+attached image. Guest `glReadPixels` must return all 16 computed bytes.
+
+The guest unbinds the framebuffer and samples that **rendered** texture
+onto the default 8×6 target using the validated shader/UV quad pipeline,
+then flushes and reads all 192 bytes. A/B drive different colors and
+coordinates, with B mirrored horizontally. Host and guest independently
+compare both source and composed pixel arrays; the holdout intentionally
+changes exactly one expected output byte. The host gates success on actual
+source and final guest DMA reads, attachment-check counts, two FBO clears,
+one default clear, one textured draw and zero source pixel uploads. This
+is a true bounded render-to-texture fixture, not stock Android EGL/HWC
+or general GLES compatibility. No stock guest security properties are
+changed.
+
+Wire shapes use the [Android17 QPR2 generated GLES2 encoder](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_enc.cpp)
+for framebuffer names/bind (2099/2052), texture attachment (2095),
+status (2062), and raw readback (2140). The fixture also tracks limited
+GL error state, enforces context-local framebuffer and texture lifetimes,
+and reports only the actual bounded texture limit on its supported
+integer query; unimplemented queries do not advertise success.
