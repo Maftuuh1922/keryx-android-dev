@@ -1,6 +1,6 @@
 //! Bounded stock AOSP graphics diagnostics. It cannot drive the guest.
 //! Boot filter is an exact, opt-in string understood by ranchu goldfish-logcat.
-pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:I,servicemanager:I\"\n";
+pub const PROPERTY_LINE: &[u8] = b"androidboot.logcat = \"*:S,vold:I,SurfaceFlinger:I,RenderEngine:I,HostConnection:I,hwc:I,gfxstream:I,GFXSTREAM:E,AndroidRuntime:W,vulkan:I,EGL:I,EGL_emulation:I,libEGL:I,servicemanager:I\"\n";
 const MAX_LINE:usize=384;
 const MAX_HVC_ROWS:usize=32;
 const MAX_COM1_ROWS:usize=16;
@@ -65,7 +65,7 @@ fn hvc_finding(raw:&[u8])->Option<Finding>{
     let body=rest.trim_start_matches(' ').strip_prefix(':')?.trim_start_matches(' ');
     if body.is_empty(){return None;}
     let lower=body.to_ascii_lowercase();
-    let dedicated=matches!(tag,"SurfaceFlinger"|"RenderEngine"|"HostConnection"|"hwc"|"gfxstream"|
+    let dedicated=matches!(tag,"SurfaceFlinger"|"RenderEngine"|"HostConnection"|"hwc"|"gfxstream"|"GFXSTREAM"|
         "vulkan"|"EGL"|"EGL_emulation"|"libEGL");
     if !(dedicated || (matches!(tag,"AndroidRuntime"|"servicemanager") && graphics_name(&lower))) ||
         !progress(&lower)
@@ -149,6 +149,8 @@ mod tests{
         let fmt=|tag:&str,priority:&str,msg:&str| format!("12-20 00:12:17.291   712   717 {priority} {tag:15}: {msg}");
         let hard=fmt("SurfaceFlinger","E","Failed to initialize EGL");
         assert_eq!(hvc_finding(hard.as_bytes()),Some(Finding::HardFailure));
+        let backend=fmt("GFXSTREAM","E","Failed to connect to opengles pipe");
+        assert_eq!(hvc_finding(backend.as_bytes()),Some(Finding::Trace));
         let runtime=fmt("AndroidRuntime","E","RenderEngine initialization failure");
         assert_eq!(hvc_finding(runtime.as_bytes()),Some(Finding::Trace));
         let warning=fmt("vulkan","W","optional feature not supported");

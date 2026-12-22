@@ -29,7 +29,12 @@ GRAPHICS_TOPIC = re.compile(
     r"goldfish[-_ ](?:egl|gfx|gpu)|gfxstream|drm)(?![A-Za-z0-9_])", re.I)
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 INITSF = re.compile(r"\binit:\s+Service 'surfaceflinger'(?: \(pid [0-9]+\))? "
-                    r"((?:received|killed by) signal [0-9]+|exited with status -?[1-9][0-9]*)\b")
+                    r"((?:received|killed by) signal [0-9]+|received SIG[A-Z0-9]+|"
+                    r"exited with status -?[1-9][0-9]*)\b")
+BACKEND = re.compile(
+    r"^[0-9]{2}-[0-9]{2} [0-9:.]+ [0-9]+ [0-9]+ [EF] GFXSTREAM : "
+    r"(?:Failed to connect to opengles pipe|Failed to establish connection with the host|"
+    r"Failed to connect to host \((?:QemuPipeStream|VirtioGpu)\))\.?$")
 
 
 def ascii_one_line(text):
@@ -43,6 +48,7 @@ def inspect(lines, status):
     markers = set()
     graphics = deque(maxlen=32)
     lifecycle = deque(maxlen=8)
+    backend = deque(maxlen=8)
     for line in lines:
         if line in MARKERS:
             markers.add(line)
@@ -64,6 +70,8 @@ def inspect(lines, status):
             payload = ascii_one_line(payload)
             if GRAPHICS_TOPIC.search(payload):
                 graphics.append({"transport": transport, "message": payload})
+                if transport == "HVC1" and second and BACKEND.fullmatch(payload):
+                    backend.append(payload)
                 # A real init service SIG/exit record is a termination observation,
                 # but it does not establish the reason, especially after a restart.
                 exit_log = INITSF.search(payload)
@@ -83,6 +91,7 @@ def inspect(lines, status):
         "gpu_transfer_flush_content_unverified": flush,
         "graphics_lifecycle_not_pass_criteria": list(lifecycle),
         "graphics_diagnostics_not_pass_criteria": list(graphics),
+        "stock_gfxstream_connection_failures_not_pass_criteria": list(backend),
     }
     return passed, report
 
