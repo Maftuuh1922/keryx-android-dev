@@ -76,3 +76,18 @@ and bounded passive wire decoder are independent foundations. Actual rendered
 pixels and resource lifetime checks use Rust with no graphics-library
 dependencies. They are not yet connected to the stock EGL guest. The official
 wire protocol is used as documentation, not as a linked renderer.
+
+### Isolated Goldfish pipe work
+
+`native-vmm/src/goldfish_pipe.rs` models the [published Linux driver wire ABI](https://android.googlesource.com/kernel/common-modules/virtual-device/+/refs/heads/android16-6.12/goldfish_drivers/goldfish_pipe.c)
+in Rust, with checked mock guest memory tests. It neither enumerates the
+device for the stock guest nor creates EGL replies. It is not compiled into
+the production VMM. The separate KRS1 host process smoke test verifies actual
+rendering and readback; KRS1 is an internal test protocol, not a guest ABI.
+
+Next gate before connecting any renderer: a separate authenticated test guest
+must discover a real ACPI `GFSH0003` platform device and negotiate version 4/2.
+Use the [x86 boot-parameters RSDP pointer](https://docs.kernel.org/arch/x86/zero-page.html),
+validated reserved table placements, and a truthful interrupt model. Existing
+boot lanes disable ACPI; don't modify their defaults. An ACPI device node or
+a successful transfer isn't proof of EGL, GLES, or Android Home.

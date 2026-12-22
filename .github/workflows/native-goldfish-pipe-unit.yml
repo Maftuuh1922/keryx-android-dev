@@ -1,0 +1,24 @@
+name: Native Rust Goldfish pipe component tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/native-goldfish-pipe-unit.yml"
+      - "native-vmm/src/goldfish_pipe.rs"
+permissions:
+  contents: read
+jobs:
+  verify-goldfish-pipe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify isolated Rust transport against bounded mock guest RAM
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          rustc --edition=2021 --test -D warnings native-vmm/src/goldfish_pipe.rs -o "$scratch/goldfish-unit"
+          "$scratch/goldfish-unit"
