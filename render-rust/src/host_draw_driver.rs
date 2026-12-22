@@ -22,6 +22,7 @@ macro_rules! call{
         let f=symbol!($lib,$n,fn($($t),*)->$o); unsafe{f($($x),*)}
     }}
 }
+include!("mesa_state.rs");
 include!("mesa_objects.rs");
 include!("mesa_compiler.rs");
 include!("mesa_images.rs");
@@ -264,6 +265,7 @@ impl Driver{
                 unsafe{f(a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32,a(4),a(5),out.as_mut_ptr().cast());}
             }
             _ if op<10000 && r.api!=2=>return Err(fail("unsupported opcode for this context API")),
+            _ if raster_body_size(op).is_some()=>out=raster_state(gl,op,p)?,
             _ if obj::size(op,p.len()+8).is_some()=>return object_op(gl,r,obj::decode_with_side(op,p,side)?),
             10016 if a(0)==r.surf&&r.attached&&r.dirty&&r.objects.fb==0=>{
                 let mut rgba=vec![0u8;(r.w*r.h*4) as usize];
@@ -333,17 +335,26 @@ impl Driver{
                 if !c.iter().all(|x|x.is_finite()){return Err(fail("nonfinite clear color"));}
                 call!(gl,"glClearColor",fn(f32,f32,f32,f32)->();c[0],c[1],c[2],c[3]);
             }
-            2063 if a(0)==0x4000=>{
-                call!(gl,"glClear",fn(u32)->();0x4000);
+            2063 if p.len()==4=>{
+                let mask=a(0);
+                call!(gl,"glClear",fn(u32)->();mask);
                 let e=call!(gl,"glGetError",fn()->u32;);
                 if e!=0{r.pending_guest_errors.insert(e);return Ok(out);}
+                // A successful depth/stencil-only clear (or mask=0) cannot
+                // initialize color; a partial color clear cannot initialize
+                // previously undefined channels. Prior known texels remain known.
+                if mask&0x4000==0{return Ok(out);}
+                let mut channels=[0u8;4];
+                call!(gl,"glGetBooleanv",fn(u32,*mut u8)->();0x0c23,channels.as_mut_ptr());
+                let full=channels.iter().all(|&v|v!=0);
+                let any=channels.iter().any(|&v|v!=0);
                 let mut rect=[0i32;4];
                 let scissor=if call!(gl,"glIsEnabled",fn(u32)->u8;0x0c11)!=0{
                     call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();0x0c10,rect.as_mut_ptr());Some(rect)
                 }else{None};
                 actual_ok(gl)?;
-                if r.objects.fb==0{r.dirty=true;r.back.clear_box(scissor);}
-                else if let Some((_,storage))=&r.objects.fbos[&r.objects.fb].color{storage.lock().unwrap().clear_box(scissor);r.progress.fbo_clears+=1;}
+                if r.objects.fb==0{r.dirty|=any;if full{r.back.clear_box(scissor);}}
+                else if let Some((_,storage))=&r.objects.fbos[&r.objects.fb].color{if full{storage.lock().unwrap().clear_box(scissor);}r.progress.fbo_clears+=1;}
                 r.progress.clears+=1;r.progress.driver_clears+=1;
             }
             2086|2090 if a(0)!=0x8c89=>{ // do not activate ES3 rasterizer discard on an ES2 wire

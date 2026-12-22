@@ -137,6 +137,10 @@ impl StockRequests {
             if b.color_mode {
                 eprintln!("AOSP stock render lifecycle diagnostic: guest-render-closes={} guest-process-closes={} revoked-render-leases={} host-render-rejections={}", b.guest_render_closes,b.guest_process_closes,b.revoked_render_leases,b.host_render_rejections);
             }
+            if b.gles_mode{
+                let raster=b.session.raster_state_progress();
+                eprintln!("AOSP stock raster state diagnostic: depth-mask={} other-state={} boolean-queries={}",raster.depth_mask,raster.other_state,raster.boolean_queries);
+            }
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }
     }

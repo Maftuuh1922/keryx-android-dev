@@ -1,0 +1,26 @@
+# Research-guided validation of the independent Android graphics path
+
+**Scope:** native-vmm is first-party Rust using Linux KVM and system Mesa. The original AOSP guest image, stock graphics transport, and security policy remain unchanged. Reference implementations and papers below are engineering evidence, not dependencies or proof that this emulator has booted Home.
+
+## Why the current loop fails
+
+The stock Android 17 API 37.2 r8 visual CI ([run 50993408745](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50993408745)) passed 27/28 workflows. It observed 42 genuine shared color-image imports without rejection, and the previous Skia fatal category disappeared. The next refusal is opcode 2083. The last accepted commands were texture allocation, binding, shared-image import, and a disable call. This is a graphics protocol/state compatibility gap, not a report that KVM or Android storage failed.
+
+The pinned [QPR2 generated GLES encoder](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_enc.cpp) specifies opcode 2083 as glDepthMask: nine total bytes (two little-endian uint32 header words, then one GLboolean), with no reply. The next header does not have to be word aligned. [Skia's QPR2 GL backend reset](https://android.googlesource.com/platform/external/skia/+/refs/heads/android17-qpr2-release/src/gpu/ganesh/gl/GrGLGpu.cpp) provides the surrounding deterministic state-reset family. We will test that family together rather than guess the next unsupported message from a failed boot.
+
+## Research sources and concrete application
+
+- **Lin et al., 2024, _Trinity: High-Performance and Reliable Mobile Emulation through Graphics Projection_**, ACM Transactions on Computer Systems 42(3–4), [DOI](https://doi.org/10.1145/3643029), [author paper](https://thucloud.com/zhenhua/papers/TOCS%2724%20Trinity%20Emulator.pdf), especially §7. The authors capture and replay graphics interactions on the guest and host, compare resource/context state, and trace discrepancies to the responsible API call. Adapt this principle to bounded, public test workloads: compare direct Mesa results with replay through the first-party Rust wire adapter. Their results are specific to Trinity, not our performance.
+- **Gao et al., OSDI 2022, [Trinity](https://www.usenix.org/conference/osdi22/presentation/gao).** This work separates guest-side control state from host GPU execution to reduce crossings. Apply it after correctness, by batching serialized calls and measuring overhead. Do not change the guest ABI or claim their measured speedup.
+- **Arnau, Parcerisa and Xekalakis, ICS 2013, [TEAPOT](https://personals.ac.upc.edu/jmanel/papers/ics13.pdf).** Captures graphics operations across Android, including image composition, not only individual apps. Therefore local FBO tests are not enough; require compositor-selected full-frame output and real guest milestones.
+- **Park et al., 2017, [Virtualizing Graphics Architecture of Android Mobile Platforms in KVM/ARM Environment](https://doi.org/10.1587/transinf.2016EDP7435)**, IEICE. Separate guest and host resources; rigorously translate memory and handle lifetimes. Our x86-64 architecture differs, so we adopt the isolation/lifetime principle rather than the ARM GPU implementation.
+- **[Khronos VK-GL-CTS / dEQP](https://github.com/KhronosGroup/VK-GL-CTS)** and [Android graphics CTS integration](https://source.android.com/docs/core/graphics/cts-integration). Run version-pinned EGL/GLES correctness cases, track passed, failed and not executed separately; a small equivalent test is not a conformance certification.
+- **[Bársony et al., A-TEST 2022](https://www.inf.u-szeged.hu/~akiss/pub/fulltext/barsony2022opengl.pdf)** and [ANGLE capture/replay documentation](https://chromium.googlesource.com/angle/angle/+/main/doc/CaptureAndReplay.md). Record/replay and minimize a known rendering failure to a reproducible sequence. Use an independent oracle and a deliberate mutation to show the test can fail.
+
+## Acceptance ladder
+
+1. Verify fixed-width wire layout, fragmented and coalesced streams, malformed lengths, actual driver state and context ownership; compare against an independent direct GLES/Mesa oracle.
+2. Replay a source-grounded state family and its intentional negative mutation. Include masks and coverage so undefined texture data cannot qualify as valid output. Advance through shader/object families as actual runtime evidence identifies them.
+3. Run an unmodified authenticated stock boot. Report guest DMA receipts, unsupported opcode, first real pixel mutation, and resource lifetime separately. Do not publish arbitrary raw guest logs.
+4. Require complete actual guest scanout or independently verified HWC present of an initialized buffer, then Android boot completed, launcher resumed, real Home snapshot, input and test APK. A passing host test does not imply any of these.
+5. Only after correctness compare cold boot, idle/peak memory, frame latency and measured app compatibility on named CPU/GPU/KVM hosts. Report separate software and hardware rendering results. Do not equate a workflow pass ratio with overall emulator readiness.

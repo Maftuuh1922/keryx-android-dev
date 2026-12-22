@@ -60,6 +60,13 @@ fn live_size(op:u32,n:usize)->Option<usize>{
         10008|10010|10012|10017=>Some(20),10015=>Some(16),10023=>Some(40),
         10009|10011|10014|10016|2063|2086|2090=>Some(12),
         2064|2144|2117=>Some(24),2108=>Some(8),2111=>Some(16),
+        // QPR2 core scalar raster-state family. GLboolean is a one-byte
+        // wire type, not a padded word; following headers can be unaligned.
+        2083=>Some(9), // glDepthMask
+        2056|2065|2066|2067|2075|2082|2096|2136|2149=>Some(12),
+        2057|2058|2084|2106|2150=>Some(16),
+        2147|2151=>Some(20),
+        2055|2059|2148|2152=>Some(24),
         _=>crate::shader_wire::size(op,n).or_else(||crate::gl_objects::size(op,n)).or_else(||crate::fixture_triangle::packet_size(op,n,false)),
     }
 }

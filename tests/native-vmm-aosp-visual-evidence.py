@@ -74,6 +74,16 @@ def image_alias_diagnostic(lines):
                 stock_color_image_error_receipt=dict(zip(("reads","zero"),receipts)) if receipt_ok else None,
                 stock_color_image_error_receipt_status="valid" if receipt_ok else "invalid_or_ambiguous" if errs else "absent")
 
+RASTER_PREFIX="AOSP stock raster state diagnostic: "
+RASTER_KEYS=("depth-mask","other-state","boolean-queries")
+RASTER_RE=re.compile(re.escape(RASTER_PREFIX)+" ".join(k+r"=(0|[1-9][0-9]{0,19})" for k in RASTER_KEYS))
+def raster_diagnostic(lines):
+    rows=[RASTER_RE.fullmatch(line) for line in lines if line.startswith(RASTER_PREFIX)]
+    vals=tuple(map(int,rows[0].groups())) if len(rows)==1 and rows[0] else ()
+    valid=bool(vals) and max(vals)<1<<64
+    return dict(stock_raster_commands=dict(zip(RASTER_KEYS,vals)) if valid else None,
+                stock_raster_command_status="valid" if valid else "invalid_or_ambiguous" if rows else "absent")
+
 FB_PREFIX="AOSP stock framebuffer diagnostic: "
 FB_REPLY_PREFIX="AOSP stock framebuffer param reply: "
 FB_NUM=r"(0|[1-9][0-9]{0,9})"
@@ -241,7 +251,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
-    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
+    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **raster_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

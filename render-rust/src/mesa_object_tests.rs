@@ -235,3 +235,6 @@ fn mesa_panel_retained_storage_quota_and_initialization(){
 
 #[cfg(target_os="linux")]
 mod alias { use super::*; include!("mesa_alias_tests.rs"); }
+
+#[cfg(target_os="linux")]
+mod state_trace { use super::*; include!("mesa_state_tests.rs"); }

@@ -234,9 +234,14 @@ struct Pipe {
     last_render_request: Option<Request>,
 }
 
+/// Accepted real-driver calls for the fixed GLES raster state family.
+/// Counts are not GL_NO_ERROR or rendered-frame evidence.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct RasterStateProgress {pub depth_mask:u32,pub other_state:u32,pub boolean_queries:u32}
 #[derive(Default)]
 pub struct Session {
     context:Option<crate::host_context::Host>,
+    raster:RasterStateProgress,
     display:Option<DisplayProfile>,display_state:PrimaryDisplay,
     colors:Option<crate::color_registry::Registry>,
     last_refusal:Option<(PipeId,u32)>,
@@ -269,6 +274,7 @@ impl Session {
     pub fn with_host_color_buffers_for_display(profile:DisplayProfile)->std::io::Result<Self>{
         let mut s=Self::with_host_color_buffers()?;s.context.as_mut().unwrap().panel=true;s.display=Some(profile);Ok(s)
     }
+    pub fn raster_state_progress(&self)->RasterStateProgress{self.raster}
     pub fn primary_display_progress(&self)->Option<PrimaryDisplayProgress>{self.display.map(|_|self.display_state.progress)}
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
     pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}
@@ -533,6 +539,13 @@ impl Session {
                     }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10015|10016|10031)){
                         r.surface_op(self.context.as_mut().unwrap(),puid,id,op,body)?
                     }else{let out=self.context.as_mut().unwrap().execute(puid,id,op,body)?;
+                        match op {
+                            2083=>self.raster.depth_mask=self.raster.depth_mask.saturating_add(1),
+                            2106=>self.raster.boolean_queries=self.raster.boolean_queries.saturating_add(1),
+                            2055|2056|2057|2058|2059|2065|2066|2067|2075|2082|2084|2096|2136|2147|2148|2149|2150|2151|2152=>
+                                self.raster.other_state=self.raster.other_state.saturating_add(1),
+                            _=>{},
+                        }
                         if op==10011{if let Some(r)=self.colors.as_mut(){r.detach(puid,u32::from_le_bytes(body[..4].try_into().unwrap()));}}
                         out};
                     append_bytes(&mut reply,pipe.output_bytes,&out)?;

@@ -59,6 +59,17 @@ class VisualControls(unittest.TestCase):
             self.assertEqual(diag["stock_surface_color_counter_status"],"invalid_or_ambiguous")
             self.assertIsNone(diag["stock_surface_color_counters"]);self.assertFalse(diag["stock_surface_color_mesa_copy_observed"])
         self.assertEqual(V["surface_diagnostic"](["AOSP guest COM1 diagnostic: "+copied])["stock_surface_color_counter_status"],"absent")
+    def test_raster_state_acceptance_without_frame_or_error_receipt(self):
+        pre=V["RASTER_PREFIX"];row=pre+"depth-mask=2 other-state=3 boolean-queries=0"
+        noframe=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
+        rc,png,rep=run(noframe+[row,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,rep["verified"]),(1,False,False))
+        self.assertEqual(rep["stock_raster_commands"],{"depth-mask":2,"other-state":3,"boolean-queries":0})
+        d=V["raster_diagnostic"]
+        for rows in ([row,row],[row+" private"],[row.replace("depth-mask=2","depth-mask=-1")],
+                     [row.replace("other-state=3","other-state=18446744073709551616")]):
+            self.assertIsNone(d(rows)["stock_raster_commands"])
+        self.assertEqual(d(["AOSP guest log: "+row])["stock_raster_command_status"],"absent")
     def test_shared_image_import_never_proves_a_frame(self):
         d=V["image_alias_diagnostic"];base=V["ALIAS_PREFIX"];err=V["ALIAS_ERR"]
         row=base+"bind-requests=3 binds=2 bind-rejections=1 imported-reads=3 imported-writes=1 imported-read-bytes=20 imported-write-bytes=4"
