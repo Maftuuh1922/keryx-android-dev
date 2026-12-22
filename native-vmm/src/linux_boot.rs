@@ -1890,6 +1890,42 @@ mod tests {
     }
 
     #[test]
+    fn stock_goldfish_inherits_stock_disks_and_hvc_but_no_guest_property_overrides() {
+        let mut text=b"androidboot.hardware = \"ranchu\"\n".to_vec();
+        text.extend_from_slice(b"androidboot.boot_devices = \"pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0\"\n");
+        text.extend_from_slice(b"androidboot.vbmeta.size = \"4096\"\nandroidboot.vbmeta.hash_alg = \"sha256\"\n");
+        text.extend_from_slice(format!("androidboot.vbmeta.digest = \"{}\"\n","a1".repeat(32)).as_bytes());
+        text.extend_from_slice(aosp_graphics_log::PROPERTY_LINE);
+        let wrap=|lines:&[u8]| {
+            let mut rd=b"070701 minimal fixture".to_vec();
+            let mut trailer=lines.to_vec();
+            trailer.extend_from_slice(&[0;4]);
+            rd.extend_from_slice(&trailer);
+            rd.extend_from_slice(&(trailer.len() as u32).to_le_bytes());
+            rd.extend_from_slice(&trailer.iter().map(|&b|u32::from(b)).sum::<u32>().to_le_bytes());
+            rd.extend_from_slice(b"#BOOTCONFIG\n");
+            rd
+        };
+        let g=Goal::AospGoldfish;
+        assert!(g.graphics_lane() && g.hvc_data_lane() && g.goldfish_lane());
+        assert_eq!(g.ram_size(),Goal::AospGpu.ram_size());
+        assert!(!Goal::AospGpu.goldfish_lane());
+        let args=std::str::from_utf8(g.cmdline()).unwrap();
+        assert!(!args.contains("acpi=off") && args.contains("pci=conf1,nomsi,noacpi"));
+        let x=Layout::parse(&synthetic(), &wrap(&text), g).unwrap_or_else(|err|panic!("{err}"));
+        assert_eq!(u64_at(&x.zero,0x70).unwrap(),goldfish_acpi::ACPI_BASE);
+        for extra in [
+            b"androidboot.hardware.gltransport = \"virtio-gpu-pipe\"\n".as_slice(),
+            b"androidboot.verifiedbootstate = \"orange\"\n",
+            b"androidboot.selinux = \"permissive\"\n",
+            b"androidboot.hardware = \"ranchu\"\n",
+        ] {
+            let bad=[text.as_slice(),extra].concat();
+            assert!(Layout::parse(&synthetic(),&wrap(&bad),g).is_err());
+        }
+    }
+
+    #[test]
     fn only_successful_exact_first_stage_mounts_count() {
         let metadata = "init: [libfs_mgr]__mount(source=/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata,target=/metadata,type=ext4)=0: Success";
         let system = "init: [libfs_mgr]__mount(source=/dev/block/dm-16,target=/system,type=ext4)=0";

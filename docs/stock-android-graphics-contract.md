@@ -138,3 +138,11 @@ EGL renderer connected. The independent gate still requires unchanged
 stock bytes, initial and second stage, actual encrypted data mount, GPU
 display-info completion, driver version negotiation and exact opengles
 selector — no PUID, graphics reply, rendered frame, or Home assertion.
+
+The [actual stock AOSP KVM run](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50950406732)
+passed this passive gate. Both `opengles` and `GLProcessPipe` were observed
+through the original Goldfish driver (version 4→2). GPU control and encrypted
+`/data` remained verified and stock image hash unchanged. Zero graphics reply
+bytes were sent. SurfaceFlinger still received SIGABRT and no Android frame
+was observed. The subsequent Rust protocol work must use the real wire
+semantics; no synthetic EGL version/config or capability claims.

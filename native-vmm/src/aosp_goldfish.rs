@@ -67,12 +67,14 @@ impl StockRequests {
             let mut bytes=[0;32];
             let received=device.take_guest_input(key,&mut bytes)?;
             let status=entry.selector.inspect(&bytes[..received]);
+            let mut report_closure=false;
             match status {
                 SelectorStatus::More=>continue,
                 SelectorStatus::Opengles if negotiated=>{
                     if !self.opengles {
                         eprintln!("AOSP Goldfish guest request: opengles (transport only; no reply)");
                         self.opengles=true;
+                        report_closure=true;
                     }
                 }
                 SelectorStatus::GlProcess if negotiated=>{
@@ -89,6 +91,9 @@ impl StockRequests {
             // stream byte. Unsupported selectors and subsequent payloads are
             // never logged, parsed as commands, or sent anywhere.
             device.host_close(key)?;
+            if report_closure {
+                eprintln!("AOSP Goldfish pipe closure: opengles (transport CLOSED; zero reply bytes)");
+            }
             self.channels.remove(&key.guest_id());
         }
         Ok(())
@@ -98,6 +103,65 @@ impl StockRequests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    struct Ram(Vec<u8>);
+    impl super::super::goldfish_pipe::GuestMemory for Ram {
+        fn contains(&self,p:u64,n:usize)->bool {p.checked_add(n as u64).is_some_and(|e|e<=self.0.len() as u64)}
+        fn read(&self,p:u64,out:&mut[u8])->io::Result<()>{
+            out.copy_from_slice(&self.0[p as usize..p as usize+out.len()]);
+            Ok(())
+        }
+        fn write(&mut self,p:u64,bytes:&[u8])->io::Result<()>{
+            self.0[p as usize..p as usize+bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn command(device:&mut Device,ram:&mut Ram,cmd:i32)->i32 {
+        ram.0[0x2000..0x2004].copy_from_slice(&cmd.to_le_bytes());
+        ram.0[0x2008..0x200c].copy_from_slice(&(-1i32).to_le_bytes());
+        device.access(ram,0,true,&mut 0u32.to_le_bytes()).unwrap();
+        i32::from_le_bytes(ram.0[0x2008..0x200c].try_into().unwrap())
+    }
+
+    fn write_device(device:&mut Device,ram:&mut Ram,bytes:&[u8])->i32 {
+        ram.0[0x4000..0x4000+bytes.len()].copy_from_slice(bytes);
+        ram.0[0x2010..0x2014].copy_from_slice(&1u32.to_le_bytes());
+        ram.0[0x2018..0x2020].copy_from_slice(&0x4000u64.to_le_bytes());
+        ram.0[0x2a98..0x2a9c].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        command(device,ram,4)
+    }
+
+    #[test]
+    fn observer_only_counts_real_device_input_and_queues_no_service_reply() {
+        let mut device=Device::default();
+        let mut ram=Ram(vec![0;0x9000]);
+        let mut stock=StockRequests::default();
+        for (reg,value) in [(0x24,4u32),(8,0x1010),(12,64),(24,0x1000)] {
+            device.access(&mut ram,reg,true,&mut value.to_le_bytes()).unwrap();
+        }
+        ram.0[0x1000..0x1008].copy_from_slice(&0x2000u64.to_le_bytes());
+        ram.0[0x1008..0x100c].copy_from_slice(&336u32.to_le_bytes());
+        assert_eq!(command(&mut device,&mut ram,1),0);
+        assert_eq!(write_device(&mut device,&mut ram,b"pipe:camera\0"),12);
+        stock.receive(&mut device,true).unwrap();
+        assert_eq!(stock.refused_channels(),1);
+        assert!(!stock.opengles_seen() && device.channels().next().is_none());
+        assert_eq!(command(&mut device,&mut ram,2),0);
+        assert_eq!(command(&mut device,&mut ram,1),0);
+        let key=device.channels().next().unwrap();
+        assert_eq!(write_device(&mut device,&mut ram,&OPENGLES[..7]),7);
+        stock.receive(&mut device,true).unwrap();
+        assert!(!stock.opengles_seen());
+        assert_eq!(command(&mut device,&mut ram,6),-2);
+        assert_eq!(write_device(&mut device,&mut ram,&OPENGLES[7..]),7);
+        stock.receive(&mut device,true).unwrap();
+        assert!(stock.opengles_seen() && device.irq_asserted());
+        assert_eq!(device.progress(key).unwrap().bytes_read,0);
+        assert_eq!(command(&mut device,&mut ram,6),-4);
+        assert_eq!(&ram.0[0x4000..0x4007],&OPENGLES[7..]);
+    }
 
     #[test]
     fn only_exact_first_nul_terminated_selector_counts() {
