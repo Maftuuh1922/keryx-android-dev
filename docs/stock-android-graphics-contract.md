@@ -403,3 +403,13 @@ status (2062), and raw readback (2140). The fixture also tracks limited
 GL error state, enforces context-local framebuffer and texture lifetimes,
 and reports only the actual bounded texture limit on its supported
 integer query; unimplemented queries do not advertise success.
+
+The [three-case hosted KVM FBO matrix](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50960512599)
+passed. Each authentic Linux Goldfish guest verified one incomplete and
+one complete framebuffer, then executed two source framebuffer clears.
+All 16 rendered source bytes and all 192 sampled output bytes were read
+by the guest; there were zero uploaded source pixel bytes. A/B matched
+their independent oracles and the altered one-byte expectation was
+rejected only after authentic render/readback, with exit status 1.
+This proves a real render-to-texture path and not stock EGL initialization
+or Android Home.

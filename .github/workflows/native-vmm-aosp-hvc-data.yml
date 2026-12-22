@@ -7,6 +7,18 @@ on:
     paths:
       - ".github/workflows/native-vmm-aosp-hvc-data.yml"
       - "tests/verify-aosp-data-evidence.py"
+      - "tests/make-aosp-data-scratch.py"
+      - "tests/extract-aosp-init-fixture.py"
+      - "tests/extract-aosp-pci-fixture.py"
+      - "tests/aosp-stock-bootconfig.py"
+      - "native-vmm/src/linux_boot.rs"
+      - "native-vmm/src/linux_kvm.rs"
+      - "native-vmm/src/virtio*.rs"
+      - "native-vmm/src/scratch_disk.rs"
+      - "native-vmm/src/main.rs"
+      - "native-vmm/Cargo.toml"
+      - "native-vmm/Cargo.lock"
+      - "render-rust/**"
       - "native-vmm/src/virtio_console.rs"
       - "native-vmm/src/aosp_hvc_log.rs"
 

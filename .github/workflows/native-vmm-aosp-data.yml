@@ -1,20 +1,9 @@
-name: Native Rust VMM stock AOSP userdata evidence
+name: Native Rust VMM stock AOSP COM1 userdata diagnostic
 
 on:
+  # COM1 does not reliably carry vold's exact successful mount receipt.
+  # Keep the diagnostic available; the automatic HVC1 gate checks the same mount.
   workflow_dispatch:
-  push:
-    branches: [native-vmm]
-    paths:
-      - ".github/workflows/native-vmm-aosp-data.yml"
-      - "tests/make-aosp-data-scratch.py"
-      - "tests/verify-aosp-data-evidence.py"
-      - "tests/extract-aosp-init-fixture.py"
-      - "tests/extract-aosp-pci-fixture.py"
-      - "tests/aosp-stock-bootconfig.py"
-      - "native-vmm/src/linux_boot.rs"
-      - "native-vmm/src/linux_kvm.rs"
-      - "native-vmm/src/virtio*.rs"
-      - "native-vmm/src/scratch_disk.rs"
 
 permissions:
   contents: read
