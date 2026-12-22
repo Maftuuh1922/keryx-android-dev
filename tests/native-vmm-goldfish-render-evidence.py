@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Verify actual Linux/KVM Goldfish RGBA reads, including a one-byte holdout."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+
+MAX_LOG = 4 * 1024 * 1024
+NEGOTIATION = "Goldfish renderer driver evidence: driver 4 -> device 2"
+DRIVER = "Goldfish fixture PIO: GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe"
+HOST = "Goldfish renderer evidence: live PUID, 2 clears, 1 flush, 60 actual RGBA bytes read"
+GUEST = "Goldfish renderer guest receipt: NATIVE_GOLDFISH_RENDER_{}=1"
+PASS = "GOLDFISH_RENDER_SMOKE=PASS"
+HOLDOUT = (
+    "android-agent-native-vmm: Goldfish renderer holdout reached guest, "
+    "but expected pixels differ"
+)
+ROLES = {"pattern-a": "A", "pattern-b": "B", "holdout": "HOLDOUT"}
+
+
+def inspect(lines, status, role):
+    suffix = ROLES[role]
+    receipt = GUEST.format(suffix)
+    terminal = HOLDOUT if role == "holdout" else PASS
+    expected = (NEGOTIATION, DRIVER, HOST, receipt, terminal)
+    seen = {marker: [] for marker in expected}
+    forbidden = {GUEST.format(other) for other in ROLES.values() if other != suffix}
+    forbidden.add(PASS if role == "holdout" else HOLDOUT)
+    wrong_result = False
+    for index, line in enumerate(lines):
+        if line in seen:
+            seen[line].append(index)
+        if line in forbidden:
+            wrong_result = True
+    missing_or_repeated = [marker for marker in expected if len(seen[marker]) != 1]
+    order_correct = not missing_or_repeated and all(
+        seen[earlier][0] < seen[later][0] for earlier, later in zip(expected, expected[1:])
+    )
+    expected_status = 1 if role == "holdout" else 0
+    verified = status == expected_status and order_correct and not wrong_result
+    return {
+        "verified": verified,
+        "scope": "Linux matched Goldfish driver, native Rust offscreen fixture; not Android",
+        "expected_process_exit": expected_status,
+        "observed_process_exit": status,
+        "missing_or_repeated_markers": missing_or_repeated,
+        "contradictory_result_marker_seen": wrong_result,
+        "evidence_order_verified": order_correct,
+        "driver_negotiated_4_to_2": len(seen[NEGOTIATION]) == 1,
+        "driver_bound": len(seen[DRIVER]) == 1,
+        "host_observed_clear_commands": 2 if len(seen[HOST]) == 1 else None,
+        "host_observed_flush_commands": 1 if len(seen[HOST]) == 1 else None,
+        "host_observed_guest_read_rgba_bytes": 60 if len(seen[HOST]) == 1 else None,
+        "guest_pixel_comparison_receipt": receipt if len(seen[receipt]) == 1 else None,
+        "terminal": terminal if len(seen[terminal]) == 1 else None,
+    }
+
+
+def read_complete(path):
+    with path.open("rb") as source:
+        data = source.read(MAX_LOG + 1)
+    if len(data) > MAX_LOG:
+        raise ValueError("guest log exceeds the 4 MiB bound")
+    complete = data[:data.rfind(b"\n") + 1]
+    return (
+        line.removesuffix(b"\r").decode("utf-8", errors="replace")
+        for line in complete.split(b"\n")
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for role in ROLES:
+        parser.add_argument(f"--{role}", type=Path, required=True)
+        parser.add_argument(f"--{role}-status", type=int, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    report = {}
+    for role in ROLES:
+        name = role.replace("-", "_")
+        status = getattr(args, f"{name}_status")
+        try:
+            report[role] = inspect(read_complete(getattr(args, name)), status, role)
+        except (OSError, ValueError):
+            report[role] = {
+                "verified": False,
+                "observed_process_exit": status,
+                "failure": "Log missing, unreadable, or over the 4 MiB bound",
+            }
+    verified = all(result["verified"] for result in report.values())
+    try:
+        with args.output.open("x", encoding="utf-8") as output:
+            json.dump({"verified": verified, "cases": report}, output, indent=2)
+            output.write("\n")
+    except OSError:
+        print("Goldfish renderer verifier: could not create the typed report", file=sys.stderr)
+        return 1
+    return 0 if verified else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

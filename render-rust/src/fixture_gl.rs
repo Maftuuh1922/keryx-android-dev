@@ -1,0 +1,415 @@
+//! Linux-fixture CPU rendering behind selected, real Gfxstream packet shapes.
+//! It is not device EGL, a GLES implementation, or a stock Android backend.
+//! Config 0 is only the fixture's declared RGBA8 offscreen profile. It is not
+//! advertised by the stock host configuration query, which remains unsupported.
+//! Packet reference: https://github.com/google/gfxstream/tree/main/guest
+use crate::{bootstrap, wire, invalid};
+use std::{collections::BTreeMap, io::{self, Result}};
+
+pub use bootstrap::{OwnerId, PipeId};
+const PROCESS: &[u8]=b"pipe:GLProcessPipe\0";
+const RENDER: &[u8]=b"pipe:opengles\0";
+const MAX_SIDE:usize=64;
+const MAX_RESOURCES:usize=4;
+const MAX_COMMANDS:usize=256;
+const MAX_REPLY:usize=65536;
+const RGBA:u32=0x1908;
+const RGBA8:u32=0x8058;
+const UNSIGNED_BYTE:u32=0x1401;
+const COLOR_BUFFER_BIT:u32=0x4000;
+const SCISSOR_TEST:u32=0x0c11;
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct Progress {
+    pub clears:u32,
+    pub flushes:u32,
+    pub readbacks:u32,
+}
+
+struct Image { w:usize, h:usize, pixels:Vec<u8> }
+impl Image {
+    fn new(w:u32,h:u32)->Result<Self> {
+        let (w,h)=(w as usize,h as usize);
+        if !(1..=MAX_SIDE).contains(&w)||!(1..=MAX_SIDE).contains(&h) {
+            return Err(invalid("fixture surface dimensions out of range"));
+        }
+        Ok(Self {w,h,pixels:vec![0;4*w*h]})
+    }
+    fn shape(&self)->(usize,usize) {(self.w,self.h)}
+    fn color_clear(&mut self,color:[u8;4],rect:Option<[i32;4]>)->bool {
+        let [x,y,w,h]=rect.unwrap_or([0,0,self.w as i32,self.h as i32]);
+        let (x,y,w,h)=(i64::from(x),i64::from(y),i64::from(w),i64::from(h));
+        let left=x.clamp(0,self.w as i64) as usize;
+        let right=(x+w).clamp(0,self.w as i64) as usize;
+        let bottom=y.clamp(0,self.h as i64) as usize;
+        let top=(y+h).clamp(0,self.h as i64) as usize;
+        if left>=right||bottom>=top {return false;}
+        // Storage and the protocol both count rows upward from bottom-left.
+        for row in bottom..top {
+            let base=row*self.w;
+            for pixel in self.pixels[4*(base+left)..4*(base+right)].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+        true
+    }
+    fn read(&self, x:u32,y:u32,w:u32,h:u32, declared:u32)->Result<Vec<u8>> {
+        let (x,y,w,h)=(x as usize,y as usize,w as usize,h as usize);
+        let end_x=x.checked_add(w).filter(|&end|w>0&&end<=self.w).ok_or_else(||invalid("fixture read x extent"))?;
+        let end_y=y.checked_add(h).filter(|&end|h>0&&end<=self.h).ok_or_else(||invalid("fixture read y extent"))?;
+        let size=w*h*4;
+        if size!=declared as usize {return Err(invalid("fixture readback packed byte count mismatch"));}
+        let mut out=Vec::with_capacity(size);
+        for row in y..end_y {
+            let base=row*self.w;
+            out.extend_from_slice(&self.pixels[4*(base+x)..4*(base+end_x)]);
+        }
+        Ok(out)
+    }
+}
+#[derive(Default)]
+struct Context {
+    color:[u8;4],
+    scissor:bool,
+    box_px:Option<[i32;4]>,
+}
+struct Surface { image:Image, attached:Option<u32>, dirty:bool }
+struct ColorBuffer { image:Image, ready:bool }
+#[derive(Default)]
+struct Cpu {
+    next:u32,
+    contexts:BTreeMap<u32,Context>,
+    surfaces:BTreeMap<u32,Surface>,
+    buffers:BTreeMap<u32,ColorBuffer>,
+    current:Option<[u32;3]>,
+    progress:Progress,
+}
+fn word(p:&[u8],i:usize)->u32 {u32::from_le_bytes(p[4*i..4*i+4].try_into().unwrap())}
+fn scalar(n:u32)->Vec<u8>{n.to_le_bytes().to_vec()}
+impl Cpu {
+    fn handle(&mut self)->Result<u32>{
+        self.next=self.next.checked_add(1).ok_or_else(||invalid("fixture handle overflow"))?;
+        Ok(self.next)
+    }
+    fn binding(&self)->Result<[u32;3]>{self.current.ok_or_else(||invalid("fixture has no bound context"))}
+    fn state(&mut self)->Result<&mut Context>{
+        let id=self.binding()?[0];
+        self.contexts.get_mut(&id).ok_or_else(||invalid("missing fixture context"))
+    }
+    fn execute(&mut self,op:u32,p:&[u8])->Result<Vec<u8>> {
+        let at=|i|word(p,i);
+        match op {
+            10008 if at(0)==0&&at(1)==0&&at(2)==2&&self.contexts.len()<MAX_RESOURCES=>{
+                let id=self.handle()?;
+                self.contexts.insert(id,Context::default());
+                return Ok(scalar(id));
+            }
+            10010 if at(0)==0&&self.surfaces.len()<MAX_RESOURCES=>{
+                let image=Image::new(at(1),at(2))?;
+                let id=self.handle()?;
+                self.surfaces.insert(id,Surface {image,attached:None,dirty:false});
+                return Ok(scalar(id));
+            }
+            10012 if matches!(at(2),RGBA|RGBA8)&&self.buffers.len()<MAX_RESOURCES=>{
+                let image=Image::new(at(0),at(1))?;
+                let id=self.handle()?;
+                self.buffers.insert(id,ColorBuffer {image,ready:false});
+                return Ok(scalar(id));
+            }
+            10015=>{
+                let (surface,id)=(at(0),at(1));
+                let buffer=self.buffers.get(&id).ok_or_else(||invalid("unknown fixture color buffer"))?;
+                if self.surfaces.iter().any(|(&other,s)|other!=surface&&s.attached==Some(id)) {
+                    return Err(invalid("fixture color buffer already attached elsewhere"));
+                }
+                let target=self.surfaces.get_mut(&surface).ok_or_else(||invalid("unknown fixture surface"))?;
+                if target.image.shape()!=buffer.image.shape(){return Err(invalid("fixture attachment shape mismatch"));}
+                target.attached=Some(id);
+            }
+            10017=>{
+                let [context,draw,read]=[at(0),at(1),at(2)];
+                if [context,draw,read]==[0;3] {self.current=None;}
+                else {
+                    if !self.contexts.contains_key(&context)||!self.surfaces.contains_key(&draw)||!self.surfaces.contains_key(&read) {
+                        return Err(invalid("fixture bind has stale resources"));
+                    }
+                    self.current=Some([context,draw,read]);
+                }
+                return Ok(scalar(1));
+            }
+            2064=>{
+                let mut color=[0;4];
+                for (i,slot) in color.iter_mut().enumerate(){
+                    let value=f32::from_bits(at(i));
+                    if !value.is_finite(){return Err(invalid("fixture clear color must be finite"));}
+                    *slot=(255.0*value.clamp(0.0,1.0)).round() as u8;
+                }
+                self.state()?.color=color;
+            }
+            2086|2090 if at(0)==SCISSOR_TEST=>self.state()?.scissor=op==2090,
+            2144=>{
+                let r=[at(0) as i32,at(1) as i32,at(2) as i32,at(3) as i32];
+                if r[2]<0||r[3]<0{return Err(invalid("negative fixture scissor extent"));}
+                self.state()?.box_px=Some(r);
+            }
+            2063 if at(0)==COLOR_BUFFER_BIT=>{
+                let [context,draw,_]=self.binding()?;
+                let state=self.contexts.get(&context).ok_or_else(||invalid("missing fixture context"))?;
+                let target=self.surfaces.get_mut(&draw).ok_or_else(||invalid("missing fixture draw surface"))?;
+                if target.image.color_clear(state.color,if state.scissor {state.box_px} else {None}){
+                    target.dirty=true;
+                    self.progress.clears+=1;
+                }
+            }
+            10016=>{
+                let draw=at(0);
+                if self.binding()?[1]!=draw {return Err(invalid("flush requires the current draw surface"));}
+                let target=self.surfaces.get_mut(&draw).ok_or_else(||invalid("missing fixture draw surface"))?;
+                if !target.dirty {return Err(invalid("fixture flush has no new rendered pixels"));}
+                let buffer=target.attached.and_then(|id|self.buffers.get_mut(&id)).ok_or_else(||invalid("fixture flush has no attached color buffer"))?;
+                buffer.image.pixels.copy_from_slice(&target.image.pixels);
+                buffer.ready=true;
+                target.dirty=false;
+                self.progress.flushes+=1;
+                return Ok(scalar(0));
+            }
+            10023 if at(5)==RGBA&&at(6)==UNSIGNED_BYTE=>{
+                let buffer=self.buffers.get(&at(0)).filter(|b|b.ready).ok_or_else(||invalid("fixture read needs genuinely flushed pixels"))?;
+                let bytes=buffer.image.read(at(1),at(2),at(3),at(4),at(7))?;
+                self.progress.readbacks+=1;
+                return Ok(bytes);
+            }
+            10009=>{
+                let id=at(0);
+                if self.current.is_some_and(|bind|bind[0]==id)||self.contexts.remove(&id).is_none(){
+                    return Err(invalid("unknown or still current fixture context"));
+                }
+            }
+            10011=>{
+                let id=at(0);
+                if self.current.is_some_and(|bind|bind[1]==id||bind[2]==id)||self.surfaces.remove(&id).is_none(){
+                    return Err(invalid("unknown or still bound fixture surface"));
+                }
+            }
+            10014=>{
+                let id=at(0);
+                if self.surfaces.values().any(|s|s.attached==Some(id))||self.buffers.remove(&id).is_none(){
+                    return Err(invalid("unknown or still attached fixture color buffer"));
+                }
+            }
+            _=>return Err(invalid("unsupported fixture operation, enum, or resource count")),
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Clone,Copy)]
+enum Stage { Name, Process, Flags(u8), Render }
+
+struct Channel {
+    owner:OwnerId,
+    stage:Stage,
+    buf:[u8;40],
+    used:usize,
+    packet_len:usize,
+    ops:usize,
+    scope:Option<u64>,
+    cpu:Cpu,
+}
+
+pub struct Session {
+    bootstrap:bootstrap::Session,
+    channels:BTreeMap<PipeId,Channel>,
+}
+impl Default for Session {
+    fn default()->Self {Self::new()}
+}
+impl Session {
+    pub fn new()->Self{
+        Self {bootstrap:bootstrap::Session::with_mode(bootstrap::BootstrapMode::ControlDiagnostics),channels:BTreeMap::new()}
+    }
+    pub fn create_owner(&mut self)->Result<OwnerId>{self.bootstrap.create_owner().map_err(wire_fault)}
+    pub fn open_pipe(&mut self,owner:OwnerId)->Result<PipeId>{
+        let id=self.bootstrap.open_pipe(owner).map_err(wire_fault)?;
+        self.channels.insert(id,Channel {owner,stage:Stage::Name,buf:[0;40],used:0,packet_len:0,ops:0,scope:None,cpu:Cpu::default()});
+        Ok(id)
+    }
+    pub fn close_owner(&mut self,owner:OwnerId)->bool{
+        self.channels.retain(|_,p|p.owner!=owner);
+        self.bootstrap.close_owner(owner)
+    }
+    pub fn close_pipe(&mut self,id:PipeId)->bool{
+        self.channels.remove(&id);
+        self.bootstrap.close_pipe(id)
+    }
+    pub fn bound_puid(&self,id:PipeId)->Option<u64>{self.bootstrap.bound_puid(id)}
+    pub fn diagnostics(&self,id:PipeId)->Option<Progress>{self.channels.get(&id).map(|c|c.cpu.progress)}
+
+    pub fn feed(&mut self,id:PipeId,bytes:&[u8])->Result<Vec<u8>>{
+        let mut c=self.channels.remove(&id).ok_or_else(||invalid("fixture pipe is closed"))?;
+        let result=self.consume(id,&mut c,bytes);
+        if result.is_ok(){self.channels.insert(id,c);}
+        else{self.bootstrap.close_pipe(id);}
+        result
+    }
+    fn consume(&mut self,id:PipeId,c:&mut Channel,bytes:&[u8])->Result<Vec<u8>>{
+        if bytes.len()>wire::MAX_INPUT_CHUNK{return Err(invalid("fixture input over budget"));}
+        let mut result=Vec::new();
+        for &b in bytes {
+            let out=match c.stage {
+                Stage::Name=>{
+                    c.buf[c.used]=b;c.used+=1;
+                    let prefix=&c.buf[..c.used];
+                    if prefix==PROCESS {c.stage=Stage::Process;c.used=0;}
+                    else if prefix==RENDER {c.stage=Stage::Flags(0);c.used=0;}
+                    else if !PROCESS.starts_with(prefix)&&!RENDER.starts_with(prefix){return Err(invalid("unknown fixture service"));}
+                    self.bootstrap.feed(id,&[b]).map_err(wire_fault)?
+                }
+                Stage::Process=>self.bootstrap.feed(id,&[b]).map_err(wire_fault)?,
+                Stage::Flags(seen)=>{
+                    let out=self.bootstrap.feed(id,&[b]).map_err(wire_fault)?;
+                    c.stage=if seen==3 {Stage::Render} else {Stage::Flags(seen+1)};
+                    out
+                }
+                Stage::Render=>{
+                    if self.bootstrap.bound_puid(id)!=c.scope&&c.scope.is_some(){
+                        return Err(invalid("fixture process lease is no longer live"));
+                    }
+                    c.buf[c.used]=b;c.used+=1;
+                    if c.used==8 {
+                        let op=word(&c.buf,0);
+                        c.packet_len=match op {
+                            10000=>8, 10033|10069|10015=>16,
+                            10008|10010|10012|10017=>20,
+                            10009|10011|10014|10016|2063|2086|2090=>12,
+                            2064|2144=>24, 10023=>40,
+                            _=>return Err(invalid("unknown fixture opcode; no pixel upload or EGL support")),
+                        };
+                        if word(&c.buf,1) as usize!=c.packet_len{return Err(invalid("invalid fixture packet length"));}
+                    }
+                    if c.used<8||c.used!=c.packet_len {continue;}
+                    if c.ops==MAX_COMMANDS{return Err(invalid("fixture opcode budget exhausted"));}
+                    c.ops+=1;
+                    let op=word(&c.buf,0);
+                    let packet=&c.buf[..c.used];
+                    let out=if matches!(op,10000|10033|10069) {
+                        let out=self.bootstrap.feed(id,packet).map_err(wire_fault)?;
+                        if op==10033 {c.scope=self.bootstrap.bound_puid(id);}
+                        out
+                    }else{
+                        if c.scope.is_none(){return Err(invalid("fixture render resource requires a live process binding"));}
+                        c.cpu.execute(op,&packet[8..])?
+                    };
+                    c.used=0;
+                    out
+                }
+            };
+            if result.len()+out.len()>MAX_REPLY{return Err(invalid("fixture reply budget exhausted"));}
+            result.extend_from_slice(&out);
+        }
+        Ok(result)
+    }
+}
+fn wire_fault(f:bootstrap::Fault)->io::Error{
+    io::Error::new(io::ErrorKind::InvalidData,format!("fixture bootstrap: {f}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(op:u32,args:&[u32])->Vec<u8> {
+        let mut v=op.to_le_bytes().to_vec();
+        v.extend_from_slice(&((8+args.len()*4) as u32).to_le_bytes());
+        for arg in args {v.extend_from_slice(&arg.to_le_bytes());}
+        v
+    }
+    fn command(s:&mut Session, id:PipeId, op:u32, args:&[u32])->Vec<u8> {
+        s.feed(id,&frame(op,args)).unwrap()
+    }
+    fn val(v:Vec<u8>)->u32 {u32::from_le_bytes(v.try_into().unwrap())}
+
+    fn open(s:&mut Session)->(PipeId,PipeId) {
+        let owner=s.create_owner().unwrap();
+        let process=s.open_pipe(owner).unwrap();
+        let mut answer=Vec::new();
+        for &byte in b"pipe:GLProcessPipe\0\x64\0\0\0" {
+            answer.extend(s.feed(process,&[byte]).unwrap());
+        }
+        assert_eq!(answer.len(),8);
+        let render=s.open_pipe(owner).unwrap();
+        for &byte in b"pipe:opengles\0\0\0\0\0" {
+            assert_eq!(s.feed(render,&[byte]).unwrap(),[]);
+        }
+        assert_eq!(s.feed(render,&[frame(10033,&[])[..4].to_vec(),16u32.to_le_bytes().to_vec(),answer].concat()).unwrap(),[]);
+        assert!(s.bound_puid(render).is_some());
+        (process,render)
+    }
+
+    fn setup(s:&mut Session,pipe:PipeId)->[u32;3] {
+        let context=val(command(s,pipe,10008,&[0,0,2]));
+        let surface=val(command(s,pipe,10010,&[0,5,3]));
+        let color=val(command(s,pipe,10012,&[5,3,0x1908]));
+        assert_ne!(context,surface);
+        assert_ne!(surface,color);
+        assert_eq!(command(s,pipe,10015,&[surface,color]),[]);
+        assert_eq!(val(command(s,pipe,10017,&[context,surface,surface])),1);
+        [context,surface,color]
+    }
+
+    #[test]
+    fn actual_cpu_pixels_follow_two_independent_lower_left_scenes() {
+        for scene in 0..2 {
+            let mut session=Session::new();
+            let (process,render)=open(&mut session);
+            let [context,surface,buffer]=setup(&mut session,render);
+            let one=1f32.to_bits();
+            let (bg,fg,rect)=if scene==0 {
+                ([one,0,0,one],[0,one,0,one],[1,0,3,2])
+            } else {([0,0,one,one],[one,one,one,one],[3,1,2,2])};
+            let draw=[
+                frame(2086,&[0x0c11]),frame(2064,&bg),frame(2063,&[0x4000]),
+                frame(2090,&[0x0c11]),frame(2144,&rect),frame(2064,&fg),frame(2063,&[0x4000]),
+                frame(10016,&[surface]),frame(10023,&[buffer,0,0,5,3,0x1908,0x1401,60]),
+            ].concat();
+            let mut reply=Vec::new();
+            for part in draw.chunks(3) {reply.extend(session.feed(render,part).unwrap());}
+            assert_eq!(&reply[..4], &[0;4]);
+            assert_eq!(reply.len(),64);
+            let expected:Vec<_>=(0..3).flat_map(|y|(0..5).flat_map(move|x|{
+                if scene==0 {
+                    if (1..4).contains(&x)&&y<2 {[0,255,0,255]} else {[255,0,0,255]}
+                }else if x>=3&&y>=1 {[255,255,255,255]} else {[0,0,255,255]}
+            })).collect();
+            assert_eq!(&reply[4..],expected.as_slice());
+            assert_eq!(session.diagnostics(render),Some(Progress {clears:2,flushes:1,readbacks:1}));
+            assert_eq!(val(command(&mut session,render,10017,&[0;3])),1);
+            for (op,id) in [(10009,context),(10011,surface),(10014,buffer)] {
+                assert!(command(&mut session,render,op,&[id]).is_empty());
+            }
+            assert_eq!(session.diagnostics(render),Some(Progress {clears:2,flushes:1,readbacks:1}));
+            assert!(session.close_pipe(process));
+            assert!(session.feed(render,&frame(10008,&[0,0,2])).is_err());
+        }
+    }
+
+    #[test]
+    fn no_stale_readbacks_or_pixel_uploads_and_strict_byte_counts() {
+        let mut session=Session::new();
+        let (_,pipe)=open(&mut session);
+        let [_,_,buffer]=setup(&mut session,pipe);
+        assert!(session.feed(pipe,&frame(10023,&[buffer,0,0,5,3,RGBA,UNSIGNED_BYTE,60])).is_err());
+        assert!(session.diagnostics(pipe).is_none());
+
+        let (_,pipe)=open(&mut session);
+        let [_,surface,buffer]=setup(&mut session,pipe);
+        command(&mut session,pipe,2064,&[0,0,0,1f32.to_bits()]);
+        command(&mut session,pipe,2063,&[COLOR_BUFFER_BIT]);
+        command(&mut session,pipe,10016,&[surface]);
+        assert!(session.feed(pipe,&frame(10023,&[buffer,0,0,5,3,RGBA,UNSIGNED_BYTE,64])).is_err());
+
+        let (_,pipe)=open(&mut session);
+        assert!(session.feed(pipe,&frame(10024,&[])).is_err());
+        assert!(session.diagnostics(pipe).is_none());
+    }
+}

@@ -221,3 +221,25 @@ expected RGBA pixels, with distinct read/draw targets and an independent
 holdout. It must not advertise stock EGL support until the implementation
 actually has usable EGL configs, context/surface lifecycle, shader/draw
 operations and buffer/fence integration.
+
+### Positive Linux guest-driven RGBA fixture (isolated)
+
+The opt-in `goldfish-render-smoke` path exercises the existing authenticated
+Goldfish driver with a narrowly scoped first-party Rust CPU backend. It
+uses actual RenderControl context/surface/color-buffer allocation and binding
+(10008, 10010, 10012, 10015, 10017), GLES2 clear and scissor commands
+(2063, 2064, 2086, 2090, 2144), flush (10016) and raw RGBA8 readback
+(10023). The command layouts are defined in the
+[upstream generated RenderControl opcodes](https://github.com/google/gfxstream/blob/main/guest/renderControl_enc/renderControl_opcodes.h)
+and the [GLES 2.0 specification](https://registry.khronos.org/OpenGL/specs/es/2.0/es_full_spec_2.0.pdf).
+The renderer accepts only this bounded fixture subset. It does not expose
+a successful EGL display or configuration to the stock Android guest.
+
+The Linux fixture drives two clear/scissor patterns across independent
+5×3 offscreen surfaces. A third fresh boot drives pattern A but deliberately
+expects one different color-channel byte. The host independently checks
+the real 60-byte RGBA response, live process registration and completed
+guest DMA read, and the guest checks every byte before its exact PIO
+receipt. No expected pixels are uploaded; the holdout changes only the
+guest's expectation, not the actual rendered output. Stock boot paths
+and prior negative EGL diagnostic gates are unchanged.

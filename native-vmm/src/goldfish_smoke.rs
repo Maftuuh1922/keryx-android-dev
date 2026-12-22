@@ -2,6 +2,8 @@
 use super::{aosp_goldfish, goldfish_acpi, goldfish_pipe, LOW_BOUNDARY};
 use super::super::{at, invalid, with_input, File, Mapping, Result, DEBUG_PORT};
 use super::{IrqLine, KVM_IRQ_LINE};
+use keryx_render_rust::{bootstrap::{OwnerId, PipeId},fixture_gl};
+use std::collections::{BTreeMap,BTreeSet};
 
 pub const MMIO: u32 = 0xd800_0000;
 pub const IRQ: u32 = 10;
@@ -10,6 +12,9 @@ const REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=1\n";
 const HOLDOUT_REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=0\n";
 const RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE=1";
 const HOLDOUT_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE_HOLDOUT=1";
+const RENDER_A:&[u8]=b"NATIVE_GOLDFISH_RENDER_A=1";
+const RENDER_B:&[u8]=b"NATIVE_GOLDFISH_RENDER_B=1";
+const RENDER_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_RENDER_HOLDOUT=1";
 const DRIVER_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_DRIVER=1";
 
 struct GuestRam<'a>(&'a mut Mapping);
@@ -40,6 +45,8 @@ pub fn handles_port(port:u16)->bool {
 pub struct Run {
     device: goldfish_pipe::Device,
     stock: Option<aosp_goldfish::StockRequests>,
+    renderer: Option<RenderFixture>,
+    render_receipt: Option<u8>,
     pm: goldfish_acpi::Pm1,
     holdout: bool,
     requested: usize,
@@ -59,11 +66,15 @@ impl Run {
     pub fn new(holdout: bool) -> Self {
         Self {
             device: goldfish_pipe::Device::default(),
-            stock: None,
+            stock: None,renderer:None,render_receipt:None,
             pm: goldfish_acpi::Pm1::default(),
             holdout, requested:0, sent:false, irq_level:false, irq_succeeded:false, negotiated:false,
             channel:None, proof:[0;32], proof_len:0, bad_line:false, receipt:None, driver_seen:false,
         }
+    }
+
+    pub fn render(pattern:u8)->Self {
+        Self {renderer:Some(RenderFixture::new(pattern)),..Self::new(false)}
     }
 
     pub fn stock() -> Self {
@@ -104,6 +115,9 @@ impl Run {
     pub fn mmio(&mut self, ram:&mut Mapping, off:usize, write:bool, data:&mut[u8])->Result<()> {
         self.device.access(&mut GuestRam(ram),off,write,data).map_err(|e|at("Goldfish pipe MMIO",e))?;
         if !write && off==goldfish_pipe::REG_VERSION && data==goldfish_pipe::DEVICE_VERSION.to_le_bytes() {
+            if self.renderer.is_some() && !self.negotiated {
+                eprintln!("Goldfish renderer driver evidence: driver 4 -> device 2");
+            }
             if self.stock.is_some() && !self.negotiated {
                 eprintln!("AOSP Goldfish driver evidence: driver 4 -> device 2");
             }
@@ -113,6 +127,7 @@ impl Run {
             if let Some(stock)=&mut self.stock {
                 stock.receive(&mut self.device,self.negotiated)?;
             }
+            if let Some(render)=&mut self.renderer {render.receive(&mut self.device,self.negotiated)?;}
         }
         Ok(())
     }
@@ -122,11 +137,16 @@ impl Run {
             let n=std::mem::take(&mut self.proof_len);
             if !std::mem::take(&mut self.bad_line) {
                 if &self.proof[..n]==DRIVER_RECEIPT {
-                    if self.driver_seen || self.receipt.is_some() {
+                    if self.driver_seen || self.receipt.is_some() || self.render_receipt.is_some() {
                         return Err(invalid("unexpected duplicate or late Goldfish driver receipt"));
                     }
                     self.driver_seen=true;
                     eprintln!("Goldfish fixture PIO: GOLDFISH_FIXTURE_DRIVER=GFSH0003/goldfish_pipe");
+                    return Ok(());
+                }
+                if self.renderer.is_some() {
+                    let pattern=match &self.proof[..n] {RENDER_A=>0,RENDER_B=>1,RENDER_HOLDOUT=>2,_=>return Ok(())};
+                    if self.render_receipt.replace(pattern).is_some() {return Err(invalid("duplicate Goldfish renderer guest receipt"));}
                     return Ok(());
                 }
                 let holdout=match &self.proof[..n] {
@@ -214,13 +234,25 @@ impl Run {
     pub fn observe(&mut self, vm:&File)->Result<bool> {
         // The stock path cannot call the only route that synthesizes test
         // responses; that route is specific to the independent Linux fixture.
-        let progress=if self.stock.is_none() {self.progress()?} else {None};
+        let progress=if self.stock.is_none() && self.renderer.is_none() {self.progress()?} else {None};
         let level=self.device.irq_asserted();
         if level!=self.irq_level {
             with_input(vm,KVM_IRQ_LINE,&IrqLine {irq:IRQ,level:u32::from(level)})
                 .map_err(|e|at("KVM_IRQ_LINE (Goldfish ACPI pipe)",e))?;
             self.irq_level=level;
             self.irq_succeeded|=level;
+        }
+        if let Some(render)=&self.renderer {
+            let Some(pattern)=self.render_receipt else {return Ok(false);};
+            if !self.driver_seen || !self.negotiated || !render.complete {
+                return Err(invalid("Goldfish renderer receipt preceded complete real pixel read"));
+            }
+            if pattern!=render.pattern {return Err(invalid("Goldfish renderer guest receipt differs from selected fixture"));}
+            eprintln!("Goldfish renderer evidence: live PUID, 2 clears, 1 flush, 60 actual RGBA bytes read");
+            let line=match pattern {0=>RENDER_A,1=>RENDER_B,_=>RENDER_HOLDOUT};
+            eprintln!("Goldfish renderer guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
+            if pattern==2 {return Err(invalid("Goldfish renderer holdout reached guest, but expected pixels differ"));}
+            return Ok(true);
         }
         let Some(holdout)=self.receipt else {return Ok(false);};
         if !self.evidence_complete(progress) {
@@ -237,6 +269,102 @@ impl Run {
             return Err(invalid("Goldfish pipe holdout reached guest, but the reply differs"));
         }
         Ok(true)
+    }
+}
+
+// Explicit isolated Linux-only renderer fixture. No stock boot reaches it.
+struct RendererPipe {
+    key:goldfish_pipe::ChannelKey,
+    pipe:PipeId,
+    written:u64,
+    process:Option<(u64,u64)>,
+    pixel_end:Option<(u64,u64)>, // guest read target and bound PUID
+}
+struct RenderFixture {
+    session:fixture_gl::Session,
+    owner:OwnerId,
+    pattern:u8,
+    channels:BTreeMap<u32,RendererPipe>,
+    complete:bool,
+}
+
+fn expected_scene(pattern:u8)->[u8;60] {
+    let mut bytes=[0;60];
+    for y in 0..3 {
+        for x in 0..5 {
+            let rgba=if pattern==1 {
+                if x>=3 && y>=1 {[255,255,255,255]} else {[0,0,255,255]}
+            } else if (1..=3).contains(&x) && y<=1 {[0,255,0,255]} else {[255,0,0,255]};
+            bytes[(y*5+x)*4..(y*5+x+1)*4].copy_from_slice(&rgba);
+        }
+    }
+    bytes
+}
+impl RenderFixture {
+    fn new(pattern:u8)->Self {
+        let mut session=fixture_gl::Session::new();
+        let owner=session.create_owner().expect("new isolated renderer owner");
+        Self {session,owner,pattern,channels:BTreeMap::new(),complete:false}
+    }
+    fn receive(&mut self,device:&mut goldfish_pipe::Device,negotiated:bool)->Result<()> {
+        let active:Vec<_>=device.channels().collect();
+        let detached:Vec<_>=self.channels.iter().filter_map(|(&id,c)|
+            (!active.contains(&c.key)).then_some(id)).collect();
+        for id in detached {
+            let c=self.channels.remove(&id).expect("detached channel");
+            self.session.close_pipe(c.pipe);
+        }
+        let registered:BTreeSet<_>=self.channels.values().filter_map(|c| {
+            let (id,end)=c.process?;
+            (device.progress(c.key)?.bytes_read>=end).then_some(id)
+        }).collect();
+        for key in active {
+            if !negotiated {device.host_close(key)?;continue;}
+            if !self.channels.contains_key(&key.guest_id()) {
+                if self.channels.len()>=2 {return Err(invalid("renderer fixture permits two local pipes"));}
+                let pipe=self.session.open_pipe(self.owner).map_err(|_|invalid("renderer fixture pipe allocation failed"))?;
+                self.channels.insert(key.guest_id(),RendererPipe{key,pipe,written:0,process:None,pixel_end:None});
+            }
+            let c=self.channels.get_mut(&key.guest_id()).expect("renderer fixture pipe");
+            let progress=device.progress(key).expect("active Goldfish progress");
+            if let Some((end,puid))=c.pixel_end {
+                if progress.bytes_read>=end && registered.contains(&puid) &&
+                    self.session.bound_puid(c.pipe)==Some(puid) {
+                    let d=self.session.diagnostics(c.pipe).ok_or_else(||invalid("renderer fixture diagnostics missing"))?;
+                    if d.clears==2 && d.flushes==1 && d.readbacks==1 {self.complete=true;}
+                }
+            }
+            // Feed actual guest stream input. Only a decoded real readback can
+            // set the pixel target; merely seeing an arbitrary 60-byte reply
+            // or a guest PIO receipt does not suffice.
+            let mut input=[0;4096];
+            for _ in 0..16 {
+                let n=device.take_guest_input(key,&mut input)?;
+                if n==0 {break;}
+                for &byte in &input[..n] {
+                    let before=self.session.diagnostics(c.pipe);
+                    let reply=self.session.feed(c.pipe,&[byte]).map_err(|_|invalid("renderer fixture wire rejected"))?;
+                    if reply.is_empty(){continue;}
+                    device.enqueue_guest_output(key,&reply)?;
+                    c.written=c.written.checked_add(reply.len() as u64).ok_or_else(||invalid("renderer reply counter overflow"))?;
+                    let after=self.session.diagnostics(c.pipe);
+                    if reply.len()==8 && c.process.is_none() && self.session.bound_puid(c.pipe).is_none() {
+                        c.process=Some((u64::from_le_bytes(reply.as_slice().try_into().expect("eight-byte PUID")),c.written));
+                    }
+                    if let (Some(old),Some(new))=(before,after) {
+                        if new.readbacks>old.readbacks {
+                            let puid=self.session.bound_puid(c.pipe).filter(|id|registered.contains(id)).ok_or_else(||invalid("renderer read lacked a consumed live PUID"))?;
+                            if c.pixel_end.is_some() || reply.as_slice()!=expected_scene(self.pattern) ||
+                                new.clears!=2 || new.flushes!=1 || new.readbacks!=1 {
+                                return Err(invalid("renderer fixture produced unexpected real pixels or operation counts"));
+                            }
+                            c.pixel_end=Some((c.written,puid));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -260,6 +388,22 @@ mod tests {
         })));
         for &byte in HOLDOUT_RECEIPT {run.accept(byte).unwrap();}
         assert!(run.accept(b'\n').is_err());
+    }
+
+    #[test]
+    fn render_receipt_alone_cannot_create_pixel_proof_and_holdout_uses_real_a() {
+        let mut run=Run::render(2);
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_DRIVER=1\n").unwrap();
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_RENDER_HOLDOUT=1\n").unwrap();
+        assert_eq!(run.render_receipt,Some(2));
+        assert!(!run.renderer.as_ref().unwrap().complete);
+        let a=expected_scene(0);
+        let b=expected_scene(1);
+        assert_eq!(a,expected_scene(2));
+        assert_ne!(a,b);
+        assert_eq!(&a[56..60],&[255,0,0,255]);
+        assert_eq!(&a[4..8],&[0,255,0,255]);
+        assert_eq!(&b[56..60],&[255,255,255,255]);
     }
 
     #[test]

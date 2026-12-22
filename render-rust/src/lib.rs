@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bootstrap;
+pub mod fixture_gl;
 pub mod session;
 pub mod service;
 pub mod wire;
