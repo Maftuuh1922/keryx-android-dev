@@ -140,6 +140,8 @@ impl StockRequests {
             if b.gles_mode{
                 let raster=b.session.raster_state_progress();
                 eprintln!("AOSP stock raster state diagnostic: depth-mask={} other-state={} boolean-queries={}",raster.depth_mask,raster.other_state,raster.boolean_queries);
+                let g=b.session.geometry_progress();
+                eprintln!("AOSP stock geometry diagnostic: gen-calls={} generated-names={} binds={} allocs={} subuploads={} upload-bytes={} attribs={} draws={}",g.gen_calls,g.generated_names,g.binds,g.allocs,g.subuploads,g.upload_bytes,g.attribs,g.draws);
             }
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }

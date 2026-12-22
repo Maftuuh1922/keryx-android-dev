@@ -92,6 +92,12 @@ jobs:
             cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
               stock_mesa_packed_state_trace_matches_direct_driver -- --ignored | tee "$state_log"
           grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_packed_state_trace_matches_direct_driver \.\.\. ok$' "$state_log"
+          # Real index/vertex data must affect visible pixels identically to a direct GLES driver.
+          buffer_log=$(mktemp "$RUNNER_TEMP/mesa-buffer.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
+              stock_mesa_indexed_buffers_match_direct_driver -- --ignored | tee "$buffer_log"
+          grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_indexed_buffers_match_direct_driver \.\.\. ok$' "$buffer_log"
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
           fixture=$(mktemp -d "$RUNNER_TEMP/aosp-visual.XXXXXXXX")
           printf 'AOSP_VISUAL_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"

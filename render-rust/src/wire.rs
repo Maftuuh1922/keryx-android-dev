@@ -24,6 +24,8 @@ const HEADER_SIZE: usize = 8;
 const MAX_ATTR_WORDS: usize = 32; // up to 16 explicit (name,value) pairs
 const MAX_CHOOSE:usize=24+4*(MAX_ATTR_WORDS+1);
 const MAX_REQUEST:usize=crate::gl_objects::MAX_PACKET;
+pub(crate) const MAX_BUFFER_INLINE:usize=1024*1024;
+const MAX_BUFFER_PACKET:usize=24+MAX_BUFFER_INLINE;
 const PROCESS_CONFIRM: [u8; 4] = 100u32.to_le_bytes();
 
 const GET_RENDERER_VERSION: u32 = 10000;
@@ -57,6 +59,12 @@ impl fmt::Debug for HostCommand{
 fn live_size(op:u32,n:usize)->Option<usize>{
     match op{
         1025=>Some(24),1069=>Some(12),1143=>Some(36),
+        // QPR2 buffer objects and checked VBO/EBO offset commands. Large
+        // packets are scoped to these two data commands only.
+        2051|2097=>Some(16),2107=>Some(20),2129=>Some(12),
+        2060|2061=>(24..=MAX_BUFFER_PACKET).contains(&n).then_some(n),
+        2076=>(n%4==0&&(16..=16+4*64).contains(&n)).then_some(n),
+        2250=>Some(29),2251=>Some(24),
         10008|10010|10012|10017=>Some(20),10015=>Some(16),10023=>Some(40),
         10009|10011|10014|10016|2063|2086|2090=>Some(12),
         2064|2144|2117=>Some(24),2108=>Some(8),2111=>Some(16),
@@ -146,6 +154,7 @@ enum Stage {
 
 pub struct Ingress {
     host_configs:bool,host_live:bool,colors:bool,last_header:Option<u32>,
+    buffer_budget:usize,
     stage: Stage,
     used: usize,
     // Small bootstrap records stay small. Oversized payloads allocate on the
@@ -170,13 +179,17 @@ impl Ingress {
             Entry::ConnectedRender => Stage::RenderFlags,
             Entry::ConnectedProcess => Stage::ProcessConfirm,
         };
-        Self { host_live:false,colors:false,last_header:None,host_configs:false,stage, used: 0, packet: vec![0;SELECTOR_MAX.max(HEADER_SIZE)] }
+        Self { host_live:false,colors:false,last_header:None,buffer_budget:MAX_BUFFER_PACKET,host_configs:false,stage, used: 0, packet: vec![0;SELECTOR_MAX.max(HEADER_SIZE)] }
     }
 
     pub(crate) fn host_configs(entry:Entry)->Self {Self{host_configs:true,..Self::new(entry)}}
 
     pub(crate) fn host_live(entry:Entry)->Self {Self{host_live:true,..Self::host_configs(entry)}}
     pub(crate) fn last_opcode(&self)->Option<u32>{self.last_header}
+    pub(crate) fn large_pending_bytes(&self)->usize{
+        match self.stage{Stage::Body{total,..} if total>MAX_REQUEST=>total,_=>0}
+    }
+    pub(crate) fn limit_buffer_packet_bytes(&mut self,n:usize){self.buffer_budget=n.min(MAX_BUFFER_PACKET);}
 
     /// Delivers completed, fully validated events in order. A later error
     /// closes the decoder permanently; earlier completed events remain delivered.
@@ -260,7 +273,9 @@ impl Ingress {
                     let opcode = self.word(0);
                     self.last_header=Some(opcode);
                     let reported = self.word(4);
-                    let limit=if self.host_live && self.command_size(opcode,reported as usize).is_some(){MAX_REQUEST as u32}
+                    let limit=if self.host_live && self.command_size(opcode,reported as usize).is_some(){
+                        if matches!(opcode,2060|2061){self.buffer_budget as u32}else{MAX_REQUEST as u32}
+                    }
                         else if self.host_configs && opcode==10006 {MAX_CHOOSE as u32}else{20};
                     if !(HEADER_SIZE as u32..=limit).contains(&reported) {
                         return Err(Fault::PacketLength { reported });
@@ -351,6 +366,16 @@ impl Ingress {
                 guest_claimed_puid: u64::from_le_bytes(self.packet[8..16].try_into().unwrap()),
             },
             _ if self.host_live && self.command_size(opcode,self.used)==Some(self.used)=>{
+                // Validate the inline-size field before duplicating a large
+                // packet into its immutable command body.
+                if matches!(opcode,2060|2061){
+                    let inline=self.word(if opcode==2060{16}else{20}) as usize;
+                    if inline>MAX_BUFFER_INLINE||24+inline!=self.used{return Err(invalid);}
+                }
+                if opcode==2076{
+                    let n=self.word(8) as usize;
+                    if n>64||self.word(12) as usize!=n*4||self.used!=16+n*4{return Err(invalid);}
+                }
                 let bytes=std::sync::Arc::from(&self.packet[8..self.used]);
                 Request::HostCommand(HostCommand{opcode,bytes})
             }
@@ -358,6 +383,8 @@ impl Ingress {
         };
         self.stage = Stage::Header;
         self.used = 0;
+        // Don't retain <=1MiB of previous geometry inputs per idle pipe.
+        if self.packet.capacity()>MAX_REQUEST{self.packet=vec![0;HEADER_SIZE];}
         Ok(Some(Event::RenderRequest(request)))
     }
 }

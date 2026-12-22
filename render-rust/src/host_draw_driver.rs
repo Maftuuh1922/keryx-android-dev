@@ -22,13 +22,14 @@ macro_rules! call{
         let f=symbol!($lib,$n,fn($($t),*)->$o); unsafe{f($($x),*)}
     }}
 }
+include!("mesa_buffers.rs");
 include!("mesa_state.rs");
 include!("mesa_objects.rs");
 include!("mesa_compiler.rs");
 include!("mesa_images.rs");
 #[derive(Default)]
 struct Resources{
-    has_siblings:bool,objects:Objects,back:Coverage,compiler:Compiler,
+    has_siblings:bool,bufs:GlBuffers,objects:Objects,back:Coverage,compiler:Compiler,
     api:u32,ctx:u32,surf:u32,buf:u32,w:u32,h:u32,bw:u32,bh:u32,attached:bool,current:bool,
     next:u32,dirty:bool,flushed:Option<Vec<u8>>,shaders:BTreeMap<u32,u32>,programs:BTreeSet<u32>,
     // Error flags sampled from this guest context's real GLES driver. Multiple
@@ -189,7 +190,7 @@ impl Driver{
     pub(crate) fn execute(&mut self,op:u32,p:&[u8])->R<(Vec<u8>,Progress)>{
         // EGLImage siblings in separate contexts are synchronized with glFinish;
         // rebind using guest-selected names for visibility without changing tracked state.
-        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2088|2140){
+        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2088|2251|2140){
             let o=&self.r.objects;let tex=o.tex_id(o.tex)?;let fb=o.fb_id(o.fb)?;
             call!(self.gl,"glBindTexture",fn(u32,u32)->();obj::TEX,tex);
             call!(self.gl,"glBindFramebuffer",fn(u32,u32)->();obj::FBO,fb);actual_ok(&self.gl)?;
@@ -198,7 +199,7 @@ impl Driver{
         // Requests are serialized across the VM. Finish physical writes before
         // returning to the coordinator so a different non-shared context's next
         // operation cannot race them. Never drain guest GL errors on glGetError.
-        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2088|2153|2158){
+        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2088|2251|2153|2158){
             call!(self.gl,"glFinish",fn()->(););actual_ok(&self.gl)?;
         }
         Ok((answer,self.r.progress))
@@ -265,6 +266,7 @@ impl Driver{
                 unsafe{f(a(0) as i32,a(1) as i32,a(2) as i32,a(3) as i32,a(4),a(5),out.as_mut_ptr().cast());}
             }
             _ if op<10000 && r.api!=2=>return Err(fail("unsupported opcode for this context API")),
+            _ if is_buffer_op(op)=>return buffer_op(gl,r,op,p),
             _ if raster_body_size(op).is_some()=>out=raster_state(gl,op,p)?,
             _ if obj::size(op,p.len()+8).is_some()=>return object_op(gl,r,obj::decode_with_side(op,p,side)?),
             10016 if a(0)==r.surf&&r.attached&&r.dirty&&r.objects.fb==0=>{
@@ -442,17 +444,11 @@ impl Driver{
                 call!(gl,"glBufferData",fn(u32,isize,*const c_void,u32)->();0x8892,24,v.as_ptr().cast(),0x88e4);
                 // Offset zero in an actual host VBO, never an address from guest.
                 call!(gl,"glVertexAttribPointer",fn(u32,i32,u32,u8,i32,*const c_void)->();0,2,0x1406,0,0,ptr::null());
-                r.vertices=true;
+                let prev=r.bufs.native(r.bufs.array)?;
+                call!(gl,"glBindBuffer",fn(u32,u32)->();ARRAY,prev);actual_ok(gl)?;
+                r.bufs.attrib=None;r.bufs.retained=0;r.vertices=true;
             }
-            2088 if a(0)==4 && a(1)==0 && a(2)==3 && r.enabled&&r.vertices&&r.program!=0=>{
-                if r.compiler.samplers.contains_key(&r.program){
-                    let tex=r.objects.textures.get(&r.objects.tex).ok_or_else(||fail("sampler requires allocated owned texture"))?;
-                    let cov=tex.storage.lock().unwrap();let (width,height)=cov.dim;
-                    if !cov.ready(0,0,width,height)||r.objects.fbos.get(&r.objects.fb).and_then(|f|f.color.as_ref()).is_some_and(|(_,s)|std::sync::Arc::ptr_eq(s,&tex.storage)){return Err(fail("sampler requires initialized non-feedback source"));}
-                }
-                call!(gl,"glDrawArrays",fn(u32,i32,i32)->();4,0,3);
-                if r.objects.fb==0{r.dirty=true;}r.progress.draws+=1;r.progress.driver_draws+=1;
-            }
+            2088|2251=>submit_draw(gl,r,op,p)?,
             2078 if a(0)!=r.program&&r.programs.remove(&a(0))=>{r.compiler.locations.remove(&a(0));r.compiler.samplers.remove(&a(0));call!(gl,"glDeleteProgram",fn(u32)->();a(0));}
             2080 if r.shaders.remove(&a(0)).is_some()=>{call!(gl,"glDeleteShader",fn(u32)->();a(0));}
             _=>return Err(fail("unsupported guest driver command or invalid resource binding")),

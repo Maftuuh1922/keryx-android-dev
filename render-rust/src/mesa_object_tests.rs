@@ -238,3 +238,6 @@ mod alias { use super::*; include!("mesa_alias_tests.rs"); }
 
 #[cfg(target_os="linux")]
 mod state_trace { use super::*; include!("mesa_state_tests.rs"); }
+
+#[cfg(target_os="linux")]
+mod buffer_trace { use super::*; include!("mesa_buffer_tests.rs"); }

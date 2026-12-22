@@ -84,6 +84,17 @@ def raster_diagnostic(lines):
     return dict(stock_raster_commands=dict(zip(RASTER_KEYS,vals)) if valid else None,
                 stock_raster_command_status="valid" if valid else "invalid_or_ambiguous" if rows else "absent")
 
+GEOMETRY_PREFIX="AOSP stock geometry diagnostic: "
+GEOMETRY_KEYS=("gen-calls","generated-names","binds","allocs","subuploads","upload-bytes","attribs","draws")
+GEOMETRY_RE=re.compile(re.escape(GEOMETRY_PREFIX)+" ".join(k+r"=(0|[1-9][0-9]{0,19})" for k in GEOMETRY_KEYS))
+def geometry_diagnostic(lines):
+    rows=[GEOMETRY_RE.fullmatch(line) for line in lines if line.startswith(GEOMETRY_PREFIX)]
+    vals=tuple(map(int,rows[0].groups())) if len(rows)==1 and rows[0] else ()
+    valid=(bool(vals) and max(vals)<1<<64 and (vals[1]==0 or vals[0]>0) and
+           (vals[5]==0 or vals[3]>0 or vals[4]>0))
+    return dict(stock_geometry_commands=dict(zip(GEOMETRY_KEYS,vals)) if valid else None,
+                stock_geometry_command_status="valid" if valid else "invalid_or_ambiguous" if rows else "absent")
+
 FB_PREFIX="AOSP stock framebuffer diagnostic: "
 FB_REPLY_PREFIX="AOSP stock framebuffer param reply: "
 FB_NUM=r"(0|[1-9][0-9]{0,9})"
@@ -251,7 +262,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
-    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **raster_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
+    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **raster_diagnostic(lines), **geometry_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

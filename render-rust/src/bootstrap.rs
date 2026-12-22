@@ -99,6 +99,8 @@ pub const MAX_PIPES: usize = 128;
 pub const MAX_EVENTS_PER_PIPE: usize = 256;
 pub const MAX_OUTPUT_PER_FEED: usize = 128 * 1024;
 const MAX_TOTAL_OUTPUT_PER_PIPE: usize = 4 * 1024 * 1024;
+const MAX_PENDING_GEOMETRY:usize=8*1024*1024;
+const MAX_DIAGNOSTIC_BODY:usize=16*1024;
 const EXTENSION_NUL_BYTES: i32 = 1;
 
 // Unique *identifiers*, not secrets or authentication tokens. The typed owner
@@ -232,16 +234,24 @@ struct Pipe {
     output_bytes: usize,
     diagnostics: ControlProgress,
     last_render_request: Option<Request>,
+    last_render_opcode:Option<u32>,
 }
 
 /// Accepted real-driver calls for the fixed GLES raster state family.
 /// Counts are not GL_NO_ERROR or rendered-frame evidence.
 #[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
 pub struct RasterStateProgress {pub depth_mask:u32,pub other_state:u32,pub boolean_queries:u32}
+/// Driver-accepted geometry operations, not a rendered/presented frame.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct GeometryProgress {
+    pub gen_calls:u32,pub generated_names:u32,pub binds:u32,pub allocs:u32,pub subuploads:u32,
+    pub upload_bytes:u64,pub attribs:u32,pub draws:u32,
+}
 #[derive(Default)]
 pub struct Session {
     context:Option<crate::host_context::Host>,
     raster:RasterStateProgress,
+    geometry:GeometryProgress,
     display:Option<DisplayProfile>,display_state:PrimaryDisplay,
     colors:Option<crate::color_registry::Registry>,
     last_refusal:Option<(PipeId,u32)>,
@@ -275,6 +285,7 @@ impl Session {
         let mut s=Self::with_host_color_buffers()?;s.context.as_mut().unwrap().panel=true;s.display=Some(profile);Ok(s)
     }
     pub fn raster_state_progress(&self)->RasterStateProgress{self.raster}
+    pub fn geometry_progress(&self)->GeometryProgress{self.geometry}
     pub fn primary_display_progress(&self)->Option<PrimaryDisplayProgress>{self.display.map(|_|self.display_state.progress)}
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
     pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}
@@ -327,7 +338,7 @@ impl Session {
             checkpoint:RenderPipeCheckpoint::default(),
             host_progress:self.host.as_ref().map(|h|HostEglDiagnostics{driver_major:h.major,driver_minor:h.minor,es1_verified:self.host_context_es1().unwrap_or(false),es1_egl_error:self.host_context_es1_egl_error().unwrap_or(0),..Default::default()}).unwrap_or_default(),
             bound: None, events: 0, output_bytes: 0,
-            diagnostics:ControlProgress::default(), last_render_request:None,
+            diagnostics:ControlProgress::default(), last_render_request:None,last_render_opcode:None,
         });
         Ok(id)
     }
@@ -385,6 +396,8 @@ impl Session {
     /// must close their matching transport as well, never invent an EGL result.
     pub fn feed(&mut self, id: PipeId, bytes: &[u8]) -> Result<Vec<u8>, Fault> {
         let mut pipe = self.pipes.remove(&id).ok_or(Fault::NoPipe)?;
+        let other=self.pipes.values().map(|p|p.ingress.large_pending_bytes()).sum::<usize>();
+        pipe.ingress.limit_buffer_packet_bytes(MAX_PENDING_GEOMETRY.saturating_sub(other));
         let epoch=self.colors.as_ref().map(|r|r.collection_epoch);
         let result = self.process(id, &mut pipe, bytes);
         if result.is_ok() {
@@ -392,7 +405,7 @@ impl Session {
         } else {
             self.last_refused_checkpoint=Some((id,pipe.checkpoint));
             if let Some(h)=&mut self.context{
-                let op=if matches!(result,Err(Fault::Wire(_))){pipe.ingress.last_opcode()}else{pipe.last_render_request.as_ref().map(Request::opcode)};
+                let op=if matches!(result,Err(Fault::Wire(_))){pipe.ingress.last_opcode()}else{pipe.last_render_opcode};
                 self.last_refusal=op.map(|n|(id,n)); h.close_pipe(id);
             }
             self.revoke_if_registration_pipe(id, pipe.owner);
@@ -402,7 +415,11 @@ impl Session {
     }
 
     fn process(&mut self, id: PipeId, pipe: &mut Pipe, bytes: &[u8]) -> Result<Vec<u8>, Fault> {
-        let remaining = MAX_EVENTS_PER_PIPE - pipe.events;
+        // A persistent real stock GLES channel is not a short diagnostic
+        // fixture. Keep a per-feed work bound and native VM time budget,
+        // rather than killing a live driver after 256 lifetime operations.
+        let remaining = if self.display.is_some(){MAX_EVENTS_PER_PIPE}else{MAX_EVENTS_PER_PIPE-pipe.events};
+        let prior=if self.display.is_some(){0}else{pipe.output_bytes};
         let mut events = Vec::new();
         let mut excess = false;
         // Decode the entire feed before allocating PUIDs or output. Any extra
@@ -421,7 +438,8 @@ impl Session {
         for event in events {
             if let Event::RenderRequest(request)=&event {
                 checkpoint.accept(request.opcode());
-                pipe.last_render_request=Some(request.clone());
+                pipe.last_render_opcode=Some(request.opcode());
+                pipe.last_render_request=if matches!(request,Request::HostCommand(c) if c.body().len()>MAX_DIAGNOSTIC_BODY){None}else{Some(request.clone())};
             }
             match event {
                 Event::ProcessRegistrationRequested => {
@@ -436,7 +454,7 @@ impl Session {
                     let status=if capacity==0 {-EXTENSION_NUL_BYTES} else {EXTENSION_NUL_BYTES};
                     // Genuine empty backend capability list, padded to the
                     // wire output slot. Includes one NUL if capacity is nonzero.
-                    append_status(&mut reply,pipe.output_bytes,capacity as usize,status)?;
+                    append_status(&mut reply,prior,capacity as usize,status)?;
                 }
                 Event::RenderRequest(Request::SetProcessId {guest_claimed_puid}) => {
                     if owner.processes.is_empty() {return Err(Fault::OwnerRequired);}
@@ -454,7 +472,7 @@ impl Session {
                     // Exactly the legacy RenderControl ABI, independent of
                     // renderer or EGL availability. Also needed before stock
                     // HostConnection emits its one-way rcSetPuid.
-                    append_status(&mut reply,pipe.output_bytes,0,CONTROL_ABI_VERSION)?;
+                    append_status(&mut reply,prior,0,CONTROL_ABI_VERSION)?;
                     pipe.diagnostics.control_version_replies+=1;
                 }
                 Event::RenderRequest(q @ (Request::EglVersion|Request::EglString{..}|Request::ConfigCount|
@@ -464,7 +482,7 @@ impl Session {
                     let start=reply.len();
                     match q {
                         Request::EglVersion=>{
-                            append_status(&mut reply,pipe.output_bytes,8,1)?;
+                            append_status(&mut reply,prior,8,1)?;
                             reply[start..start+4].copy_from_slice(&host.major.to_le_bytes());
                             reply[start+4..start+8].copy_from_slice(&host.minor.to_le_bytes());
                             pipe.host_progress.egl_versions+=1;
@@ -474,7 +492,7 @@ impl Session {
                             let cap=capacity as usize;
                             let size=(s.len()+1) as i32;
                             let status=if s.is_empty(){0}else if cap<size as usize{-size}else{size};
-                            append_status(&mut reply,pipe.output_bytes,cap,status)?;
+                            append_status(&mut reply,prior,cap,status)?;
                             if status>0{reply[start..start+s.len()].copy_from_slice(s);}
                             pipe.host_progress.egl_strings+=1;
                             pipe.host_progress.last_egl_string_name=name;
@@ -482,14 +500,14 @@ impl Session {
                             pipe.host_progress.last_egl_string_status=status;
                         }
                         Request::ConfigCount=>{
-                            append_status(&mut reply,pipe.output_bytes,4,1)?;
+                            append_status(&mut reply,prior,4,1)?;
                             reply[start..start+4].copy_from_slice(&(crate::host_egl::ATTRIBUTES.len() as u32).to_le_bytes());
                             pipe.host_progress.config_counts+=1;
                         }
                         Request::Configs{capacity}=>{
                             let need=(8*crate::host_egl::ATTRIBUTES.len()) as u32;
                             let status=if capacity<need{-(need as i32)}else{1};
-                            append_status(&mut reply,pipe.output_bytes,capacity as usize,status)?;
+                            append_status(&mut reply,prior,capacity as usize,status)?;
                             if status==1{
                                 for (i,value) in host.config_words().enumerate(){
                                     let off=start+i*4;reply[off..off+4].copy_from_slice(&value.to_le_bytes());
@@ -502,7 +520,7 @@ impl Session {
                             let status=if self.context.is_some(){host.choose_live(attrs)}else{host.choose(attrs)};
                             // A single actual host row was selected and proven;
                             // its guest-visible index is zero, not EGL_CONFIG_ID.
-                            append_status(&mut reply,pipe.output_bytes,output_bytes as usize,status)?;
+                            append_status(&mut reply,prior,output_bytes as usize,status)?;
                             pipe.host_progress.config_choices+=1;
                             if self.context.is_some(){pipe.host_progress.selection.observe(attrs,output_bytes,status);}
                             if output_bytes>0 && status>0{pipe.host_progress.config_matches+=1;}
@@ -518,7 +536,7 @@ impl Session {
                             let mut payload=Vec::with_capacity(12);
                             for v in [name,capacity,capacity]{payload.extend(v.to_le_bytes());}
                             let out=self.context.as_mut().unwrap().execute(puid,id,10003,&payload)?;
-                            append_bytes(&mut reply,pipe.output_bytes,&out)?;
+                            append_bytes(&mut reply,prior,&out)?;
                             let d=&mut pipe.host_progress;d.gl_string_replies+=1;d.last_gl_string_name=name;
                             d.last_gl_string_capacity=capacity;d.last_gl_string_status=i32::from_le_bytes(out[out.len()-4..].try_into().unwrap());
                             continue;
@@ -539,6 +557,24 @@ impl Session {
                     }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10015|10016|10031)){
                         r.surface_op(self.context.as_mut().unwrap(),puid,id,op,body)?
                     }else{let out=self.context.as_mut().unwrap().execute(puid,id,op,body)?;
+                        if matches!(op,2097|2051|2060|2061|2250|2088|2251) {
+                            let g=&mut self.geometry;
+                            match op{
+                                2097=>{g.gen_calls=g.gen_calls.saturating_add(1);
+                                    g.generated_names=g.generated_names.saturating_add(out.chunks_exact(4).filter(|v|v.iter().any(|&b|b!=0)).count() as u32);}
+                                2051=>g.binds=g.binds.saturating_add(1),
+                                2060|2061=>{
+                                    let offset=if op==2060{8}else{12};
+                                    if let Some(span)=body.get(offset..offset+4){
+                                        g.upload_bytes=g.upload_bytes.saturating_add(u32::from_le_bytes(span.try_into().unwrap()) as u64);
+                                    }
+                                    if op==2060{g.allocs=g.allocs.saturating_add(1);}else{g.subuploads=g.subuploads.saturating_add(1);}
+                                }
+                                2250=>g.attribs=g.attribs.saturating_add(1),
+                                2088|2251=>g.draws=g.draws.saturating_add(1),
+                                _=>{}
+                            }
+                        }
                         match op {
                             2083=>self.raster.depth_mask=self.raster.depth_mask.saturating_add(1),
                             2106=>self.raster.boolean_queries=self.raster.boolean_queries.saturating_add(1),
@@ -548,7 +584,7 @@ impl Session {
                         }
                         if op==10011{if let Some(r)=self.colors.as_mut(){r.detach(puid,u32::from_le_bytes(body[..4].try_into().unwrap()));}}
                         out};
-                    append_bytes(&mut reply,pipe.output_bytes,&out)?;
+                    append_bytes(&mut reply,prior,&out)?;
                     let value=||if out.len()==4 {u32::from_le_bytes(out[..4].try_into().unwrap())}else{0};
                     let d=&mut pipe.host_progress;
                     match op{
@@ -589,7 +625,7 @@ impl Session {
                     }
                     // rcGetEGLVersion reads major (4), minor (4), then status
                     // (4). All initialized to zero in the unavailable case.
-                    append_status(&mut reply,pipe.output_bytes,8,EGL_UNAVAILABLE)?;
+                    append_status(&mut reply,prior,8,EGL_UNAVAILABLE)?;
                     pipe.diagnostics.egl_version_unavailable_replies+=1;
                 }
                 Event::RenderRequest(Request::EglString {capacity,..})
@@ -601,7 +637,7 @@ impl Session {
                     // No real EGL string exists. The guest reads the entire
                     // declared slot first, then integer 0 (not even a NUL string
                     // "success" of length 1 as for host-extension responses).
-                    append_status(&mut reply,pipe.output_bytes,capacity as usize,EGL_UNAVAILABLE)?;
+                    append_status(&mut reply,prior,capacity as usize,EGL_UNAVAILABLE)?;
                     pipe.diagnostics.egl_string_unavailable_replies+=1;
                 }
                 Event::RenderRequest(_) => return Err(Fault::Unsupported),
@@ -609,8 +645,8 @@ impl Session {
         }
         if let Some(puid) = registration {owner.processes.insert(puid,id);}
         pipe.checkpoint=checkpoint;
-        pipe.events += total_events;
-        pipe.output_bytes += reply.len();
+        pipe.events=pipe.events.saturating_add(total_events);
+        pipe.output_bytes=pipe.output_bytes.saturating_add(reply.len());
         Ok(reply)
     }
 }

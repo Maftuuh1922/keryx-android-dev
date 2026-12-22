@@ -59,6 +59,16 @@ class VisualControls(unittest.TestCase):
             self.assertEqual(diag["stock_surface_color_counter_status"],"invalid_or_ambiguous")
             self.assertIsNone(diag["stock_surface_color_counters"]);self.assertFalse(diag["stock_surface_color_mesa_copy_observed"])
         self.assertEqual(V["surface_diagnostic"](["AOSP guest COM1 diagnostic: "+copied])["stock_surface_color_counter_status"],"absent")
+    def test_guest_buffer_commands_are_not_a_screen(self):
+        pre=V["GEOMETRY_PREFIX"];row=pre+"gen-calls=1 generated-names=2 binds=3 allocs=1 subuploads=0 upload-bytes=8 attribs=1 draws=1"
+        rows=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
+        rc,png,rep=run(rows+[row,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,rep["verified"],rep["stock_geometry_commands"]["draws"]),(1,False,False,1))
+        d=V["geometry_diagnostic"]
+        for bad in ([row,row],[row+" private"],[row.replace("gen-calls=1","gen-calls=0")],
+                     [row.replace("allocs=1","allocs=0")],[row.replace("draws=1","draws=18446744073709551616")]):
+            self.assertIsNone(d(bad)["stock_geometry_commands"])
+        self.assertEqual(d(["AOSP guest log: "+row])["stock_geometry_command_status"],"absent")
     def test_raster_state_acceptance_without_frame_or_error_receipt(self):
         pre=V["RASTER_PREFIX"];row=pre+"depth-mask=2 other-state=3 boolean-queries=0"
         noframe=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
