@@ -84,12 +84,13 @@ enum Goal {
     GoldfishRender {pattern:u8},
     GoldfishTriangle {pattern:u8},
     GoldfishTexture {pattern:u8},
+    GoldfishConfig {pattern:u8},
 }
 impl Goal {
     fn cmdline(self) -> &'static [u8] {
         match self {
             Self::LinuxPid1 => BOOT_ARGS,
-            Self::GoldfishPipe { .. } | Self::GoldfishRender { .. } | Self::GoldfishTriangle { .. } | Self::GoldfishTexture { .. } => GOLDFISH_BOOT_ARGS,
+            Self::GoldfishPipe { .. } | Self::GoldfishRender { .. } | Self::GoldfishTriangle { .. } | Self::GoldfishTexture { .. } | Self::GoldfishConfig { .. } => GOLDFISH_BOOT_ARGS,
             Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap => AOSP_GOLDFISH_BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
@@ -105,7 +106,7 @@ impl Goal {
     fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap) }
     fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
     fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
-    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
+    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::GoldfishConfig { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap)}
     fn ram_size(self) -> usize { if self.data_lane() { DATA_RAM } else { RAM } }
     fn description(self) -> &'static str {
         match self {
@@ -114,6 +115,7 @@ impl Goal {
             Self::GoldfishRender { .. } => "Goldfish Linux fixture real RGBA clear/scissor readback",
             Self::GoldfishTriangle { .. } => "Goldfish Linux fixture actual shader and triangle readback",
             Self::GoldfishTexture { .. } => "Goldfish Linux fixture sampled texture and alpha composition readback",
+            Self::GoldfishConfig { .. } => "Goldfish Linux fixture real selected configuration and pixel readback",
             Self::AospFirstStage => "AOSP first-stage init log",
             Self::VirtioStorage => "guest VirtIO MMIO block proof",
             Self::PciStorage => "guest VirtIO PCI block proof",
@@ -1262,6 +1264,11 @@ pub fn boot_goldfish_texture_smoke(image_path:&Path,initrd_path:&Path,pattern:u8
     run_linux_fixture(image_path,initrd_path,Goal::GoldfishTexture {pattern},None,vec![])
 }
 
+pub fn boot_goldfish_config_smoke(image_path:&Path,initrd_path:&Path,pattern:u8)->Result<()> {
+    if pattern>2 {return Err(invalid("unknown Goldfish config fixture pattern"));}
+    run_linux_fixture(image_path,initrd_path,Goal::GoldfishConfig {pattern},None,vec![])
+}
+
 pub fn boot_pci_touch_smoke(image_path:&Path,initrd_path:&Path,holdout:bool)->Result<()> {
     use virtio_touch::FixtureGesture::{Exact, WrongX};
     let fixture=if holdout {WrongX} else {Exact};
@@ -1426,7 +1433,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         console_goal: goal == Goal::PciConsole,
         gpu_goal: goal == Goal::PciGpu,
         touch_goal: matches!(goal,Goal::PciTouch(_)),
-        goldfish_goal: matches!(goal,Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }|Goal::GoldfishTexture { .. }),
+        goldfish_goal: matches!(goal,Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }|Goal::GoldfishTexture { .. }|Goal::GoldfishConfig { .. }),
         ..Devices::default()
     };
     let mut block_irq = false;
@@ -1438,6 +1445,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Goal::GoldfishRender {pattern}=>Some(goldfish_smoke::Run::render(pattern)),
         Goal::GoldfishTriangle {pattern}=>Some(goldfish_smoke::Run::triangle(pattern)),
         Goal::GoldfishTexture {pattern}=>Some(goldfish_smoke::Run::texture(pattern)),
+        Goal::GoldfishConfig {pattern}=>Some(goldfish_smoke::Run::config(pattern)),
         Goal::AospGoldfish=>Some(goldfish_smoke::Run::stock()),
         Goal::AospRenderBootstrap=>Some(goldfish_smoke::Run::bootstrap()),
         Goal::AospEglBootstrap=>Some(goldfish_smoke::Run::egl_bootstrap()),
@@ -1583,7 +1591,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                 }
             }
-            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)|Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }|Goal::GoldfishTexture { .. }) {
+            if devices.proof && !matches!(goal,Goal::PciConsole|Goal::PciGpu|Goal::PciTouch(_)|Goal::GoldfishPipe { .. }|Goal::GoldfishRender { .. }|Goal::GoldfishTriangle { .. }|Goal::GoldfishTexture { .. }|Goal::GoldfishConfig { .. }) {
                 if matches!(goal, Goal::VirtioStorage | Goal::PciStorage) {
                     let reads = disk.as_ref().map_or(0, virtio_block::Device::reads);
                     if reads == 0 {

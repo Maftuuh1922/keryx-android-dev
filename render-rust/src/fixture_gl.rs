@@ -6,6 +6,8 @@
 use crate::{bootstrap, wire, invalid, fixture_triangle as tri, fixture_texture as tex};
 use std::{collections::BTreeMap, io::{self, Result}};
 
+#[path="fixture_config.rs"]
+mod config;
 pub use bootstrap::{OwnerId, PipeId};
 const PROCESS: &[u8]=b"pipe:GLProcessPipe\0";
 const RENDER: &[u8]=b"pipe:opengles\0";
@@ -30,6 +32,10 @@ pub struct Progress {
     pub texture_uploads:u32,
     pub texture_upload_bytes:u32,
     pub textured_draws:u32,
+    pub config_queries:u32,
+    pub config_chosen:u32,
+    pub config_no_match:u32,
+    pub config_clears:u32,
 }
 
 struct Image { w:usize, h:usize, pixels:Vec<u8> }
@@ -85,6 +91,7 @@ struct ColorBuffer { image:Image, ready:bool }
 #[derive(Default)]
 struct Cpu {
     next:u32,
+    selected:Option<u32>,
     contexts:BTreeMap<u32,Context>,
     surfaces:BTreeMap<u32,Surface>,
     buffers:BTreeMap<u32,ColorBuffer>,
@@ -139,8 +146,23 @@ impl Cpu {
         }
         Ok(reply)
     }
-    fn execute(&mut self,op:u32,p:&[u8])->Result<Vec<u8>> {
+    fn execute(&mut self,op:u32,p:&[u8],configs:bool)->Result<Vec<u8>> {
         let at=|i|word(p,i);
+        if configs && matches!(op,10004..=10006) {
+            let (out,result)=config::query(op,p)?;
+            self.progress.config_queries+=1;
+            match result {
+                config::Selection::Selected(index)=>{self.selected=Some(index);self.progress.config_chosen+=1;}
+                config::Selection::NoMatch=>self.progress.config_no_match+=1,
+                config::Selection::Unchanged=>{}
+            }
+            return Ok(out);
+        }
+        // An index guessed by the guest, a count-only result, or an index
+        // obtained on a different pipe does not unlock resource allocation.
+        if configs && matches!(op,10008|10010) && self.selected!=Some(at(0)) {
+            return Ok(scalar(0));
+        }
         match op {
             10008 if at(0)==0&&at(1)==0&&at(2)==2&&self.contexts.len()<MAX_RESOURCES=>{
                 let id=self.handle()?;
@@ -202,6 +224,7 @@ impl Cpu {
                 if target.image.color_clear(state.color,if state.scissor {state.box_px} else {None}){
                     target.dirty=true;
                     self.progress.clears+=1;
+                    if configs {self.progress.config_clears+=1;}
                 }
             }
             10016=>{
@@ -262,7 +285,8 @@ struct Channel {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Mode { Clear, Triangles, Textures }
+enum Mode { Clear, Triangles, Textures, Configs }
+impl Mode { fn textures(self)->bool { matches!(self,Self::Textures|Self::Configs) } }
 
 pub struct Session {
     mode:Mode,
@@ -282,10 +306,14 @@ impl Session {
     pub fn with_textures()->Self {
         Self {mode:Mode::Textures,..Self::new()}
     }
+    /// Enumerate and select this fixture's offscreen profile. Not a stock EGL backend.
+    pub fn with_configs()->Self {
+        Self {mode:Mode::Configs,..Self::new()}
+    }
     pub fn create_owner(&mut self)->Result<OwnerId>{self.bootstrap.create_owner().map_err(wire_fault)}
     pub fn open_pipe(&mut self,owner:OwnerId)->Result<PipeId>{
         let id=self.bootstrap.open_pipe(owner).map_err(wire_fault)?;
-        let capacity=if self.mode==Mode::Textures {tex::MAX_PACKET}else{tri::MAX_PACKET};
+        let capacity=if self.mode.textures() {tex::MAX_PACKET}else{tri::MAX_PACKET};
         self.channels.insert(id,Channel {owner,stage:Stage::Name,buf:vec![0;capacity].into_boxed_slice(),triangle_packet:false,used:0,packet_len:0,ops:0,scope:None,cpu:Cpu::default()});
         Ok(id)
     }
@@ -336,14 +364,17 @@ impl Session {
                         let n=word(&c.buf,1) as usize;
                         c.triangle_packet=false;
                         c.packet_len=match op {
+                            10004 if self.mode==Mode::Configs=>12,
+                            10005 if self.mode==Mode::Configs=>16,
+                            10006 if self.mode==Mode::Configs && (24..=config::MAX_CHOOSE_FRAME).contains(&n) && n%4==0=>n,
                             10000=>8, 10033|10069|10015=>16,
                             10008|10010|10012|10017=>20,
                             10009|10011|10014|10016|2063|2086|2090=>12,
                             2064|2144=>24, 10023=>40,
                             _ if self.mode!=Mode::Clear=>{
                                 c.triangle_packet=true;
-                                let size=tri::packet_size(op,n,self.mode==Mode::Textures);
-                                let size=if self.mode==Mode::Textures {size.or_else(||tex::packet_size(op,n))}else{size};
+                                let size=tri::packet_size(op,n,self.mode.textures());
+                                let size=if self.mode.textures() {size.or_else(||tex::packet_size(op,n))}else{size};
                                 size.ok_or_else(||invalid("unsupported fixture graphics opcode or length"))?
                             }
                             _=>return Err(invalid("unknown fixture opcode; no pixel upload or EGL support")),
@@ -361,10 +392,10 @@ impl Session {
                         out
                     }else{
                         if c.scope.is_none(){return Err(invalid("fixture render resource requires a live process binding"));}
-                        let textures=self.mode==Mode::Textures;
+                        let textures=self.mode.textures();
                         if c.triangle_packet||textures&&matches!(op,2086|2090)&&word(packet,2)==tex::BLEND {
                             c.cpu.triangle(op,&packet[8..],textures)?
-                        }else {c.cpu.execute(op,&packet[8..])?}
+                        }else {c.cpu.execute(op,&packet[8..],self.mode==Mode::Configs)?}
                     };
                     c.used=0;
                     out
@@ -608,9 +639,13 @@ mod tests {
 
     #[test]
     fn guest_texture_wire_composites_two_actual_frames_from_uv_and_alpha(){
-        for scene in 0..2 {
-            let mut s=Session::with_textures();
+        for (scene,configured) in [(0,false),(1,false),(0,true),(1,true)] {
+            let mut s=if configured {Session::with_configs()}else{Session::with_textures()};
             let (_,id)=open(&mut s);
+            if configured {
+                let r=command(&mut s,id,10006,&choose_words(&[(0x3033,1),(0x3040,0)],4,1));
+                assert_eq!((word(&r,0),word(&r,1)),(0,1));
+            }
             let ctx=val(command(&mut s,id,10008,&[0,0,2]));
             let surf=val(command(&mut s,id,10010,&[0,8,6]));
             let out=val(command(&mut s,id,10012,&[8,6,RGBA]));
@@ -668,7 +703,8 @@ mod tests {
             })).collect();
             assert_eq!(rgba,expected,"texture scene {scene}");
             assert_eq!(s.diagnostics(id),Some(Progress {clears:1,flushes:1,readbacks:1,compiled_shaders:2,
-                linked_programs:1,draws:1,texture_uploads:1,texture_upload_bytes:16,textured_draws:1}));
+                linked_programs:1,draws:1,texture_uploads:1,texture_upload_bytes:16,textured_draws:1,
+                config_queries:configured as u32,config_chosen:configured as u32,config_clears:configured as u32,..Progress::default()}));
             command(&mut s,id,2054,&[0x0de1,0]);
             command(&mut s,id,2081,&[1,4,texture]);
             command(&mut s,id,2178,&[0]);
@@ -706,6 +742,93 @@ mod tests {
         let (_,id)=open(&mut legacy);
         setup(&mut legacy,id);
         assert!(legacy.feed(id,&frame(2101,&[1,4])).is_err());
+    }
+
+    fn choose_words(pairs:&[(u32,u32)],out_bytes:u32,slots:u32)->Vec<u32> {
+        let n=(2*pairs.len() as u32+1)*4;
+        let mut a=vec![n];
+        for &(k,v) in pairs {a.extend([k,v]);}
+        a.extend([0x3038,n,out_bytes,slots]);
+        a
+    }
+
+    #[test]
+    fn config_table_filters_and_binds_real_offscreen_rgba_pixels() {
+        let mut s=Session::with_configs();
+        let (_,id)=open(&mut s);
+        assert_eq!(val(command(&mut s,id,10008,&[0,0,2])),0,"no guessed row");
+        let reply=command(&mut s,id,10004,&[4]);
+        assert_eq!((word(&reply,0),word(&reply,1)),(18,1));
+        let short=command(&mut s,id,10005,&[4,4]);
+        assert_eq!(word(&short,1) as i32,-144);
+        let table=command(&mut s,id,10005,&[148,148]);
+        let columns:[u32;18]=[0x3020,0x3021,0x3022,0x3023,0x3024,0x3025,0x3026,
+            0x3027,0x3028,0x302a,0x302b,0x302c,0x3031,0x3032,0x3033,0x303f,0x3040,0x3042];
+        let row=[32,8,8,8,8,0,0,0x3051,1,64,4096,64,0,0,1,0x308e,0,0];
+        assert_eq!(table.len(),152);
+        for (i,attr) in columns.iter().enumerate() {
+            assert_eq!(word(&table,i),*attr);
+            assert_eq!(word(&table,i+18),row[i]);
+        }
+        assert_eq!((word(&table,36),word(&table,37)),(0,1));
+        let basic=[(0x3033,1),(0x3040,0),(0x3024,8)];
+        for attr in [(0x3025,1),(0x3026,1),(0x3032,1),(0x3020,64),(0x3028,2)] {
+            let attrs=[basic.as_slice(),&[attr]].concat();
+            assert_eq!(command(&mut s,id,10006,&choose_words(&attrs,4,1)),[0;8]);
+        }
+        for attrs in [vec![],vec![(0x3040,0)],vec![(0x3033,1)],vec![(0x3033,4),(0x3040,0)],
+                      vec![(0x3033,1),(0x3040,4)]] {
+            assert_eq!(command(&mut s,id,10006,&choose_words(&attrs,4,1)),[0;8]);
+        }
+        assert_eq!(val(command(&mut s,id,10006,&choose_words(&basic,0,0))),1);
+        assert_eq!(val(command(&mut s,id,10010,&[0,5,3])),0,"count does not select row");
+        let choice=command(&mut s,id,10006,&choose_words(&basic,4,1));
+        assert_eq!((word(&choice,0),word(&choice,1)),(0,1));
+        assert_eq!(val(command(&mut s,id,10010,&[1,5,3])),0,"ID is not row index");
+        let [_,sur,color]=setup(&mut s,id);
+        command(&mut s,id,2064,&[1f32.to_bits(),0,0,1f32.to_bits()]);
+        command(&mut s,id,2063,&[COLOR_BUFFER_BIT]);
+        assert_eq!(val(command(&mut s,id,10016,&[sur])),0);
+        assert_eq!(command(&mut s,id,10023,&[color,0,0,5,3,RGBA,UNSIGNED_BYTE,60]),[255,0,0,255].repeat(15));
+        let d=s.diagnostics(id).unwrap();
+        assert_eq!((d.config_queries,d.config_chosen,d.config_no_match,d.config_clears),(15,1,10,1));
+    }
+
+    #[test]
+    fn malformed_config_requests_fail_closed_and_legacy_does_not_advertise_configs() {
+        let valid=choose_words(&[(0x3033,1),(0x3040,0)],4,1);
+        let mut s=Session::with_configs();
+        for (at,val) in [(0,0),(6,8),(7,8),(8,257),(5,0)] {
+            let (_,id)=open(&mut s);
+            let mut a=valid.clone();
+            a[at]=val;
+            assert!(s.feed(id,&frame(10006,&a)).is_err());
+        }
+        let (_,id)=open(&mut s);
+        let unknown=choose_words(&[(0x1234567,0)],4,1);
+        let r=command(&mut s,id,10006,&unknown);
+        assert_eq!(word(&r,1) as i32,-0x3004);
+        assert_eq!(val(command(&mut s,id,10008,&[0,0,2])),0);
+        for mut s in [Session::new(),Session::with_triangles(),Session::with_textures()] {
+            let (_,id)=open(&mut s);
+            assert!(s.feed(id,&frame(10004,&[4])).is_err());
+        }
+    }
+    #[test]
+    fn config_frame_at_bound_is_consumed_and_over_bound_closes_only_that_pipe() {
+        let mut s=Session::with_configs();
+        let (_,id)=open(&mut s);
+        let pairs=vec![(0x3024,8);32];
+        let r=frame(10006,&choose_words(&pairs,4,1));
+        assert_eq!(r.len(),config::MAX_CHOOSE_FRAME);
+        let mut out=Vec::new();
+        for byte in r.chunks(1) {out.extend(s.feed(id,byte).unwrap());}
+        assert_eq!(word(&out,1) as i32,-0x3004,"duplicate attributes");
+        let (_,other)=open(&mut s);
+        let over=frame(10006,&choose_words(&vec![(0x3024,8);33],4,1));
+        assert!(s.feed(other,&over[..8]).is_err());
+        assert!(s.diagnostics(other).is_none());
+        assert_eq!(word(&command(&mut s,id,10004,&[4]),1),1);
     }
 
 }

@@ -23,3 +23,30 @@ Setiap baris mendefinisikan bukti yang harus dikumpulkan, bukan status selesai. 
 - **Smoke Linux:** tambahkan backend Rust VirtIO GPU 2D dengan region PCI, queue kontrol dan scanout terbatas. Buktikan driver DRM guest mengenali satu konektor, menulis buffer berpola, dan VMM membaca piksel yang sama setelah transfer dan flush. Ini bukti transport grafis, bukan screenshot Android.
 - **Kompatibilitas guest Android:** image ranchu 37.2 r8 menyertakan Composer3 ranchu dan driver EGL/Vulkan yang khusus ekosistem emulator. Backend 2D saja tidak membuktikan RenderEngine, allocator, atau komposer image tersebut kompatibel. Evaluasi jalur software rendering dari produk AOSP yang secara sengaja dibangun untuk antarmuka VMM ini jika image stok memerlukan renderer desktop eksternal. Definisikan HAL display, policy, dan rantai penandatanganan pada konfigurasi produk; jangan ubah partisi stok secara diam-diam.
 - **Syarat screenshot rilis:** tampilkan hanya piksel dari scanout guest Android yang benar-benar boot. Prototipe UI desktop dan hasil Linux diberi label sesuai asal.
+
+## Status verifikasi saat ini (branch native-vmm)
+
+| Komponen | Status |
+| --- | --- |
+| CPU/KVM, Linux PID 1, disk virtual dan PCI | Lulus pengujian GitHub Actions pada Linux x86-64 dengan KVM. |
+| Guest Android 17 AOSP stok | Init tahap pertama/kedua, pembacaan disk, mount `/data` terenkripsi melalui HVC, pengenalan kontrol VirtIO GPU, dan pertukaran awal Goldfish/RenderControl terbukti. Belum boot lengkap; EGL saat ini melaporkan belum tersedia. |
+| Renderer Rust | Fixture Linux KVM memverifikasi clear/scissor, shader terbatas, triangle, sampling tekstur RGBA dan alpha composition dari perintah guest nyata. Ini bukan implementasi lengkap GLES2/GLES3 atau bukti gambar Android. |
+| Input | Fixture Linux evdev tervalidasi; input aktual Android belum. |
+| SurfaceFlinger, SystemUI, startup Home | Belum lulus. |
+| APK dan MCP di VM independen | Belum lulus. Desktop dan MCP SDK-backed di rilis lama bukan bukti untuk engine baru. |
+| GApps/Play, distribusi, performa | Belum tersedia/belum diuji di engine independen. Lisensi dan distribusi Google tetap terpisah dari MIT project. |
+
+Bukti aktual pengujian: [stock AOSP control](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50952176489),
+[triangle](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50957368780),
+[texture/composition](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50958755864).
+Rincian kontrak ada di [stock Android graphics contract](stock-android-graphics-contract.md).
+
+## Gerbang sebelum disebut siap pakai
+
+1. Konfigurasi grafis yang sesuai dengan implementasi nyata, lifecycle buffer, sinkronisasi dan jalur presentation yang teruji; EGL/GLES hanya boleh mengiklankan fungsi yang benar-benar tersedia.
+2. Boot Android asli sampai SurfaceFlinger, SystemUI, `sys.boot_completed=1` dan Home tampil pada scanout. Simpan screenshot dari guest asli, bukan mockup.
+3. Install, launch, input dan penyimpanan ulang aplikasi uji dalam VM; MCP kemudian mengontrol VM yang dipilih dengan batas otorisasi jelas.
+4. Desktop Rust menyajikan VM independen melalui aplikasi yang dapat dibuka dari menu Linux, bukan SDK emulator lama. Uji start/stop, reset, crash, diagnostik dan penanganan perangkat tanpa KVM.
+5. Uji paket install/release, Linux lintas distribusi yang ditargetkan, arsitektur yang dinyatakan, serta pengukuran penggunaan RAM, waktu boot dan frame latency. Klaim GApps hanya jika distribusi dan boot benar-benar tersedia sesuai lisensi.
+
+Rilis SDK-backed lama tidak boleh dipasarkan sebagai engine independen baru. Jangan menyatakan "semua laptop", "paling ringan", atau "100% siap pakai" berdasarkan fixture kecil ataupun hasil CI tunggal.

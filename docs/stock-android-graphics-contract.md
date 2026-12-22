@@ -327,3 +327,36 @@ one-byte wrong expectation with the required specific error and exit
 status 1. This verifies real source texture sampling and composition
 over the Goldfish device; it is still an explicit bounded Linux fixture,
 not proof of Android EGL or a functioning Android desktop.
+
+### Real bounded configuration enumeration and selection
+
+The independent `goldfish-config-smoke` lane makes the existing Rust
+offscreen resource profile discoverable through RenderControl configuration
+queries, rather than having the guest hardcode the configuration index.
+It enumerates a concrete RGBA8888 offscreen profile with no depth,
+stencil, multisampling, window support or conformant client API claim;
+the requested attributes are matched against the actual available profile.
+A matching request selects the usable configuration, whereas an unsupported
+profile request returns no match. Real context and surface creation must
+use the selected configuration and the clear/readback proof requires
+actual resources created through that selection.
+
+Each independent Linux fixture performs the four configuration queries
+(number/attributes, packed table, a supported selection and a rejected
+selection), creates the chosen resources, drives the existing two
+clear/scissor patterns and verifies all 60 output bytes with an independent
+oracle. The wrong-byte holdout again changes only the guest expectation.
+This is a bounded fixture resource/configuration capability, not a claim
+of general EGL configuration or EGL/GLES conformance; stock Android's
+EGL-unavailable diagnostic and earlier fixture modes remain unchanged.
+
+Wire format follows the
+[QPR2 RenderControl encoder](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/renderControl_enc/renderControl_enc.cpp)
+and [guest display initialization](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/egl/eglDisplay.cpp):
+10004 returns the attribute count then config row count, 10005 returns
+the requested matrix bytes followed by number of rows, and 10006
+returns the requested config-index output slots followed by match count.
+The selected host profile is explicitly nonconformant
+(`EGL_RENDERABLE_TYPE=0`, `EGL_CONFORMANT=0`) and only supplies the
+implemented RGBA8 pbuffer-style storage. This avoids advertising
+full GLES2, a window, or a successful EGL version to the stock loader.

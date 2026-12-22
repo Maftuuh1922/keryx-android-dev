@@ -12,6 +12,9 @@ const REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=1\n";
 const HOLDOUT_REPLY: &[u8; 29] = b"NATIVE_GOLDFISH_PIPE_REPLY=0\n";
 const RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE=1";
 const HOLDOUT_RECEIPT: &[u8] = b"NATIVE_GOLDFISH_PIPE_HOLDOUT=1";
+const CONFIG_A:&[u8]=b"NATIVE_GOLDFISH_CONFIG_A=1";
+const CONFIG_B:&[u8]=b"NATIVE_GOLDFISH_CONFIG_B=1";
+const CONFIG_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_CONFIG_HOLDOUT=1";
 const TEXTURE_A:&[u8]=b"NATIVE_GOLDFISH_TEXTURE_A=1";
 const TEXTURE_B:&[u8]=b"NATIVE_GOLDFISH_TEXTURE_B=1";
 const TEXTURE_HOLDOUT:&[u8]=b"NATIVE_GOLDFISH_TEXTURE_HOLDOUT=1";
@@ -91,6 +94,10 @@ impl Run {
         Self {renderer:Some(RenderFixture::new(pattern,2)),..Self::new(false)}
     }
 
+    pub fn config(pattern:u8)->Self {
+        Self {renderer:Some(RenderFixture::new(pattern,3)),..Self::new(false)}
+    }
+
     pub fn stock() -> Self {
         Self {stock:Some(aosp_goldfish::StockRequests::default()),..Self::new(false)}
     }
@@ -131,7 +138,8 @@ impl Run {
         if !write && off==goldfish_pipe::REG_VERSION && data==goldfish_pipe::DEVICE_VERSION.to_le_bytes() {
             if let Some(render)=&self.renderer {
                 if !self.negotiated {
-                    if render.mode==2 {eprintln!("Goldfish texture driver evidence: driver 4 -> device 2");}
+                    if render.mode==3 {eprintln!("Goldfish config driver evidence: driver 4 -> device 2");}
+                    else if render.mode==2 {eprintln!("Goldfish texture driver evidence: driver 4 -> device 2");}
                     else if render.mode==1 {eprintln!("Goldfish triangle driver evidence: driver 4 -> device 2");}
                     else {eprintln!("Goldfish renderer driver evidence: driver 4 -> device 2");}
                 }
@@ -163,7 +171,9 @@ impl Run {
                     return Ok(());
                 }
                 if let Some(render)=&self.renderer {
-                    let pattern=if render.mode==2 {
+                    let pattern=if render.mode==3 {
+                        match &self.proof[..n] {CONFIG_A=>0,CONFIG_B=>1,CONFIG_HOLDOUT=>2,_=>return Ok(())}
+                    } else if render.mode==2 {
                         match &self.proof[..n] {TEXTURE_A=>0,TEXTURE_B=>1,TEXTURE_HOLDOUT=>2,_=>return Ok(())}
                     } else if render.mode==1 {
                         match &self.proof[..n] {TRIANGLE_A=>0,TRIANGLE_B=>1,TRIANGLE_HOLDOUT=>2,_=>return Ok(())}
@@ -270,6 +280,13 @@ impl Run {
                 return Err(invalid("Goldfish renderer receipt preceded complete real pixel read"));
             }
             if pattern!=render.pattern {return Err(invalid("Goldfish renderer guest receipt differs from selected fixture"));}
+            if render.mode==3 {
+                eprintln!("Goldfish config evidence: live PUID, 4 config queries, 1 selected, 1 no match, 2 selected-config clears, 1 flush, 60 actual RGBA bytes read");
+                let line=match pattern {0=>CONFIG_A,1=>CONFIG_B,_=>CONFIG_HOLDOUT};
+                eprintln!("Goldfish config guest receipt: {}",std::str::from_utf8(line).expect("static receipt"));
+                if pattern==2 {return Err(invalid("Goldfish config holdout reached guest, but expected pixels differ"));}
+                return Ok(true);
+            }
             if render.mode==2 {
                 eprintln!("Goldfish texture evidence: live PUID, 2 compiled shaders, 1 linked program, 1 texture upload (16 bytes), 1 clear, 1 textured draw, 1 flush, 192 actual RGBA bytes read");
                 let line=match pattern {0=>TEXTURE_A,1=>TEXTURE_B,_=>TEXTURE_HOLDOUT};
@@ -378,6 +395,8 @@ fn expected_texture(pattern:u8)->[u8;192] {
 
 fn matches_counts(mode:u8,d:fixture_gl::Progress)->bool {
     match mode {
+        3=> d.config_queries==4 && d.config_chosen==1 && d.config_no_match==1 &&
+            d.config_clears==2 && d.clears==2 && d.flushes==1 && d.readbacks==1 && d.draws==0,
         2=> d.clears==1 && d.flushes==1 && d.readbacks==1 && d.draws==1 &&
             d.compiled_shaders==2 && d.linked_programs==1 && d.texture_uploads==1 &&
             d.texture_upload_bytes==16 && d.textured_draws==1,
@@ -389,6 +408,7 @@ fn matches_counts(mode:u8,d:fixture_gl::Progress)->bool {
 impl RenderFixture {
     fn new(pattern:u8,mode:u8)->Self {
         let mut session=match mode {
+            3=>fixture_gl::Session::with_configs(),
             2=>fixture_gl::Session::with_textures(),
             1=>fixture_gl::Session::with_triangles(),
             _=>fixture_gl::Session::new(),
@@ -529,6 +549,17 @@ mod tests {
         assert_eq!(&a[188..192],&[0,0,255,255]);
         assert_eq!(&b[0..4],&[147,237,217,255]);
         assert_eq!(&b[188..192],&[219,209,254,255]);
+    }
+
+    #[test]
+    fn config_fixture_receipt_alone_cannot_replace_real_selected_clear_counts() {
+        let mut run=Run::config(2);
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_DRIVER=1\n").unwrap();
+        run.out_port(DEBUG_PORT,1,b"NATIVE_GOLDFISH_CONFIG_HOLDOUT=1\n").unwrap();
+        assert_eq!(run.render_receipt,Some(2));
+        assert!(!run.renderer.as_ref().unwrap().complete);
+        assert!(!matches_counts(3,fixture_gl::Progress::default()));
+        assert_eq!(expected_scene(2),expected_scene(0));
     }
 
     #[test]
