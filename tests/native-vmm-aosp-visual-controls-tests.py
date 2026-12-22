@@ -37,6 +37,28 @@ class VisualControls(unittest.TestCase):
         res=run([m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]+[V["HOST_NO_FRAME"]],"host-positive",1)
         self.assertEqual(res[:2],(1,False));self.assertEqual(res[2]["status"],"real_driver_no_guest_scanout_observed")
         self.assertTrue(res[2]["make_current_read"]);self.assertGreater(res[2]["actual_guest_error_replies"],0)
+    def test_surface_attachment_and_copy_are_never_screen_evidence(self):
+        nobuf=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]+[V["HOST_NO_FRAME"]]
+        # Prior real run 50978164916 had 21 shared-ID deliveries/ref-pipe lifetimes
+        # and refusals on 10015. They prove neither a surface attachment nor a flush.
+        prior="AOSP stock color-buffer diagnostic: creates=21 create-failures=0 guest-id-reads=21 ref-binds=21 ref-closes=21 ref-rejections=0 live-buffers=0 storage-bytes=0"
+        receipt="AOSP stock EGL decoder refused channel: opcode=Some(10015)"
+        bind,flush,pre=V["SURFACE_BIND"],V["SURFACE_FLUSH"],V["SURFACE_PREFIX"]
+        bound=pre+"bind-requests=3 binds=2 bind-rejections=1 flush-requests=0 flushes=0 flush-rejections=0 flushed-bytes=0"
+        copied=bound.replace("flush-requests=0 flushes=0","flush-requests=1 flushes=1").replace("flushed-bytes=0","flushed-bytes=1228800")
+        for extra,b,f,st in (([prior,receipt],False,False,"absent"),([bind,bound],True,False,"valid"),
+                            ([bind,flush,copied],True,True,"valid"),([flush,bind,copied],True,False,"valid"),
+                            ([bind,copied],True,False,"valid"),([copied],False,False,"valid")):
+            rc,png,report=run(nobuf+extra,"host-positive",1)
+            self.assertEqual((rc,png,report["verified"]),(1,False,False))
+            self.assertEqual((report["stock_surface_color_attachment_observed"],report["stock_surface_color_mesa_copy_observed"],
+                              report["stock_surface_color_counter_status"]),(b,f,st))
+        for bad in ([copied,copied],[copied+" private"],[copied.replace("1228800","3")],
+                    [copied.replace("binds=2","binds=3")],[copied.replace("1228800","18446744073709551616")]):
+            diag=V["surface_diagnostic"]([bind,flush]+bad)
+            self.assertEqual(diag["stock_surface_color_counter_status"],"invalid_or_ambiguous")
+            self.assertIsNone(diag["stock_surface_color_counters"]);self.assertFalse(diag["stock_surface_color_mesa_copy_observed"])
+        self.assertEqual(V["surface_diagnostic"](["AOSP guest COM1 diagnostic: "+copied])["stock_surface_color_counter_status"],"absent")
     def test_legacy_control_is_not_an_image_and_does_not_mask_failures(self):
         rc,png,r=run(legacy,"legacy-negative",1)
         self.assertEqual((rc,png,r["negative_control_verified"],r["verified"]),(0,False,True,False))

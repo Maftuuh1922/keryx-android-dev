@@ -114,6 +114,8 @@ impl StockRequests {
             if b.color_mode {if let Some(p)=b.session.color_buffer_progress(){
                 eprintln!("AOSP stock color-buffer diagnostic: creates={} create-failures={} guest-id-reads={} ref-binds={} ref-closes={} ref-rejections={} live-buffers={} storage-bytes={}",
                     p.creates,p.create_failures,b.color_receipts,p.ref_binds,p.ref_closes,p.ref_rejections,p.live_buffers,p.storage_bytes);
+                eprintln!("AOSP stock surface-color diagnostic: bind-requests={} binds={} bind-rejections={} flush-requests={} flushes={} flush-rejections={} flushed-bytes={}",
+                    p.surface_bind_requests,p.surface_binds,p.surface_bind_rejections,p.surface_flush_requests,p.surface_flushes,p.surface_flush_rejections,p.driver_bytes);
             }}
             if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }
@@ -498,6 +500,16 @@ impl Bootstrap {
                                         b.pairs,b.surface_mask,b.api_mask,b.flags,b.result,b.with_output>a.with_output);
                                 }
                             }
+                        }
+                    }
+                    // 10015 and 10031 are void: proof is the successful real
+                    // operation, not an invented response read by the guest.
+                    if let (Some(old),Some(now))=(colors_before,self.session.color_buffer_progress()){
+                        if old.surface_binds==0 && now.surface_binds>0 {
+                            eprintln!("AOSP stock surface color: actual shared buffer attached to a real surface");
+                        }
+                        if old.surface_flushes==0 && now.surface_flushes>0 && now.driver_bytes>0 {
+                            eprintln!("AOSP stock surface color: actual Mesa pixels copied into the attached buffer");
                         }
                     }
                     if reply.is_empty() {continue;}
@@ -903,6 +915,24 @@ mod tests {
             assert_eq!(word(&read(&mut d,&mut r,&mut stock,1,4)),handle);
             write(&mut d,&mut r,&mut stock,3,&handle.to_le_bytes());
             assert!(stock.color_ref_proof());
+            // The guest attaches the real shared buffer BEFORE make-current.
+            write(&mut d,&mut r,&mut stock,1,&words(&[10008,20,0,0,2]));
+            let ctx=word(&read(&mut d,&mut r,&mut stock,1,4));assert_ne!(ctx,0);
+            write(&mut d,&mut r,&mut stock,1,&words(&[10010,20,0,4,4]));
+            let surface=word(&read(&mut d,&mut r,&mut stock,1,4));assert_ne!(surface,0);
+            write(&mut d,&mut r,&mut stock,1,&words(&[10015,16,surface,handle]));
+            assert_eq!(stock.bootstrap.as_ref().unwrap().session.color_buffer_progress().unwrap().surface_binds,1);
+            write(&mut d,&mut r,&mut stock,1,&words(&[10017,20,ctx,surface,surface]));
+            assert_eq!(word(&read(&mut d,&mut r,&mut stock,1,4)),1);
+            write(&mut d,&mut r,&mut stock,1,&words(&[2064,24,0,1f32.to_bits(),0,1f32.to_bits()]));
+            write(&mut d,&mut r,&mut stock,1,&words(&[2063,12,0x4000]));
+            write(&mut d,&mut r,&mut stock,1,&words(&[10031,12,surface]));
+            let p=stock.bootstrap.as_ref().unwrap().session.color_buffer_progress().unwrap();
+            assert_eq!((p.surface_flushes,p.driver_bytes),(1,64));
+            // Async 10031 has no payload. A subsequent read returns exactly
+            // the independently predicted driver-rendered pixels, not a status.
+            write(&mut d,&mut r,&mut stock,1,&words(&[10023,40,handle,0,0,4,4,0x1908,0x1401,64]));
+            assert_eq!(read(&mut d,&mut r,&mut stock,1,64),[0,255,0,255].repeat(16));
             assert_eq!(cmd(&mut d,&mut r,0,2),0);
             stock.receive(&mut d,true).unwrap();
             assert!(stock.bootstrap.as_ref().unwrap().session.color_buffer_live(handle));

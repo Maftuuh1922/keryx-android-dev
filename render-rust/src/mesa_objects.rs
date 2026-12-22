@@ -5,18 +5,27 @@ use crate::gl_objects::{self as obj,Command as Obj,Kind};
 type Dim=(u32,u32);
 // NULL allocation does not initialize GL pixels. Keep provenance per texel:
 // no readback of uninitialized storage, including retained/deleted attachments.
-#[derive(Clone)]struct Coverage{dim:Dim,rows:[u64;64]}
-impl Default for Coverage{fn default()->Self{Self{dim:(0,0),rows:[0;64]}}}
+#[derive(Clone,Default)]struct Coverage{dim:Dim,stride:usize,rows:Vec<u64>}
 impl Coverage{
-    fn alloc(&mut self,dim:Dim,known:bool){self.dim=dim;self.rows.fill(if known{u64::MAX}else{0});}
-    fn mask(x:u32,w:u32)->u64{(if w==64{u64::MAX}else{(1u64<<w)-1})<<x}
+    fn alloc(&mut self,dim:Dim,known:bool){
+        debug_assert!(crate::color_registry::surface_size(dim.0,dim.1));
+        self.dim=dim;self.stride=dim.0.div_ceil(64) as usize;
+        self.rows=vec![if known{u64::MAX}else{0};self.stride*dim.1 as usize];
+    }
+    fn tile_mask(x:u32,end:u32,t:u32)->u64{
+        let l=x.saturating_sub(64*t);let r=(end-64*t).min(64);
+        (u64::MAX<<l)&(u64::MAX>>(64-r))
+    }
     fn cover(&mut self,x:u32,y:u32,w:u32,h:u32){
         if w==0||h==0||!contains_rect(Some(self.dim),x,y,w,h){return;}
-        let mask=Self::mask(x,w);for row in &mut self.rows[y as usize..(y+h) as usize]{*row|=mask;}
+        for row in y..y+h{for t in x/64..=(x+w-1)/64{
+            self.rows[row as usize*self.stride+t as usize]|=Self::tile_mask(x,x+w,t);
+        }}
     }
     fn ready(&self,x:u32,y:u32,w:u32,h:u32)->bool{
         if !contains_rect(Some(self.dim),x,y,w,h)||w==0||h==0{return false;}
-        let mask=Self::mask(x,w);self.rows[y as usize..(y+h) as usize].iter().all(|row|row&mask==mask)
+        (y..y+h).all(|row|(x/64..=(x+w-1)/64).all(|t|{
+            let m=Self::tile_mask(x,x+w,t);self.rows[row as usize*self.stride+t as usize]&m==m}))
     }
     fn clear_box(&mut self,b:Option<[i32;4]>){
         let (w,h)=(self.dim.0 as i64,self.dim.1 as i64);

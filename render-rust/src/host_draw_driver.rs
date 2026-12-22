@@ -108,6 +108,52 @@ impl Driver{
         }
         self.r=Default::default();
     }
+    // Called only across a typed, lease-checked host channel, never by private wire opcodes.
+    pub(crate) fn shared_surface(&mut self,surf:u32,new_dim:Option<(u32,u32)>)->R<Vec<u8>>{
+        let(egl,gl,d,r)=(&self.egl,&self.gl,&mut self.d,&mut self.r);
+        if surf==0||r.surf!=surf||d.surface.is_null(){return Err(fail("unknown owned EGL surface"));}
+        if let Some((w,h))=new_dim{
+            if !crate::color_registry::surface_size(w,h){return Err(fail("pbuffer backing size quota"));}
+            if (w,h)!=(r.w,r.h){
+                let attrs=[0x3057,w as i32,0x3056,h as i32,END];
+                let next=call!(egl,"eglCreatePbufferSurface",fn(P,P,*const i32)->P;d.display,self.cfg,attrs.as_ptr());
+                if next.is_null(){return Err(fail("driver rejected pbuffer resize"));}
+                for(name,size)in [(0x3057,w),(0x3056,h)]{let mut got=0;
+                    if call!(egl,"eglQuerySurface",fn(P,P,i32,*mut i32)->B;d.display,next,name,&mut got)==0||got!=size as i32{
+                        unsafe{(d.del_surface)(d.display,next);}return Err(fail("driver pbuffer size mismatch"));
+                    }
+                }
+                if r.current&&unsafe{(d.unbind)(d.display,next,next,d.context)}==0{
+                    unsafe{(d.del_surface)(d.display,next);}return Err(fail("driver refused resized current target"));
+                }
+                let old=std::mem::replace(&mut d.surface,next);unsafe{(d.del_surface)(d.display,old);}
+                r.w=w;r.h=h;r.back.alloc((w,h),false);r.dirty=false;
+            }
+            return Ok(Vec::new());
+        }
+        if !r.current||!r.dirty||!r.back.ready(0,0,r.w,r.h){
+            return Err(fail("flush needs actual current draw surface with fully defined pixels"));
+        }
+        let mut pixels=vec![0u8;(r.w*r.h*4) as usize];
+        if r.api==1{
+            let rd=legacy_symbol!(egl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->());
+            let err=legacy_symbol!(egl,"glGetError",fn()->u32);
+            unsafe{rd(0,0,r.w as i32,r.h as i32,0x1908,0x1401,pixels.as_mut_ptr().cast());if err()!=0{return Err(fail("driver ES1 capture failed"));}}
+        }else{
+            let bind=symbol!(gl,"glBindFramebuffer",fn(u32,u32)->());
+            let read=symbol!(gl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->());
+            let err=symbol!(gl,"glGetError",fn()->u32);
+            let previous=r.objects.fb_id(r.objects.fb)?;
+            unsafe{
+                if previous!=0{bind(0x8d40,0);}
+                let bind_err=err();
+                if bind_err==0{read(0,0,r.w as i32,r.h as i32,0x1908,0x1401,pixels.as_mut_ptr().cast());}
+                let read_err=err();if previous!=0{bind(0x8d40,previous);}
+                if bind_err!=0||read_err!=0||err()!=0{return Err(fail("driver default framebuffer capture failed"));}
+            }
+        }
+        Ok(pixels)
+    }
     pub(crate) fn execute(&mut self,op:u32,p:&[u8])->R<(Vec<u8>,Progress)>{
         let answer=self.run(op,p)?;
         Ok((answer,self.r.progress))
@@ -123,7 +169,7 @@ impl Driver{
                 if ctx.is_null(){return Err(fail("actual guest EGL context creation failed"));}
                 d.context=ctx;r.api=a(2);r.ctx=r.id()?;return Ok(scalar(r.ctx));
             }
-            10010 if r.surf==0 && a(0)==0 && sizes(a(1),a(2))=>{
+            10010 if r.surf==0 && a(0)==0 && crate::color_registry::surface_size(a(1),a(2))=>{
                 let attrs=[0x3057,a(1) as i32,0x3056,a(2) as i32,END];
                 let surf=call!(egl,"eglCreatePbufferSurface",fn(P,P,*const i32)->P;d.display,self.cfg,attrs.as_ptr());
                 if surf.is_null(){return Err(fail("actual guest pbuffer creation failed"));}

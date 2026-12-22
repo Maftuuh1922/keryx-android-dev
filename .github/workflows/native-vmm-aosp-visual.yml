@@ -60,6 +60,12 @@ jobs:
             cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target \
               stock_color_refcount_needs_dma_read_and_survives_creator_until_fd_close -- --include-ignored | tee "$tlog"
           grep -Eq '^test ([[:alnum:]_]+::)*stock_color_refcount_needs_dma_read_and_survives_creator_until_fd_close \.\.\. ok$' "$tlog"
+          # This test exercises real Mesa readback/rotation, not an Android screen.
+          slog=$(mktemp "$RUNNER_TEMP/surface-color.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
+              stock_mesa_shared_surface_attach_flush_and_rotation -- --ignored | tee "$slog"
+          grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_shared_surface_attach_flush_and_rotation \.\.\. ok$' "$slog"
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
           fixture=$(mktemp -d "$RUNNER_TEMP/aosp-visual.XXXXXXXX")
           printf 'AOSP_VISUAL_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"

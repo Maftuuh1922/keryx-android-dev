@@ -149,6 +149,7 @@ pub struct Ingress {
 impl Ingress {
     fn command_size(&self,op:u32,n:usize)->Option<usize>{
         if self.colors{
+            if op==10031{return Some(12);}
             if op==10035{return Some(24);}
             if op==10024{return (40..=40+16*1024).contains(&n).then_some(n);}
         }

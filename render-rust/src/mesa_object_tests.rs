@@ -101,3 +101,52 @@ fn stock_shared_color_creation_transfer_ref_fd_and_close(){
     assert!(s.close_color_ref(31));assert!(!s.close_color_ref(31));assert_eq!(s.color_buffer_progress().unwrap().storage_bytes,0);
     assert!(s.feed(b,&packet(10023,&region,&[])).is_err());
 }
+
+#[test]
+#[cfg(target_os="linux")]
+#[ignore="actual system EGL surface, default framebuffer readback, and native color lifetime"]
+fn stock_mesa_shared_surface_attach_flush_and_rotation(){
+    fn proc(s:&mut Session)->(PipeId,PipeId,PipeId){
+        let own=s.create_owner().unwrap();let reg=s.open_pipe(own).unwrap();
+        let mut hello=b"pipe:GLProcessPipe\0".to_vec();hello.extend(100u32.to_le_bytes());
+        let puid=u64::from_le_bytes(s.feed(reg,&hello).unwrap().try_into().unwrap());
+        let mut thread=||{let p=s.open_pipe(own).unwrap();let mut h=b"pipe:opengles\0".to_vec();h.extend([0;4]);s.feed(p,&h).unwrap();
+            send(s,p,10033,&[puid as u32,(puid>>32)as u32]);p};
+        (reg,thread(),thread())
+    }
+    let mut s=Session::with_host_color_buffers().unwrap();
+    let(alloc_reg,allocator,_)=proc(&mut s);let(_,gl,other_thread)=proc(&mut s);let(_,reader,_)=proc(&mut s);
+    let c=value(&mut s,gl,10008,&[0,0,2]);let f=value(&mut s,gl,10010,&[0,4,4]);
+    let a=value(&mut s,allocator,10035,&[65,3,RGBA,0]);let b=value(&mut s,allocator,10035,&[65,3,RGBA,0]);
+    assert!(c>0 && f>0 && a>0 && b>a);
+    s.bind_color_ref(51,a).unwrap();s.bind_color_ref(52,b).unwrap();
+    assert!(send(&mut s,gl,10015,&[f,a]).is_empty()); // genuine resize from 4×4, before makeCurrent
+    assert!(s.close_pipe(alloc_reg)); // only FDs and attached surface retain the allocator targets
+    assert_eq!(value(&mut s,gl,10017,&[c,f,f]),1);
+    assert_eq!(value(&mut s,other_thread,10016,&[f]),u32::MAX); // not the surface's bound render thread
+    assert_eq!(value(&mut s,gl,10016,&[f]),u32::MAX); // no defined driver pixels yet
+    let one=1f32.to_bits();
+    send(&mut s,gl,2090,&[0x0c11]);send(&mut s,gl,2144,&[63,0,2,1]);
+    send(&mut s,gl,2064,&[one,0,0,one]);send(&mut s,gl,2063,&[0x4000]);
+    assert_eq!(value(&mut s,gl,10016,&[f]),u32::MAX); // partial defined pixels, crosses coverage word
+    send(&mut s,gl,2086,&[0x0c11]);send(&mut s,gl,2064,&[0,one,0,one]);send(&mut s,gl,2063,&[0x4000]);
+    send(&mut s,gl,2090,&[0x0c11]);send(&mut s,gl,2064,&[one,0,0,one]);send(&mut s,gl,2063,&[0x4000]);
+    // Leave an actual nondefault FBO bound. The readback must sample default and restore the real guest FBO.
+    let(_,fb)=create_target(&mut s,gl,2,2);
+    assert!(send(&mut s,gl,10031,&[f]).is_empty());
+    assert_eq!(value(&mut s,gl,2111,&[0x8ca6,4]),fb);
+    let rect=|cb|[cb,0,0,65,3,RGBA,BYTE,65*3*4];
+    let mut expected=[0,255,0,255].repeat(65*3);expected[63*4..65*4].copy_from_slice(&[255,0,0,255,255,0,0,255]);
+    assert_eq!(send(&mut s,reader,10023,&rect(a)),expected);
+    assert!(s.close_color_ref(51));assert!(s.color_buffer_live(a),"surface pin retains storage");
+    send(&mut s,gl,10015,&[f,b]);assert!(!s.color_buffer_live(a),"rotation releases old pin");
+    send(&mut s,gl,2052,&[FBO,0]);send(&mut s,gl,2086,&[0x0c11]);
+    send(&mut s,gl,2064,&[0,0,one,one]);send(&mut s,gl,2063,&[0x4000]);
+    assert_eq!(value(&mut s,gl,10016,&[f]),0);
+    assert_eq!(send(&mut s,reader,10023,&rect(b)),[0,0,255,255].repeat(65*3));
+    let d=s.color_buffer_progress().unwrap();assert_eq!((d.surface_bind_requests,d.surface_binds,d.surface_bind_rejections),(2,2,0));
+    assert_eq!((d.surface_flush_requests,d.surface_flushes,d.surface_flush_rejections,d.driver_bytes),(5,2,3,2*65*3*4));
+    assert_eq!(value(&mut s,gl,10017,&[0,0,0]),1);
+    assert!(s.close_color_ref(52));assert!(s.color_buffer_live(b));
+    send(&mut s,gl,10011,&[f]);assert!(!s.color_buffer_live(b));assert_eq!(s.color_buffer_progress().unwrap().storage_bytes,0);
+}

@@ -25,6 +25,29 @@ GLES = runpy.run_path(str(Path(__file__).with_name("native-vmm-aosp-host-gles-ev
 MAX_LOG = 4 << 20
 MAX_W, MAX_H = 1920, 1080
 
+SURFACE_BIND = "AOSP stock surface color: actual shared buffer attached to a real surface"
+SURFACE_FLUSH = "AOSP stock surface color: actual Mesa pixels copied into the attached buffer"
+SURFACE_PREFIX = "AOSP stock surface-color diagnostic: "
+SURFACE_KEYS = ("bind-requests","binds","bind-rejections","flush-requests","flushes","flush-rejections","flushed-bytes")
+SURFACE_RE = re.compile(re.escape(SURFACE_PREFIX)+" ".join(key+r"=(0|[1-9][0-9]{0,19})" for key in SURFACE_KEYS))
+
+def surface_diagnostic(lines):
+    """Report native completion separately from requests. Neither async operation is a scanout."""
+    candidates=[line for line in lines if line.startswith(SURFACE_PREFIX)]
+    snapshots=[SURFACE_RE.fullmatch(line) for line in candidates]
+    values=tuple(map(int,snapshots[0].groups())) if len(snapshots)==1 and snapshots[0] else ()
+    counters=None
+    if values and max(values)<1<<64:
+        br,b,be,fr,f,fe,n=values
+        if br==b+be and fr==f+fe and (n==0 if f==0 else b>0 and n>=4*f and n%4==0):
+            counters=dict(zip(SURFACE_KEYS,values))
+    bind=bool(counters and counters["binds"] and lines.count(SURFACE_BIND)==1)
+    flush=bool(bind and counters["flushes"] and lines.count(SURFACE_FLUSH)==1
+               and lines.index(SURFACE_BIND)<lines.index(SURFACE_FLUSH))
+    return dict(stock_surface_color_counters=counters,
+                stock_surface_color_counter_status=("valid" if counters is not None else "invalid_or_ambiguous" if candidates else "absent"),
+                stock_surface_color_attachment_observed=bind,stock_surface_color_mesa_copy_observed=flush)
+
 
 class Invalid(Exception):
     """Only fixed public diagnostic codes may be passed to this exception."""
@@ -82,6 +105,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
+    report.update(surface_diagnostic(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

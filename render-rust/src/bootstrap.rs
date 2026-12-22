@@ -192,7 +192,7 @@ impl Session {
         Ok(Self{host:Some(host),context:Some(context),mode:BootstrapMode::ControlDiagnostics,..Default::default()})
     }
     pub fn with_host_color_buffers()->std::io::Result<Self>{
-        let mut s=Self::with_host_context()?;s.colors=Some(Default::default());Ok(s)
+        let mut s=Self::with_host_context()?;s.context.as_mut().unwrap().window_sizes=true;s.colors=Some(Default::default());Ok(s)
     }
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
     pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}
@@ -428,7 +428,11 @@ impl Session {
                     };
                     let out=if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10012|10035|10023|10024)){
                         r.execute(puid,op,body)?
-                    }else{self.context.as_mut().unwrap().execute(puid,id,op,body)?};
+                    }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10015|10016|10031)){
+                        r.surface_op(self.context.as_mut().unwrap(),puid,id,op,body)?
+                    }else{let out=self.context.as_mut().unwrap().execute(puid,id,op,body)?;
+                        if op==10011{if let Some(r)=self.colors.as_mut(){r.detach(puid,u32::from_le_bytes(body[..4].try_into().unwrap()));}}
+                        out};
                     append_bytes(&mut reply,pipe.output_bytes,&out)?;
                     let value=||if out.len()==4 {u32::from_le_bytes(out[..4].try_into().unwrap())}else{0};
                     let d=&mut pipe.host_progress;

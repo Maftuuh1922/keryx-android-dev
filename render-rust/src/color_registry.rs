@@ -11,12 +11,15 @@ const RGBA:u32=0x1908;const RGBA8:u32=0x8058;const BYTE:u32=0x1401;
 pub struct ColorBufferProgress{
     pub creates:u32,pub create_failures:u32,pub ref_binds:u32,pub ref_closes:u32,pub ref_rejections:u32,
     pub live_buffers:u32,pub storage_bytes:u64,pub last_created:u32,pub last_bound:u32,pub last_closed:u32,
+    pub surface_bind_requests:u32,pub surface_binds:u32,pub surface_bind_rejections:u32,
+    pub surface_flush_requests:u32,pub surface_flushes:u32,pub surface_flush_rejections:u32,pub driver_bytes:u64,
     pub writes:u32,pub written_bytes:u64,pub reads:u32,pub read_bytes:u64,pub orphan_releases:u32,
 }
-struct Color{w:usize,h:usize,creator:u64,reference:Option<u32>,bytes:Vec<u8>,defined:Vec<u64>}
+struct Color{w:usize,h:usize,creator:u64,retired:bool,reference:Option<u32>,bytes:Vec<u8>,defined:Vec<u64>}
 #[derive(Default)]pub(crate) struct Registry{
-    last:u32,colors:BTreeMap<u32,Color>,refs:BTreeMap<u32,u32>,pub(crate) progress:ColorBufferProgress,
+    last:u32,colors:BTreeMap<u32,Color>,refs:BTreeMap<u32,u32>,surfaces:BTreeMap<(u64,u32),u32>,pub(crate) progress:ColorBufferProgress,
 }
+pub(crate) fn surface_size(w:u32,h:u32)->bool{w>0&&h>0&&w<=MAX_SIDE as u32&&h<=MAX_SIDE as u32&&u64::from(w)*u64::from(h)*4<=IMAGE_BYTES as u64}
 fn checked_vec<T:Default+Clone>(n:usize)->Option<Vec<T>>{let mut v=Vec::new();v.try_reserve_exact(n).ok()?;v.resize(n,T::default());Some(v)}
 fn word(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[4*i..4*i+4].try_into().unwrap())}
 impl Registry{
@@ -28,12 +31,12 @@ impl Registry{
         if n>IMAGE_BYTES||(self.progress.storage_bytes as usize).checked_add(n)?>VM_BYTES{return None;}
         let seq=self.last.checked_add(1)?.min(0x3fff_ffff);if seq==self.last{return None;}
         let id=0x4000_0000|seq;let bytes=checked_vec(n)?;let defined=checked_vec(px.div_ceil(64))?;
-        self.colors.insert(id,Color{w,h,creator:puid,reference:None,bytes,defined});self.last=seq;
+        self.colors.insert(id,Color{w,h,creator:puid,retired:false,reference:None,bytes,defined});self.last=seq;
         self.progress.creates=self.progress.creates.saturating_add(1);self.progress.live_buffers+=1;
         self.progress.storage_bytes+=n as u64;self.progress.last_created=id;Some(id)
     }
     pub(crate) fn bind(&mut self,pipe:u32,id:u32)->Result<(),Fault>{
-        if self.refs.contains_key(&pipe)||self.colors.get(&id).map_or(true,|c|c.reference.is_some()){
+        if self.refs.contains_key(&pipe)||self.colors.get(&id).map_or(true,|c|c.reference.is_some()||c.retired){
             self.progress.ref_rejections=self.progress.ref_rejections.saturating_add(1);return Err(Fault::Unsupported);
         }
         self.colors.get_mut(&id).unwrap().reference=Some(pipe);self.refs.insert(pipe,id);
@@ -41,15 +44,56 @@ impl Registry{
     }
     pub(crate) fn close(&mut self,pipe:u32)->bool{
         let Some(id)=self.refs.remove(&pipe)else{return false;};debug_assert_eq!(self.colors[&id].reference,Some(pipe));
-        self.remove(id);self.progress.ref_closes=self.progress.ref_closes.saturating_add(1);self.progress.last_closed=id;true
+        let c=self.colors.get_mut(&id).unwrap();c.reference=None;c.retired=true;self.collect(id);self.progress.ref_closes=self.progress.ref_closes.saturating_add(1);self.progress.last_closed=id;true
+    }
+    fn collect(&mut self,id:u32){
+        if self.colors.get(&id).is_some_and(|c|c.retired&&c.reference.is_none())&&!self.surfaces.values().any(|&v|v==id){self.remove(id);}
+    }
+    pub(crate) fn detach(&mut self,puid:u64,surface:u32){
+        if let Some(id)=self.surfaces.remove(&(puid,surface)){self.collect(id);}
+    }
+    // The renderer lease validates the actual EGL surface before committing a new pin.
+    // Surface ownership keeps the target alive even after the transferred native fd closes.
+    pub(crate) fn surface_op(&mut self,host:&mut crate::host_context::Host,puid:u64,pipe:crate::bootstrap::PipeId,op:u32,b:&[u8])->Result<Vec<u8>,Fault>{
+        let fail=||Fault::RendererOpcode{opcode:op};let surf=word(b,0);let key=(puid,surf);
+        if op==10015{
+            self.progress.surface_bind_requests=self.progress.surface_bind_requests.saturating_add(1);
+            let cb=word(b,1);
+            let bound=(||{
+                let c=self.colors.get(&cb).ok_or_else(fail)?;
+                if self.surfaces.get(&key)!=Some(&cb)&&(c.retired||c.creator!=puid&&c.reference.is_none()){return Err(fail());}
+                host.shared_surface(puid,pipe,surf,Some((c.w as u32,c.h as u32))).map_err(|_|fail())?;
+                if let Some(old)=self.surfaces.insert(key,cb){self.collect(old);}
+                Ok(Vec::new())
+            })();
+            if bound.is_ok(){self.progress.surface_binds=self.progress.surface_binds.saturating_add(1);}
+            else{self.progress.surface_bind_rejections=self.progress.surface_bind_rejections.saturating_add(1);}
+            return bound;
+        }
+        self.progress.surface_flush_requests=self.progress.surface_flush_requests.saturating_add(1);
+        let written=(||{
+            let id=*self.surfaces.get(&key).ok_or_else(fail)?;
+            let c=self.colors.get_mut(&id).ok_or_else(fail)?;
+            let rgba=host.shared_surface(puid,pipe,surf,None).map_err(|_|fail())?;
+            if rgba.len()!=c.bytes.len(){return Err(fail());}
+            // Same GL bottom-up row convention as rcReadColorBuffer; no orientation flip.
+            c.bytes=rgba;c.defined.fill(u64::MAX);Ok(c.bytes.len())
+        })();
+        match written{
+            Ok(n)=>{self.progress.surface_flushes=self.progress.surface_flushes.saturating_add(1);self.progress.driver_bytes=self.progress.driver_bytes.saturating_add(n as u64);
+                Ok(if op==10016{0i32.to_le_bytes().to_vec()}else{Vec::new()})}
+            Err(e)=>{self.progress.surface_flush_rejections=self.progress.surface_flush_rejections.saturating_add(1);
+                if op==10016{Ok((-1i32).to_le_bytes().to_vec())}else{Err(e)}}
+        }
     }
     fn remove(&mut self,id:u32){
         if let Some(c)=self.colors.remove(&id){self.progress.live_buffers-=1;self.progress.storage_bytes-=c.bytes.len() as u64;}
     }
     pub(crate) fn release_creator(&mut self,puid:u64){
         // A transferred native fd can survive exit of its creating process.
+        let surfaces:Vec<_>=self.surfaces.keys().filter(|(p,_)|*p==puid).copied().collect();for(p,s)in surfaces{self.detach(p,s);}
         let dead:Vec<_>=self.colors.iter().filter(|(_,c)|c.creator==puid&&c.reference.is_none()).map(|(&id,_)|id).collect();
-        for id in dead{self.remove(id);self.progress.orphan_releases=self.progress.orphan_releases.saturating_add(1);}
+        for id in dead{self.colors.get_mut(&id).unwrap().retired=true;self.collect(id);self.progress.orphan_releases=self.progress.orphan_releases.saturating_add(1);}
     }
     pub(crate) fn execute(&mut self,puid:u64,op:u32,b:&[u8])->Result<Vec<u8>,Fault>{
         let fault=||Fault::RendererOpcode{opcode:op};let a=|i|word(b,i);

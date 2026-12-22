@@ -785,3 +785,22 @@ actual complete nonuniform guest scanout, not merely an initialized
 buffer, successful EGL, or a receipt message. Native-handle import,
 pixel provenance, HWC posting, and Android Launcher remain separate
 requirements.
+
+Stock visual CI [50978164916](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50978164916)
+passed the isolated host transport test after installing signed Mesa
+runtime libraries. Actual Android then created 21 color buffers, read
+21 returned handles, attached 21 refcount FDs and closed all 21, with
+no allocation or refcount rejection and no leaked storage. The first
+16 recorded refused requests were all rcSetWindowColorBuffer (10015).
+The stock system image remained unchanged. This is direct evidence of
+the next missing graphics operation, not proof of a frame.
+
+QPR2 also attaches color buffers to offscreen pbuffers. A validated
+10015 attaches the requested extant color buffer to an actual surface;
+it does not create pixels. 10016 is the synchronous flush with an i32
+status, 10031 is asynchronous with no guest reply. A successful flush
+requires actual Mesa-rendered, fully defined pixels read from the
+bound draw surface and copied into that same live registry buffer.
+A successful attach or flush is still not a primary-display HWC post
+or proof of Launcher. The visual test publishes pixels only after its
+existing independent scanout gate succeeds.
