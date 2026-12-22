@@ -2,17 +2,18 @@
 //! One ES2 context/pbuffer per lease, four live leases max. Guest thread
 //! bindings cannot steal another thread's current context; no machine or
 //! host-pointer handles are exposed to the guest.
-use crate::{bootstrap::{PipeId,Fault},host_draw::Lane};
+use crate::{bootstrap::{PipeId,Fault},host_draw::{Lane,SharedImage,Coverage}};
 use std::{io,collections::BTreeMap};
 const MAX_LEASES:usize=4;
 struct Lease{lane:Lane, key:PipeId, binding:Option<PipeId>}
 pub(crate) struct Host {
     pub(crate) panel:bool,pub(crate) window_sizes:bool,config:i32,pub(crate) es1:bool,pub(crate) es1_egl_error:u32,
-    spare:Option<Lane>,
+    spare:Option<Lane>,keeper:Option<Lane>,images:BTreeMap<u32,SharedImage>,
+    retired:Vec<(std::sync::Weak<std::sync::Mutex<Coverage>>,usize)>,
     leases:BTreeMap<u64,Lease>,
 }
 impl Host{
-    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{panel:false,window_sizes:false,config,es1:spare.es1,es1_egl_error:spare.es1_egl_error,spare:Some(spare),leases:BTreeMap::new()})}
+    pub(crate) fn new(config:i32)->io::Result<Self>{let spare=Lane::for_config(Some(config))?;Ok(Self{panel:false,window_sizes:false,config,es1:spare.es1,es1_egl_error:spare.es1_egl_error,spare:Some(spare),keeper:None,images:BTreeMap::new(),retired:Vec::new(),leases:BTreeMap::new()})}
     pub(crate) fn release(&mut self,puid:u64){self.leases.remove(&puid);}
     pub(crate) fn close_pipe(&mut self,id:PipeId){
         for l in self.leases.values_mut(){
@@ -29,6 +30,45 @@ impl Host{
             return Err(crate::invalid("surface belongs to another current render thread"));
         }
         lease.lane.surface(lease.key,surf,dimensions)
+    }
+    pub(crate) fn bind_color_texture(&mut self,puid:u64,pipe:PipeId,cb:u32,width:u32,height:u32,initial:Option<&[u8]>)->io::Result<()>{
+        let err=||crate::invalid("invalid color import or non-current lease");
+        if !self.panel||cb==0||!(1..=crate::gl_objects::PANEL).contains(&width)||!(1..=crate::gl_objects::PANEL).contains(&height){return Err(err());}
+        let lease=self.leases.get(&puid).filter(|l|l.binding==Some(pipe)).ok_or_else(err)?;
+        if let Some(im)=self.images.get(&cb){
+            if (im.width,im.height)!=(width,height)||initial.is_some(){return Err(err());}
+            return lease.lane.import(lease.key,im.clone());
+        }
+        let bytes=(width*height*4) as usize;
+        if initial.is_some_and(|s|s.len()!=bytes){return Err(err());}
+        self.retired.retain(|(weak,_)|weak.strong_count()>0);
+        let used=self.images.values().map(|v|(v.width*v.height*4)as usize).sum::<usize>()+
+            self.retired.iter().map(|(_,n)|*n).sum::<usize>();
+        if self.images.len()+self.retired.len()>=32||used+bytes>64*1024*1024{return Err(crate::invalid("VM EGLImage quota"));}
+        if self.keeper.is_none(){self.keeper=Some(Lane::new()?);}
+        let keeper=self.keeper.as_ref().unwrap();let view=keeper.create_image(cb,width,height,initial)?;
+        if let Err(e)=lease.lane.import(lease.key,view.clone()){keeper.drop_image(cb);return Err(e);}
+        self.images.insert(cb,view);Ok(())
+    }
+    fn color_io(&mut self,cb:u32,rect:[u32;4],data:Option<&[u8]>)->io::Result<Vec<u8>>{
+        let im=self.images.get(&cb).ok_or_else(||crate::invalid("no live imported color handle"))?;
+        let[x,y,w,h]=rect;
+        if w==0||h==0||!crate::host_draw::contains_rect(Some((im.width,im.height)),x,y,w,h)||
+            data.is_some_and(|s|s.len()!=(w*h*4)as usize){return Err(crate::invalid("invalid shared color span"));}
+        self.keeper.as_ref().ok_or_else(||crate::invalid("image keeper missing"))?.image_pixels(cb,rect,data)
+    }
+    pub(crate) fn read_color(&mut self,cb:u32,x:u32,y:u32,w:u32,h:u32)->io::Result<Vec<u8>>{self.color_io(cb,[x,y,w,h],None)}
+    pub(crate) fn write_color(&mut self,cb:u32,x:u32,y:u32,w:u32,h:u32,data:&[u8])->io::Result<()>{self.color_io(cb,[x,y,w,h],Some(data)).map(|_|())}
+    pub(crate) fn drop_color(&mut self,cb:u32){
+        if let Some(im)=self.images.remove(&cb){
+            if let Some(k)=&self.keeper{k.drop_image(cb);}
+            let size=(im.width*im.height*4)as usize;let weak=std::sync::Arc::downgrade(&im.coverage);drop(im);
+            if weak.strong_count()>0{self.retired.push((weak,size));}
+        }
+    }
+    pub(crate) fn retain_color_images(&mut self,mut live:impl FnMut(u32)->bool){
+        for id in self.images.keys().copied().filter(|id|!live(*id)).collect::<Vec<_>>(){self.drop_color(id);}
+        self.retired.retain(|(weak,_)|weak.strong_count()>0);
     }
     pub(crate) fn execute(&mut self,puid:u64,id:PipeId,op:u32,body:&[u8])->Result<Vec<u8>,Fault>{
         let reject=||Fault::RendererOpcode{opcode:op};

@@ -232,3 +232,6 @@ fn mesa_panel_retained_storage_quota_and_initialization(){
     assert_eq!(value(&mut s,id,2062,&[FBO]),0x8cd5);
     assert!(s.feed(id,&packet(2140,&[0,0,1,1,RGBA,BYTE,4],&[])).is_err(),"complete attachment has no known guest pixels before clear");
 }
+
+#[cfg(target_os="linux")]
+mod alias { use super::*; include!("mesa_alias_tests.rs"); }

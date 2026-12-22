@@ -48,6 +48,32 @@ def surface_diagnostic(lines):
                 stock_surface_color_counter_status=("valid" if counters is not None else "invalid_or_ambiguous" if candidates else "absent"),
                 stock_surface_color_attachment_observed=bind,stock_surface_color_mesa_copy_observed=flush)
 
+ALIAS_PREFIX="AOSP stock color image diagnostic: "
+ALIAS_ERR="AOSP stock color image error receipt: "
+ALIAS_KEYS=("bind-requests","binds","bind-rejections","imported-reads","imported-writes","imported-read-bytes","imported-write-bytes")
+ALIAS_NUM=r"(0|[1-9][0-9]{0,19})"
+ALIAS_RE=re.compile(re.escape(ALIAS_PREFIX)+" ".join(k+"="+ALIAS_NUM for k in ALIAS_KEYS))
+ALIAS_ERROR_RE=re.compile(re.escape(ALIAS_ERR)+"reads="+ALIAS_NUM+" zero="+ALIAS_NUM)
+
+def image_alias_diagnostic(lines):
+    """A 10020 binding is void; later glGetError receipts and actual mutable pixel transfers are distinct."""
+    def parse(prefix,regex):
+        rows=[regex.fullmatch(line) for line in lines if line.startswith(prefix)]
+        v=tuple(map(int,rows[0].groups())) if len(rows)==1 and rows[0] else ()
+        return bool(rows),v if v and max(v)<1<<64 else ()
+    present,counts=parse(ALIAS_PREFIX,ALIAS_RE)
+    errs,receipts=parse(ALIAS_ERR,ALIAS_ERROR_RE)
+    ok=False
+    if counts:
+        n,b,r,reads,writes,rb,wb=counts
+        def rgba(ops,size): return (ops==size==0 or ops>0 and size>=4*ops and size%4==0)
+        ok=(n==b+r and (b>0 or reads==writes==0) and rgba(reads,rb) and rgba(writes,wb))
+    receipt_ok=bool(ok and receipts and receipts[1]<=receipts[0]<=counts[1])
+    return dict(stock_color_image_counters=dict(zip(ALIAS_KEYS,counts)) if ok else None,
+                stock_color_image_diagnostic_status="valid" if ok else "invalid_or_ambiguous" if present else "absent",
+                stock_color_image_error_receipt=dict(zip(("reads","zero"),receipts)) if receipt_ok else None,
+                stock_color_image_error_receipt_status="valid" if receipt_ok else "invalid_or_ambiguous" if errs else "absent")
+
 FB_PREFIX="AOSP stock framebuffer diagnostic: "
 FB_REPLY_PREFIX="AOSP stock framebuffer param reply: "
 FB_NUM=r"(0|[1-9][0-9]{0,9})"
@@ -215,7 +241,7 @@ def markers(lines, status, before, after):
         stock_color_id_read_observed="AOSP stock color buffer: guest read a real allocated handle" in lines,
         stock_color_ref_binding_observed="AOSP stock color buffer: guest bound the same handle on a separate refcount pipe" in lines,
         stock_color_buffer_counters=dict(zip(color_fields,numbers)) if numbers and max(numbers)<=0xffffffffffffffff else None)
-    report.update(surface_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
+    report.update(surface_diagnostic(lines), **image_alias_diagnostic(lines), **framebuffer_diagnostic(lines), **primary_diagnostic(lines), **graphics_log_health(lines), **render_lifecycle(lines))
     reason = None
     if not stock_ok:
         reason = "stock_image_integrity_not_verified"

@@ -14,10 +14,12 @@ pub struct ColorBufferProgress{
     pub surface_bind_requests:u32,pub surface_binds:u32,pub surface_bind_rejections:u32,
     pub surface_flush_requests:u32,pub surface_flushes:u32,pub surface_flush_rejections:u32,pub driver_bytes:u64,
     pub writes:u32,pub written_bytes:u64,pub reads:u32,pub read_bytes:u64,pub orphan_releases:u32,
+    pub image_bind_requests:u32,pub image_binds:u32,pub image_bind_rejections:u32,
+    pub imported_reads:u32,pub imported_writes:u32,pub imported_read_bytes:u64,pub imported_write_bytes:u64,
 }
-struct Color{w:usize,h:usize,creator:u64,retired:bool,reference:Option<u32>,bytes:Vec<u8>,defined:Vec<u64>}
+struct Color{w:usize,h:usize,creator:u64,retired:bool,reference:Option<u32>,bytes:Vec<u8>,defined:Vec<u64>,imported:bool}
 #[derive(Default)]pub(crate) struct Registry{
-    last:u32,colors:BTreeMap<u32,Color>,refs:BTreeMap<u32,u32>,surfaces:BTreeMap<(u64,u32),u32>,pub(crate) progress:ColorBufferProgress,
+    last:u32,pub(crate) collection_epoch:u64,colors:BTreeMap<u32,Color>,refs:BTreeMap<u32,u32>,surfaces:BTreeMap<(u64,u32),u32>,pub(crate) progress:ColorBufferProgress,
 }
 pub(crate) fn surface_size(w:u32,h:u32)->bool{w>0&&h>0&&w<=MAX_SIDE as u32&&h<=MAX_SIDE as u32&&u64::from(w)*u64::from(h)*4<=IMAGE_BYTES as u64}
 fn checked_vec<T:Default+Clone>(n:usize)->Option<Vec<T>>{let mut v=Vec::new();v.try_reserve_exact(n).ok()?;v.resize(n,T::default());Some(v)}
@@ -31,7 +33,7 @@ impl Registry{
         if n>IMAGE_BYTES||(self.progress.storage_bytes as usize).checked_add(n)?>VM_BYTES{return None;}
         let seq=self.last.checked_add(1)?.min(0x3fff_ffff);if seq==self.last{return None;}
         let id=0x4000_0000|seq;let bytes=checked_vec(n)?;let defined=checked_vec(px.div_ceil(64))?;
-        self.colors.insert(id,Color{w,h,creator:puid,retired:false,reference:None,bytes,defined});self.last=seq;
+        self.colors.insert(id,Color{w,h,creator:puid,retired:false,reference:None,bytes,defined,imported:false});self.last=seq;
         self.progress.creates=self.progress.creates.saturating_add(1);self.progress.live_buffers+=1;
         self.progress.storage_bytes+=n as u64;self.progress.last_created=id;Some(id)
     }
@@ -75,9 +77,14 @@ impl Registry{
             let id=*self.surfaces.get(&key).ok_or_else(fail)?;
             let c=self.colors.get_mut(&id).ok_or_else(fail)?;
             let rgba=host.shared_surface(puid,pipe,surf,None).map_err(|_|fail())?;
-            if rgba.len()!=c.bytes.len(){return Err(fail());}
+            if rgba.len()!=c.w*c.h*4{return Err(fail());}
             // Same GL bottom-up row convention as rcReadColorBuffer; no orientation flip.
-            c.bytes=rgba;c.defined.fill(u64::MAX);Ok(c.bytes.len())
+            if c.imported{
+                host.write_color(id,0,0,c.w as u32,c.h as u32,&rgba).map_err(|_|fail())?;
+                self.progress.imported_writes=self.progress.imported_writes.saturating_add(1);
+                self.progress.imported_write_bytes=self.progress.imported_write_bytes.saturating_add(rgba.len() as u64);
+                Ok(rgba.len())
+            }else{c.bytes=rgba;c.defined.fill(u64::MAX);Ok(c.bytes.len())}
         })();
         match written{
             Ok(n)=>{self.progress.surface_flushes=self.progress.surface_flushes.saturating_add(1);self.progress.driver_bytes=self.progress.driver_bytes.saturating_add(n as u64);
@@ -87,13 +94,75 @@ impl Registry{
         }
     }
     fn remove(&mut self,id:u32){
-        if let Some(c)=self.colors.remove(&id){self.progress.live_buffers-=1;self.progress.storage_bytes-=c.bytes.len() as u64;}
+        if let Some(c)=self.colors.remove(&id){self.collection_epoch=self.collection_epoch.saturating_add(1);self.progress.live_buffers-=1;self.progress.storage_bytes-=(c.w*c.h*4) as u64;}
     }
     pub(crate) fn release_creator(&mut self,puid:u64){
         // A transferred native fd can survive exit of its creating process.
         let surfaces:Vec<_>=self.surfaces.keys().filter(|(p,_)|*p==puid).copied().collect();for(p,s)in surfaces{self.detach(p,s);}
         let dead:Vec<_>=self.colors.iter().filter(|(_,c)|c.creator==puid&&c.reference.is_none()).map(|(&id,_)|id).collect();
         for id in dead{self.colors.get_mut(&id).unwrap().retired=true;self.collect(id);self.progress.orphan_releases=self.progress.orphan_releases.saturating_add(1);}
+    }
+    /// EGLImage sibling, not a one-shot texture upload. From the first
+    /// successful import the keeper's actual image is authoritative for all
+    /// explicit color-buffer IO. A retained sibling may outlive the wire ID.
+    pub(crate) fn texture_op(&mut self,host:&mut crate::host_context::Host,puid:u64,pipe:crate::bootstrap::PipeId,op:u32,b:&[u8])->Result<Vec<u8>,Fault>{
+        self.progress.image_bind_requests=self.progress.image_bind_requests.saturating_add(1);
+        let fail=||Fault::RendererOpcode{opcode:op};
+        let result=(||{
+            if op!=10020||b.len()!=4{return Err(fail());}
+            let id=word(b,0);
+            let c=self.colors.get_mut(&id).ok_or_else(fail)?;
+            if c.retired||c.creator!=puid&&c.reference.is_none(){return Err(fail());}
+            let initial=if c.imported{
+                None
+            }else if c.defined.iter().all(|&mask|mask==0){
+                // Native allocation is undefined: never manufacture pixels.
+                None
+            }else if (0..c.w*c.h).all(|i|c.defined[i/64]&(1<<(i%64))!=0){
+                Some(c.bytes.as_slice())
+            }else{
+                // Do not silently discard partially initialized CPU data.
+                return Err(fail());
+            };
+            host.bind_color_texture(puid,pipe,id,c.w as u32,c.h as u32,initial).map_err(|_|fail())?;
+            c.imported=true;
+            // Avoid retaining a stale duplicate CPU image after real GPU
+            // storage takes ownership; logical quota remains until ID dies.
+            c.bytes=Vec::new();c.defined=Vec::new();
+            Ok(Vec::new()) // upstream void command
+        })();
+        if result.is_ok(){self.progress.image_binds=self.progress.image_binds.saturating_add(1);}
+        else{self.progress.image_bind_rejections=self.progress.image_bind_rejections.saturating_add(1);}
+        result
+    }
+    pub(crate) fn execute_host(&mut self,host:&mut crate::host_context::Host,puid:u64,op:u32,b:&[u8])->Result<Vec<u8>,Fault>{
+        // Only imported live IDs take the new path; legacy CPU-only color
+        // operations retain their existing byte/coverage behavior.
+        if !matches!(op,10023|10024)||b.len()<32||!self.colors.get(&word(b,0)).is_some_and(|c|c.imported){
+            return self.execute(puid,op,b);
+        }
+        let fault=||Fault::RendererOpcode{opcode:op};let a=|i|word(b,i);
+        let n=a(7) as usize;
+        if n>MAX_INLINE||a(5)!=RGBA||a(6)!=BYTE||b.len()!=32+if op==10024{n}else{0}{return Err(fault());}
+        let (id,x,y,w,h)=(a(0),a(1),a(2),a(3),a(4));
+        let c=self.colors.get(&id).ok_or_else(fault)?;
+        if c.creator!=puid&&c.reference.is_none(){return Err(fault());}
+        if w==0||h==0||x.checked_add(w).is_none_or(|v|v as usize>c.w)||y.checked_add(h).is_none_or(|v|v as usize>c.h)||
+            (w as usize).checked_mul(h as usize).and_then(|v|v.checked_mul(4))!=Some(n){return Err(fault());}
+        if op==10024{
+            host.write_color(id,x,y,w,h,&b[32..]).map_err(|_|fault())?;
+            self.progress.writes=self.progress.writes.saturating_add(1);self.progress.written_bytes=self.progress.written_bytes.saturating_add(n as u64);
+            self.progress.imported_writes=self.progress.imported_writes.saturating_add(1);
+            self.progress.imported_write_bytes=self.progress.imported_write_bytes.saturating_add(n as u64);
+            Ok(0i32.to_le_bytes().to_vec())
+        }else{
+            let out=host.read_color(id,x,y,w,h).map_err(|_|fault())?;
+            if out.len()!=n{return Err(fault());}
+            self.progress.reads=self.progress.reads.saturating_add(1);self.progress.read_bytes=self.progress.read_bytes.saturating_add(n as u64);
+            self.progress.imported_reads=self.progress.imported_reads.saturating_add(1);
+            self.progress.imported_read_bytes=self.progress.imported_read_bytes.saturating_add(n as u64);
+            Ok(out)
+        }
     }
     pub(crate) fn execute(&mut self,puid:u64,op:u32,b:&[u8])->Result<Vec<u8>,Fault>{
         let fault=||Fault::RendererOpcode{opcode:op};let a=|i|word(b,i);
@@ -108,7 +177,7 @@ impl Registry{
                 if b.len()<32{return Err(fault());}let n=a(7) as usize;
                 if n>MAX_INLINE||a(5)!=RGBA||a(6)!=BYTE||b.len()!=32+if op==10024{n}else{0}{return Err(fault());}
                 let c=self.colors.get_mut(&a(0)).ok_or_else(fault)?;
-                if c.creator!=puid&&c.reference.is_none(){return Err(fault());}
+                if c.imported||c.creator!=puid&&c.reference.is_none(){return Err(fault());}
                 let(x,y,w,h)=(a(1)as usize,a(2)as usize,a(3)as usize,a(4)as usize);
                 if w==0||h==0||x.checked_add(w).map_or(true,|e|e>c.w)||y.checked_add(h).map_or(true,|e|e>c.h)||
                     w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(n){return Err(fault());}

@@ -59,6 +59,22 @@ class VisualControls(unittest.TestCase):
             self.assertEqual(diag["stock_surface_color_counter_status"],"invalid_or_ambiguous")
             self.assertIsNone(diag["stock_surface_color_counters"]);self.assertFalse(diag["stock_surface_color_mesa_copy_observed"])
         self.assertEqual(V["surface_diagnostic"](["AOSP guest COM1 diagnostic: "+copied])["stock_surface_color_counter_status"],"absent")
+    def test_shared_image_import_never_proves_a_frame(self):
+        d=V["image_alias_diagnostic"];base=V["ALIAS_PREFIX"];err=V["ALIAS_ERR"]
+        row=base+"bind-requests=3 binds=2 bind-rejections=1 imported-reads=3 imported-writes=1 imported-read-bytes=20 imported-write-bytes=4"
+        receipt=err+"reads=2 zero=1"
+        nobuf=[m for m in positive if m not in (CAP,V["FRAME_OBS"],PASS)]
+        rc,png,rep=run(nobuf+[row,receipt,V["HOST_NO_FRAME"]],"host-positive",1)
+        self.assertEqual((rc,png,rep["verified"]),(1,False,False))
+        self.assertEqual(rep["stock_color_image_counters"]["binds"],2)
+        self.assertEqual(rep["stock_color_image_error_receipt"],dict(reads=2,zero=1))
+        for rows in ([row,row],[row+" private"],[row.replace("binds=2","binds=3")],
+                     [row.replace("read-bytes=20","read-bytes=8")],[row.replace("read-bytes=20","read-bytes=19")],
+                     [row.replace("read-bytes=20","read-bytes=18446744073709551616")]):
+            self.assertIsNone(d(rows)["stock_color_image_counters"])
+        for rows in ([row,receipt,receipt],[row,err+"reads=4 zero=0"],[row,err+"reads=1 zero=2"],[receipt]):
+            self.assertIsNone(d(rows)["stock_color_image_error_receipt"])
+        self.assertEqual(d(["AOSP guest log: "+row])["stock_color_image_diagnostic_status"],"absent")
     def test_fb_query_config_and_guest_receipts_do_not_imply_pixels(self):
         d=V["framebuffer_diagnostic"];pre=V["FB_PREFIX"];reply=V["FB_REPLY_PREFIX"]
         profile=pre+"width=640 height=480 xdpi=160 ydpi=160 "

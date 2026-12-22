@@ -273,7 +273,13 @@ impl Session {
     pub fn color_buffer_live(&self,id:u32)->bool{self.colors.as_ref().is_some_and(|r|r.live(id))}
     pub fn color_buffer_progress(&self)->Option<ColorBufferProgress>{Some(self.colors.as_ref()?.progress)}
     pub fn bind_color_ref(&mut self,native_pipe:u32,color_handle:u32)->Result<(),Fault>{self.colors.as_mut().ok_or(Fault::Unsupported)?.bind(native_pipe,color_handle)}
-    pub fn close_color_ref(&mut self,native_pipe:u32)->bool{self.colors.as_mut().is_some_and(|r|r.close(native_pipe))}
+    pub fn close_color_ref(&mut self,native_pipe:u32)->bool{
+        let closed=self.colors.as_mut().is_some_and(|r|r.close(native_pipe));
+        if closed{self.collect_color_images();}closed
+    }
+    fn collect_color_images(&mut self){
+        if let (Some(h),Some(r))=(&mut self.context,&self.colors){h.retain_color_images(|id|r.live(id));}
+    }
     pub fn host_context_es1(&self)->Option<bool>{Some(self.context.as_ref()?.es1)}
     pub fn host_context_renderer(&self)->Option<&str>{self.context.as_ref()?;Some(&self.host.as_ref()?.renderer)}
     pub fn host_context_es1_egl_error(&self)->Option<u32>{Some(self.context.as_ref()?.es1_egl_error)}
@@ -347,7 +353,7 @@ impl Session {
         if let Some(h)=&mut self.context {for &puid in state.processes.keys(){h.release(puid);}}
         if let Some(r)=&mut self.colors{for &puid in state.processes.keys(){r.release_creator(puid);}}
         self.pipes.retain(|_, pipe| pipe.owner != owner);
-        true
+        self.collect_color_images();true
     }
 
     fn revoke_if_registration_pipe(&mut self, id: PipeId, owner_id: OwnerId) {
@@ -363,6 +369,7 @@ impl Session {
                 }
             }
         }
+        self.collect_color_images();
     }
 
     /// Consume transport bytes and return actual ordered wire replies, if any.
@@ -372,6 +379,7 @@ impl Session {
     /// must close their matching transport as well, never invent an EGL result.
     pub fn feed(&mut self, id: PipeId, bytes: &[u8]) -> Result<Vec<u8>, Fault> {
         let mut pipe = self.pipes.remove(&id).ok_or(Fault::NoPipe)?;
+        let epoch=self.colors.as_ref().map(|r|r.collection_epoch);
         let result = self.process(id, &mut pipe, bytes);
         if result.is_ok() {
             self.pipes.insert(id, pipe);
@@ -383,6 +391,7 @@ impl Session {
             }
             self.revoke_if_registration_pipe(id, pipe.owner);
         }
+        if self.colors.as_ref().map(|r|r.collection_epoch)!=epoch{self.collect_color_images();}
         result
     }
 
@@ -518,7 +527,9 @@ impl Session {
                         let profile=self.display.ok_or(Fault::RendererOpcode{opcode:op})?;
                         self.display_state.request(profile,op,body)?.to_le_bytes().to_vec()
                     }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10012|10035|10023|10024)){
-                        r.execute(puid,op,body)?
+                        r.execute_host(self.context.as_mut().unwrap(),puid,op,body)?
+                    }else if let Some(r)=self.colors.as_mut().filter(|_|op==10020){
+                        r.texture_op(self.context.as_mut().unwrap(),puid,id,op,body)?
                     }else if let Some(r)=self.colors.as_mut().filter(|_|matches!(op,10015|10016|10031)){
                         r.surface_op(self.context.as_mut().unwrap(),puid,id,op,body)?
                     }else{let out=self.context.as_mut().unwrap().execute(puid,id,op,body)?;

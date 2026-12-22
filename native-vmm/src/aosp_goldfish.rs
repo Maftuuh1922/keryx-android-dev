@@ -121,6 +121,9 @@ impl StockRequests {
                     p.creates,p.create_failures,b.color_receipts,p.ref_binds,p.ref_closes,p.ref_rejections,p.live_buffers,p.storage_bytes);
                 eprintln!("AOSP stock surface-color diagnostic: bind-requests={} binds={} bind-rejections={} flush-requests={} flushes={} flush-rejections={} flushed-bytes={}",
                     p.surface_bind_requests,p.surface_binds,p.surface_bind_rejections,p.surface_flush_requests,p.surface_flushes,p.surface_flush_rejections,p.driver_bytes);
+                eprintln!("AOSP stock color image diagnostic: bind-requests={} binds={} bind-rejections={} imported-reads={} imported-writes={} imported-read-bytes={} imported-write-bytes={}",
+                    p.image_bind_requests,p.image_binds,p.image_bind_rejections,p.imported_reads,p.imported_writes,p.imported_read_bytes,p.imported_write_bytes);
+                eprintln!("AOSP stock color image error receipt: reads={} zero={}",b.image_error_reads,b.image_error_zero);
             }}
             if let Some(profile)=b.display {
                 let (width,height)=profile.dimensions();
@@ -214,6 +217,7 @@ struct Live {
     host_string_pending:VecDeque<(u64,u32,u32,i32)>,
     gles_pending:VecDeque<(u64,GlesReceipt)>,
     gles_error_read:bool,
+    image_awaits_error:bool,
     color_pending:VecDeque<(u64,u32)>,
     fb_param_pending:VecDeque<(u64,i32,i32)>,
     display_pending:VecDeque<(u64,bool)>,
@@ -221,7 +225,7 @@ struct Live {
 
 }
 #[derive(Clone,Copy,Debug)]
-enum GlesReceipt {Error(u32), Integer(u32,u32,Option<(i32,i32)>), String(u32,u32,i32)}
+enum GlesReceipt {Error(u32,bool), Integer(u32,u32,Option<(i32,i32)>), String(u32,u32,i32)}
 struct Bootstrap {
     session: Session,
     owner: OwnerId,
@@ -241,6 +245,8 @@ struct Bootstrap {
     context_mode:bool,
     gles_mode:bool,
     color_mode:bool,
+    image_error_reads:u32,
+    image_error_zero:u32,
     display:Option<DisplayProfile>,
     fb_param_reads:u32,
     fb_param_mask:u32,
@@ -293,7 +299,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,display:None,fb_param_reads:0,fb_param_mask:0,display_create_reads:0,display_pose_reads:0,guest_render_closes:0,guest_process_closes:0,revoked_render_leases:0,host_render_rejections:0,close_checkpoints:0,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,color_mode:false,image_error_reads:0,image_error_zero:0,display:None,fb_param_reads:0,fb_param_mask:0,display_create_reads:0,display_pose_reads:0,guest_render_closes:0,guest_process_closes:0,revoked_render_leases:0,host_render_rejections:0,close_checkpoints:0,color_ids_read:BTreeSet::new(),color_receipts:0,color_bound:0,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -334,7 +340,7 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),gles_pending:VecDeque::new(),gles_error_read:false,color_pending:VecDeque::new(),fb_param_pending:VecDeque::new(),display_pending:VecDeque::new(),ref_handle:None,
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),gles_pending:VecDeque::new(),gles_error_read:false,image_awaits_error:false,color_pending:VecDeque::new(),fb_param_pending:VecDeque::new(),display_pending:VecDeque::new(),ref_handle:None,
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
@@ -458,7 +464,11 @@ impl Bootstrap {
                             while c.gles_pending.front().is_some_and(|(end,_)|progress.bytes_read>=*end) {
                                 let (_,receipt)=c.gles_pending.pop_front().unwrap();
                                 match receipt {
-                                    GlesReceipt::Error(code)=>{
+                                    GlesReceipt::Error(code,image)=>{
+                                        if image{
+                                            self.image_error_reads=self.image_error_reads.saturating_add(1);
+                                            if code==0{self.image_error_zero=self.image_error_zero.saturating_add(1);}
+                                        }
                                         c.gles_error_read=true;
                                         self.gles_error_receipts=self.gles_error_receipts.saturating_add(1);
                                         if self.gles_error_receipts<=16 {
@@ -528,6 +538,7 @@ impl Bootstrap {
                     }
                     let before=self.session.diagnostics(c.pipe);
                     let colors_before=self.session.color_buffer_progress();
+                    let command_before=self.session.pipe_checkpoint(c.pipe).map_or(0,|p|p.accepted_commands);
                     let host_before=self.session.host_egl_diagnostics(c.pipe);
                     let previous_binding=self.session.bound_puid(c.pipe);
                     let input=if selector_completed{&c.selector.bytes[..c.selector.len]}else{std::slice::from_ref(&byte)};
@@ -575,9 +586,19 @@ impl Bootstrap {
                             }
                         }
                     }
+                    // An image bind is void. Link only the immediately following
+                    // accepted glGetError on this same live pipe, never another
+                    // thread's error or an earlier queued value.
+                    let mut image_error=false;
+                    if let Some(p)=self.session.pipe_checkpoint(c.pipe).filter(|p|p.accepted_commands>command_before) {
+                        let op=usize::from(p.recent_count).checked_sub(1).map(|i|p.recent_opcodes[i]);
+                        image_error=c.image_awaits_error&&op==Some(2108);
+                        c.image_awaits_error=false;
+                    }
                     // 10015 and 10031 are void: proof is the successful real
                     // operation, not an invented response read by the guest.
                     if let (Some(old),Some(now))=(colors_before,self.session.color_buffer_progress()){
+                        if now.image_binds>old.image_binds{c.image_awaits_error=true;}
                         if old.surface_binds==0 && now.surface_binds>0 {
                             eprintln!("AOSP stock surface color: actual shared buffer attached to a real surface");
                         }
@@ -654,7 +675,7 @@ impl Bootstrap {
                             }
                             if self.context_mode && c.verified_binding.is_some_and(|id|self.host_table_puids.contains(&id)) {
                                 if new.current_context==0 && old.current_context!=0 {
-                                    c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;
+                                    c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;c.image_awaits_error=false;
                                 }
                                 let same_current=self.gles_mode &&
                                     c.host_current_end.is_some_and(|end|progress.bytes_read>=end) &&
@@ -664,7 +685,7 @@ impl Bootstrap {
                                     if new.gl_error_replies>old.gl_error_replies && reply.len()==4 &&
                                         reply==new.last_gl_error.to_le_bytes() &&
                                         matches!(new.last_gl_error,0|0x0500..=0x0507) {
-                                        c.gles_pending.push_back((c.queued,GlesReceipt::Error(new.last_gl_error)));
+                                        c.gles_pending.push_back((c.queued,GlesReceipt::Error(new.last_gl_error,image_error)));
                                     }
                                     if new.gl_integer_replies>old.gl_integer_replies &&
                                         matches!((new.last_gl_integer_name,new.last_gl_integer_size),
@@ -694,11 +715,11 @@ impl Bootstrap {
                                 }
                                 if reply.len()==4 && reply!=[0;4] {
                                     if new.context_creates>old.context_creates {
-                                        c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;
+                                        c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;c.image_awaits_error=false;
                                         c.host_context_end=Some((u32::from_le_bytes(reply[..4].try_into().unwrap()),c.queued));
                                     }
                                     if new.surface_creates>old.surface_creates {
-                                        c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;
+                                        c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;c.image_awaits_error=false;
                                         c.host_surface_end=Some((u32::from_le_bytes(reply[..4].try_into().unwrap()),c.queued));
                                     }
                                     if new.make_currents>old.make_currents && reply==1u32.to_le_bytes()

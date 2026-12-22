@@ -24,9 +24,10 @@ macro_rules! call{
 }
 include!("mesa_objects.rs");
 include!("mesa_compiler.rs");
+include!("mesa_images.rs");
 #[derive(Default)]
 struct Resources{
-    objects:Objects,back:Coverage,compiler:Compiler,
+    has_siblings:bool,objects:Objects,back:Coverage,compiler:Compiler,
     api:u32,ctx:u32,surf:u32,buf:u32,w:u32,h:u32,bw:u32,bh:u32,attached:bool,current:bool,
     next:u32,dirty:bool,flushed:Option<Vec<u8>>,shaders:BTreeMap<u32,u32>,programs:BTreeSet<u32>,
     // Error flags sampled from this guest context's real GLES driver. Multiple
@@ -39,7 +40,7 @@ impl Resources {fn id(&mut self)->R<u32>{
 }}
 pub(crate) struct Driver{
     // Drop Owned first: EGL symbols are still backed by the open libraries.
-    d:Owned,cfg:P,egl:Lib,gl:Lib,r:Resources,panel:bool,es1:bool,pub(crate) es1_egl_error:u32,
+    d:Owned,cfg:P,egl:Lib,gl:Lib,images:BTreeMap<u32,KeeperImage>,r:Resources,panel:bool,es1:bool,pub(crate) es1_egl_error:u32,
 }
 impl Driver{
     pub(crate) fn open()->R<Self>{
@@ -61,7 +62,7 @@ impl Driver{
                 return Err(fail("requires true non-multisampled RGBA8 backing"));
             }
         }
-        Ok(Self{d,cfg,egl,gl,r:Default::default(),panel:false,es1:false,es1_egl_error:0})
+        Ok(Self{d,cfg,egl,gl,images:BTreeMap::new(),r:Default::default(),panel:false,es1:false,es1_egl_error:0})
     }
     // Other system loaders may omit ES1. Do not expose its bit without a
     // genuine ES1 context, exact version, and verified readback on this config.
@@ -185,7 +186,20 @@ impl Driver{
         Ok(pixels)
     }
     pub(crate) fn execute(&mut self,op:u32,p:&[u8])->R<(Vec<u8>,Progress)>{
+        // EGLImage siblings in separate contexts are synchronized with glFinish;
+        // rebind using guest-selected names for visibility without changing tracked state.
+        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2088|2140){
+            let o=&self.r.objects;let tex=o.tex_id(o.tex)?;let fb=o.fb_id(o.fb)?;
+            call!(self.gl,"glBindTexture",fn(u32,u32)->();obj::TEX,tex);
+            call!(self.gl,"glBindFramebuffer",fn(u32,u32)->();obj::FBO,fb);actual_ok(&self.gl)?;
+        }
         let answer=self.run(op,p)?;
+        // Requests are serialized across the VM. Finish physical writes before
+        // returning to the coordinator so a different non-shared context's next
+        // operation cannot race them. Never drain guest GL errors on glGetError.
+        if self.r.has_siblings&&self.r.current&&matches!(op,2063|2088|2153|2158){
+            call!(self.gl,"glFinish",fn()->(););actual_ok(&self.gl)?;
+        }
         Ok((answer,self.r.progress))
     }
     fn run(&mut self,op:u32,p:&[u8])->R<Vec<u8>>{
@@ -329,7 +343,7 @@ impl Driver{
                 }else{None};
                 actual_ok(gl)?;
                 if r.objects.fb==0{r.dirty=true;r.back.clear_box(scissor);}
-                else if let Some((_,storage))=&r.objects.fbos[&r.objects.fb].color{storage.borrow_mut().clear_box(scissor);r.progress.fbo_clears+=1;}
+                else if let Some((_,storage))=&r.objects.fbos[&r.objects.fb].color{storage.lock().unwrap().clear_box(scissor);r.progress.fbo_clears+=1;}
                 r.progress.clears+=1;r.progress.driver_clears+=1;
             }
             2086|2090 if a(0)!=0x8c89=>{ // do not activate ES3 rasterizer discard on an ES2 wire
@@ -422,8 +436,8 @@ impl Driver{
             2088 if a(0)==4 && a(1)==0 && a(2)==3 && r.enabled&&r.vertices&&r.program!=0=>{
                 if r.compiler.samplers.contains_key(&r.program){
                     let tex=r.objects.textures.get(&r.objects.tex).ok_or_else(||fail("sampler requires allocated owned texture"))?;
-                    let cov=tex.storage.borrow();let (width,height)=cov.dim;
-                    if !cov.ready(0,0,width,height)||r.objects.fbos.get(&r.objects.fb).and_then(|f|f.color.as_ref()).is_some_and(|(id,_)|*id==r.objects.tex){return Err(fail("sampler requires initialized non-feedback source"));}
+                    let cov=tex.storage.lock().unwrap();let (width,height)=cov.dim;
+                    if !cov.ready(0,0,width,height)||r.objects.fbos.get(&r.objects.fb).and_then(|f|f.color.as_ref()).is_some_and(|(_,s)|std::sync::Arc::ptr_eq(s,&tex.storage)){return Err(fail("sampler requires initialized non-feedback source"));}
                 }
                 call!(gl,"glDrawArrays",fn(u32,i32,i32)->();4,0,3);
                 if r.objects.fb==0{r.dirty=true;}r.progress.draws+=1;r.progress.driver_draws+=1;

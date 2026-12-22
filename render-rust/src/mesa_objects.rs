@@ -2,39 +2,7 @@
 // Framebuffer attachment references retain dimensions even after a guest texture
 // name is deleted while that FBO is unbound; driver storage has the same lifetime.
 use crate::gl_objects::{self as obj,Command as Obj,Kind};
-type Dim=(u32,u32);
-// NULL allocation does not initialize GL pixels. Keep provenance per texel:
-// no readback of uninitialized storage, including retained/deleted attachments.
-#[derive(Clone,Default)]struct Coverage{dim:Dim,stride:usize,rows:Vec<u64>}
-impl Coverage{
-    fn alloc(&mut self,dim:Dim,known:bool){
-        debug_assert!(crate::color_registry::surface_size(dim.0,dim.1));
-        self.dim=dim;self.stride=dim.0.div_ceil(64) as usize;
-        self.rows=vec![if known{u64::MAX}else{0};self.stride*dim.1 as usize];
-    }
-    fn tile_mask(x:u32,end:u32,t:u32)->u64{
-        let l=x.saturating_sub(64*t);let r=(end-64*t).min(64);
-        (u64::MAX<<l)&(u64::MAX>>(64-r))
-    }
-    fn cover(&mut self,x:u32,y:u32,w:u32,h:u32){
-        if w==0||h==0||!contains_rect(Some(self.dim),x,y,w,h){return;}
-        for row in y..y+h{for t in x/64..=(x+w-1)/64{
-            self.rows[row as usize*self.stride+t as usize]|=Self::tile_mask(x,x+w,t);
-        }}
-    }
-    fn ready(&self,x:u32,y:u32,w:u32,h:u32)->bool{
-        if !contains_rect(Some(self.dim),x,y,w,h)||w==0||h==0{return false;}
-        (y..y+h).all(|row|(x/64..=(x+w-1)/64).all(|t|{
-            let m=Self::tile_mask(x,x+w,t);self.rows[row as usize*self.stride+t as usize]&m==m}))
-    }
-    fn clear_box(&mut self,b:Option<[i32;4]>){
-        let (w,h)=(self.dim.0 as i64,self.dim.1 as i64);
-        let [x,y,cw,ch]=b.map(|a|a.map(i64::from)).unwrap_or([0,0,w,h]);
-        let (l,b,r,t)=(x.clamp(0,w),y.clamp(0,h),(x+cw).clamp(0,w),(y+ch).clamp(0,h));
-        if r>l&&t>b{self.cover(l as u32,b as u32,(r-l) as u32,(t-b) as u32);}
-    }
-}
-type Storage=std::rc::Rc<std::cell::RefCell<Coverage>>;
+use crate::host_draw::{Coverage,Storage,contains_rect};
 struct Tex{native:u32,storage:Storage,created:bool}
 struct Fb{native:u32,color:Option<(u32,Storage)>,depth:Option<(u32,Storage)>,stencil:Option<(u32,Storage)>}
 #[derive(Default)]struct Objects{
@@ -46,12 +14,16 @@ impl Objects{
     }
     // Count each distinct live physical store once, including deleted names
     // still retained by an unbound FBO. Charge four bytes/pixel conservatively.
-    fn check_budget(&self,replaced:&Storage,w:u32,h:u32)->R<()>{
+    fn check_budget(&self,replaced:u32,w:u32,h:u32)->R<()>{
         let mut seen=BTreeSet::new();let mut bytes=u64::from(w)*u64::from(h)*4;
-        let mut count=|s:&Storage|{let addr=std::rc::Rc::as_ptr(s);if !std::rc::Rc::ptr_eq(replaced,s)&&seen.insert(addr){let(w,h)=s.borrow().dim;bytes+=u64::from(w)*u64::from(h)*4;}};
-        for obj in self.textures.values().chain(self.buffers.values()){count(&obj.storage);}
-        for f in self.fbos.values(){for a in [&f.color,&f.depth,&f.stencil].into_iter().flatten(){count(&a.1);}}
+        let mut count=|s:&Storage|{let addr=std::sync::Arc::as_ptr(s);if seen.insert(addr){let(w,h)=s.lock().unwrap().dim;bytes+=u64::from(w)*u64::from(h)*4;}};
+        for (&name,obj) in self.textures.iter().chain(self.buffers.iter()){if name!=replaced{count(&obj.storage);}}
+        for f in self.fbos.values(){for a in [&f.color,&f.depth,&f.stencil].into_iter().flatten(){if a.0!=replaced{count(&a.1);}}}
         if bytes>16*1024*1024{Err(fail("per-context GPU object budget"))}else{Ok(())}
+    }
+    fn replace_texture_storage(&mut self,name:u32,storage:Storage){
+        self.textures.get_mut(&name).unwrap().storage=storage.clone();
+        for f in self.fbos.values_mut(){if let Some((n,v))=&mut f.color{if *n==name{*v=storage.clone();}}}
     }
     fn tex_id(&self,name:u32)->R<u32>{
         if name==0{Ok(0)}else{self.textures.get(&name).map(|t|t.native).ok_or_else(||fail("unowned texture name"))}
@@ -59,9 +31,6 @@ impl Objects{
     fn fb_id(&self,name:u32)->R<u32>{
         if name==0{Ok(0)}else{self.fbos.get(&name).map(|f|f.native).ok_or_else(||fail("unowned framebuffer name"))}
     }
-}
-fn contains_rect(dim:Option<Dim>,x:u32,y:u32,w:u32,h:u32)->bool{
-    dim.is_some_and(|(tw,th)|x.checked_add(w).is_some_and(|v|v<=tw)&&y.checked_add(h).is_some_and(|v|v<=th))
 }
 fn actual_ok(gl:&Lib)->R<()>{
     let e=call!(gl,"glGetError",fn()->u32;);
@@ -132,9 +101,9 @@ fn object_op(gl:&Lib,r:&mut Resources,c:Obj<'_>)->R<Vec<u8>>{
         }
         Obj::RbStorage(fmt,w,h)=>{
             let b=o.buffers.get(&o.rb).ok_or_else(||fail("requires bound renderbuffer"))?;
-            o.check_budget(&b.storage,w,h)?;
+            o.check_budget(o.rb,w,h)?;
             call!(gl,"glRenderbufferStorage",fn(u32,u32,i32,i32)->();0x8d41,fmt,w as i32,h as i32);actual_ok(gl)?;
-            b.storage.borrow_mut().alloc((w,h),false);
+            b.storage.lock().unwrap().alloc((w,h),false);
         }
         Obj::RbQuery(pname)=>{
             if o.rb==0{return Err(fail("requires bound renderbuffer for query"));}
@@ -153,17 +122,21 @@ fn object_op(gl:&Lib,r:&mut Resources,c:Obj<'_>)->R<Vec<u8>>{
             call!(gl,"glTexParameteri",fn(u32,u32,i32)->();TEX,n,v as i32);actual_ok(gl)?;
         }
         Obj::Image(w,h,bytes)=>{
-            let t=o.textures.get(&o.tex).ok_or_else(||fail("requires bound owned texture"))?;o.check_budget(&t.storage,w,h)?;
+            if !o.textures.contains_key(&o.tex){return Err(fail("requires bound owned texture"));}o.check_budget(o.tex,w,h)?;
             let src=bytes.map_or(ptr::null(),|s|s.as_ptr().cast());
             call!(gl,"glTexImage2D",fn(u32,i32,i32,i32,i32,i32,u32,u32,*const c_void)->();TEX,0,RGBA as i32,w as i32,h as i32,0,RGBA,BYTE,src);
-            actual_ok(gl)?;t.storage.borrow_mut().alloc((w,h),bytes.is_some());
+            actual_ok(gl)?;
+            // glTexImage2D re-specifies this texture; any EGLImage siblings remain
+            // on the old physical storage. FBOs that reference this texture follow it.
+            let next=Storage::default();next.lock().unwrap().alloc((w,h),bytes.is_some());
+            o.replace_texture_storage(o.tex,next);
             if let Some(bytes)=bytes{r.progress.texture_uploads+=1;r.progress.texture_upload_bytes+=bytes.len() as u32;}
             else{r.progress.fbo_texture_allocations+=1;}
         }
         Obj::Sub(x,y,w,h,bytes)=>{
-            if !contains_rect(o.textures.get(&o.tex).map(|t|t.storage.borrow().dim),x,y,w,h){return Err(fail("subimage outside owned allocated texture"));}
+            if !contains_rect(o.textures.get(&o.tex).map(|t|t.storage.lock().unwrap().dim),x,y,w,h){return Err(fail("subimage outside owned allocated texture"));}
             call!(gl,"glTexSubImage2D",fn(u32,i32,i32,i32,i32,i32,u32,u32,*const c_void)->();TEX,0,x as i32,y as i32,w as i32,h as i32,RGBA,BYTE,bytes.as_ptr().cast());
-            actual_ok(gl)?;o.textures[&o.tex].storage.borrow_mut().cover(x,y,w,h);r.progress.texture_uploads+=1;r.progress.texture_upload_bytes+=bytes.len() as u32;
+            actual_ok(gl)?;o.textures[&o.tex].storage.lock().unwrap().cover(x,y,w,h);r.progress.texture_uploads+=1;r.progress.texture_upload_bytes+=bytes.len() as u32;
         }
         Obj::Attach(name)=>{
             let id=o.tex_id(name)?;let storage=o.textures.get(&name).map(|t|(name,t.storage.clone()));
@@ -178,7 +151,7 @@ fn object_op(gl:&Lib,r:&mut Resources,c:Obj<'_>)->R<Vec<u8>>{
             out=scalar(status);
         }
         Obj::Read(x,y,w,h)=>{
-            let ready=if o.fb==0{r.back.ready(x,y,w,h)}else{o.fbos[&o.fb].color.as_ref().is_some_and(|(_,s)|s.borrow().ready(x,y,w,h))};
+            let ready=if o.fb==0{r.back.ready(x,y,w,h)}else{o.fbos[&o.fb].color.as_ref().is_some_and(|(_,s)|s.lock().unwrap().ready(x,y,w,h))};
             if !ready{return Err(fail("uninitialized or outside actual color target"));}
             out.resize((w*h*4) as usize,0);
             call!(gl,"glReadPixels",fn(i32,i32,i32,i32,u32,u32,P)->();x as i32,y as i32,w as i32,h as i32,RGBA,BYTE,out.as_mut_ptr().cast());

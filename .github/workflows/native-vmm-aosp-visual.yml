@@ -80,6 +80,12 @@ jobs:
             cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
               stock_mesa_panel_sized_targets_match_independent_pixels -- --ignored | tee "$panel_log"
           grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_panel_sized_targets_match_independent_pixels \.\.\. ok$' "$panel_log"
+          # Native-buffer aliases must share real Mesa pixels across isolated guest GL processes.
+          alias_log=$(mktemp "$RUNNER_TEMP/mesa-alias.XXXXXXXX")
+          LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true \
+            cargo test --locked --offline --manifest-path render-rust/Cargo.toml --target-dir render-rust/target --lib \
+              stock_mesa_color_texture_alias_cross_puid -- --ignored | tee "$alias_log"
+          grep -Eq '^test ([[:alnum:]_]+::)*stock_mesa_color_texture_alias_cross_puid \.\.\. ok$' "$alias_log"
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
           fixture=$(mktemp -d "$RUNNER_TEMP/aosp-visual.XXXXXXXX")
           printf 'AOSP_VISUAL_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
