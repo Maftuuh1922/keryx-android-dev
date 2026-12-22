@@ -47,6 +47,12 @@ jobs:
           python3 -IB tests/native-vmm-aosp-visual-tests.py
           python3 -IB tests/native-vmm-aosp-visual-controls-tests.py
           test -c /dev/kvm
+          # The named host-only transport test dynamically loads Mesa/GLES.
+          # Bootstrap on signed Ubuntu packages; the stock guest still boots
+          # inside the independently pinned Debian graphics runtime below.
+          sudo apt-get -o Acquire::AllowInsecureRepositories=false update -qq
+          sudo apt-get -y -o APT::Get::AllowUnauthenticated=false install --no-install-recommends \
+            libegl1 libegl-mesa0 libgles1 libgles2 libgl1-mesa-dri
           cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
           # Explicitly exercise actual MMIO DMA and independent refcount FD.
           tlog=$(mktemp "$RUNNER_TEMP/color-transport.XXXXXXXX")
