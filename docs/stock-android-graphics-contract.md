@@ -487,3 +487,16 @@ fixture as a substitute for system-driver rendering. The independent
 and rejects the deliberate one-byte wrong expectation after genuine
 readback. This is a separate experimental driver-backed route, not
 an external emulator and not a claim of stock Android Home.
+
+The [three-case hosted system-driver draw matrix](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50965626439)
+passed: both matched Linux KVM guests issued two actual shader compiles,
+one link, one real clear and draw, one flush and a completed 192-byte
+guest readback. The separate wrong-byte holdout was rejected after the
+actual driver draw and read, with the specific required exit status.
+The system driver is Mesa (software llvmpipe in hosted CI), not an
+Android Emulator or a linked C++ Gfxstream implementation. A Rust
+worker owns its EGL context and the current bounded render stream.
+Stock Android has independently consumed the host EGL version and
+config table, but this persistent guest drawing path is not yet wired
+into stock window/context/composer lifecycle and does not establish
+Android Home or physical GPU acceleration.
