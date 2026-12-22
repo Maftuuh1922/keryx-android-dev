@@ -243,3 +243,17 @@ guest DMA read, and the guest checks every byte before its exact PIO
 receipt. No expected pixels are uploaded; the holdout changes only the
 guest's expectation, not the actual rendered output. Stock boot paths
 and prior negative EGL diagnostic gates are unchanged.
+
+The [three-case hosted KVM matrix](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50956233137)
+is verified. Pattern A and B each reported two real clear commands, one
+flush, and exactly 60 actual bytes read by the Linux guest, and exited
+successfully after the PIO comparison receipt. The independent wrong-byte
+expectation boot demonstrated the same real read and was rejected with
+the specific expected mismatch and exit status 1. Each scenario ran on
+its own runner. Earlier sequential-run diagnostics proved pattern A but
+did not reach the other guests' driver negotiation; the matrix solved
+the test isolation issue without changing the renderer or the comparisons.
+This is stronger than an internal process rendering test: genuine guest
+commands now produce and read actual pixels across the Goldfish device.
+It is still a minimal Linux fixture, not Android EGL, general GLES,
+SurfaceFlinger, Android Home, APK, GApps, or performance proof.
