@@ -545,3 +545,19 @@ no-config/surfaceless extension shortcut: the pinned guest maps
 NO_CONFIG to a selected configuration and NO_SURFACE to a dummy
 pbuffer, which is insufficient to demonstrate the Khronos extension
 semantics on this limited guest-facing implementation.
+
+**Verified result:** [Debian Mesa 26.3.2-2 stock KVM job,
+157349200630](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50968912230/job/157349200630)
+passed on the original Android 17 system image. The actual Mesa ES1
+pbuffer clear/readback preflight succeeded. Stock tried ES3 and ES2
+window/recordable configurations (zero matches), then the simplified
+ES1-default selection returned one real row. The guest *consumed* the
+selected config index, nonzero driver-backed context and pbuffer
+handles, and successful make-current reply for those resources. The
+typed checkpoint reported exit 0, all inherited proofs true, no
+missing or duplicate markers, and unchanged stock-system SHA.
+This is the first verified stock guest EGL context binding for this
+independent Rust VMM. It does not prove a displayed Android frame,
+SurfaceFlinger readiness, Launcher, app launch, or physical GPU speed.
+The same run observed refused wire opcode 2108, the next graphics
+integration checkpoint.
