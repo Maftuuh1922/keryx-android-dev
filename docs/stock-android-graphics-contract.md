@@ -282,3 +282,13 @@ SurfaceFlinger, Home and application rendering are not established.
 The shader/vertex protocol fields were checked against the
 [QPR2 generated GLES2 encoder](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_enc.cpp)
 and [opcode definitions](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_opcodes.h), including the packed shader string (2254), raw vertex attribute data (2249) and compile/link output slots.
+
+The [three-case hosted KVM triangle matrix](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50957368780)
+passed. Each real Linux guest compiled two supported shader sources, linked
+one program, cleared once, drew the supplied triangle, flushed once and
+read all 192 bytes via the Goldfish driver. A/B matched independent
+pixel-center oracles; the deliberate one-byte holdout produced the
+same actual pattern and was rejected with the explicit mismatch.
+All three runners independently verified their exact PIO and exit status.
+The first-party Rust renderer has a genuine small shader IR and triangle
+path, not a general-purpose GLSL compiler or a stock Android EGL backend.
