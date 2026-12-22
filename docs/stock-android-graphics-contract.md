@@ -1,0 +1,57 @@
+# Stock Android 17 graphics contract
+
+This document separates the existing native graphics result from an Android UI.
+The [Linux DRM scanout](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50777276525)
+matches all 640 × 480 pixels and rejects an independently produced one-pixel
+holdout. The [stock r8 data gate](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50775724612)
+proves that the original Android 17 image mounts encrypted `/data`. Neither is
+proof of Android display or completed framework boot.
+
+The stock graphics diagnostic adds only an allowlisted logcat output, attached
+through the existing output-only VirtIO console. No graphics backend, AVB,
+SELinux, trusted image bytes, or persistent storage settings are overridden.
+A completed GPU GET_DISPLAY_INFO transaction proves that the stock Android
+kernel used the device. A 2D transfer/flush is only a scanout diagnostic until
+the content and Android service/launcher state are verified.
+
+## Why the Android compositor is a separate milestone
+
+- [Stock Goldfish product code](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-qpr2-release/product/generic.mk)
+  includes emulator EGL and the Ranchu Vulkan HAL. ANGLE says nothing about
+  where Vulkan will render.
+- [Goldfish HostFrameComposer](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-qpr2-release/hals/hwc3/HostFrameComposer.cpp#281)
+  calls a host rendering service. [Upstream guest HostConnection](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/OpenglSystemCommon/HostConnection.cpp#73)
+  defaults to the legacy pipe unless a compatible graphics transport is
+  configured. Standard VirtIO GPU 2D provides neither the GLES protocol nor
+  a host renderer.
+- A [Cuttlefish guest software mode](https://android.googlesource.com/device/google/cuttlefish/+/refs/heads/main/host/libs/vm_manager/crosvm_manager.cpp)
+  shows that CPU rendering plus standard DRM scanout is architecturally possible.
+  It is a different signed guest with different vendor init, storage and
+  graphics. Its [current example product](https://android.googlesource.com/device/google/cuttlefish/+/refs/heads/android17-qpr2-release/shared/swiftshader/device_vendor.mk#17)
+  allows executable memory for SwiftShader. Do not copy that security relaxation
+  or apply Cuttlefish settings to this stock Ranchu fixture.
+
+Two distinct development routes: implement the compatible stock host renderer
+protocol, or build an AOSP guest that explicitly supports our board's 2D scanout
+while preserving its policy. A graphics-only library, if selected, is not a
+second emulator: Rust still owns KVM, disks, PCI, DMA validation and device state.
+Keep the renderer off by default until it is validated. Prefer a confined helper
+without KVM descriptors, broad guest RAM, disks, network or shell. Advertise only
+capabilities and fences actually supported by that renderer. A standard guest
+source build has significant [machine requirements](https://source.android.com/docs/setup/start/requirements).
+
+Android acceptance: guest graphics service initializes and remains registered;
+`sys.boot_completed=1`; Android Launcher opens and appears in the actual
+framebuffer; a deterministic input changes the actual guest state; then a signed
+test APK can be installed and launched. Linux receipts, retrying service logs,
+and mocked frames do not satisfy that test.
+
+## Verified stock GPU milestone
+
+[Hosted Android/KVM run](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50944845146)
+completed `GET_DISPLAY_INFO` on `0000:00:02.0` (one 640×480 scanout)
+and retained the encrypted `/data` mount and stock system image hash. It
+did not observe a completed Android 2D transfer/flush. The original
+`libEGL` logged `eglInitialize(...) failed (EGL_SUCCESS)`; Android init
+reported SurfaceFlinger receiving SIGABRT. These logs establish the stage
+of failure, not a fully identified native call stack.
