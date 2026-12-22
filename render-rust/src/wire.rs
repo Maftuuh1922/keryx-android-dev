@@ -59,7 +59,7 @@ fn live_size(op:u32,n:usize)->Option<usize>{
         1025=>Some(24),1069=>Some(12),1143=>Some(36),
         10008|10010|10012|10017=>Some(20),10015=>Some(16),10023=>Some(40),
         10009|10011|10014|10016|2063|2086|2090=>Some(12),
-        2064|2144=>Some(24),2111=>Some(16),
+        2064|2144|2117=>Some(24),2108=>Some(8),2111=>Some(16),
         _=>crate::fixture_triangle::packet_size(op,n,false),
     }
 }

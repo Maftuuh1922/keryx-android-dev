@@ -142,6 +142,9 @@ impl SelectionDiagnostics{
 pub struct HostEglDiagnostics {
     pub selection:SelectionDiagnostics,pub es1_verified:bool,pub es1_egl_error:u32,
     pub last_egl_string_name:u32,pub last_egl_string_capacity:u32,pub last_egl_string_status:i32,
+    pub gl_error_replies:u32,pub gl_nonzero_errors:u32,pub last_gl_error:u32,
+    pub gl_integer_replies:u32,pub last_gl_integer_name:u32,pub last_gl_integer_size:u32,
+    pub gl_string_replies:u32,pub last_gl_string_name:u32,pub last_gl_string_capacity:u32,pub last_gl_string_status:i32,
     pub driver_major:i32,pub driver_minor:i32,
     pub config_matches:u32,pub context_creates:u32,pub surface_creates:u32,pub make_currents:u32,
     pub current_context:u32,pub current_draw:u32,pub current_read:u32,
@@ -404,6 +407,8 @@ impl Session {
                             for v in [name,capacity,capacity]{payload.extend(v.to_le_bytes());}
                             let out=self.context.as_mut().unwrap().execute(puid,id,10003,&payload)?;
                             append_bytes(&mut reply,pipe.output_bytes,&out)?;
+                            let d=&mut pipe.host_progress;d.gl_string_replies+=1;d.last_gl_string_name=name;
+                            d.last_gl_string_capacity=capacity;d.last_gl_string_status=i32::from_le_bytes(out[out.len()-4..].try_into().unwrap());
                             continue;
                         }
                         _=>unreachable!(),
@@ -413,6 +418,13 @@ impl Session {
                     let value=||if out.len()==4 {u32::from_le_bytes(out[..4].try_into().unwrap())}else{0};
                     let d=&mut pipe.host_progress;
                     match op{
+                        2108 if out.len()==4=>{
+                            d.gl_error_replies+=1;d.last_gl_error=value();d.gl_nonzero_errors+=u32::from(value()!=0);
+                        }
+                        2111=>{
+                            d.gl_integer_replies+=1;d.last_gl_integer_name=u32::from_le_bytes(body[..4].try_into().unwrap());
+                            d.last_gl_integer_size=out.len() as u32;
+                        }
                         10008 if value()!=0=>d.context_creates+=1,
                         10010 if value()!=0=>d.surface_creates+=1,
                         10017 if value()==1=>{
@@ -770,6 +782,55 @@ mod tests {
         assert_eq!(s.last_refused_opcode(id),Some(10008));
         assert!(s.feed(other,&packet(0x4711,&[])).is_err());
         assert_eq!(s.last_refused_opcode(other),Some(0x4711));
+    }
+
+    #[test]
+    #[cfg(target_os="linux")]
+    #[ignore="requires genuine current system Mesa ES2 context"]
+    fn mesa_current_gles_error_state(){
+        fn packet(op:u32,args:&[u32])->Vec<u8>{
+            let mut r=op.to_le_bytes().to_vec();r.extend((8+args.len() as u32*4).to_le_bytes());
+            for n in args{r.extend(n.to_le_bytes());}r
+        }
+        fn cmd(s:&mut Session,id:PipeId,op:u32,args:&[u32])->Vec<u8>{
+            s.feed(id,&packet(op,args)).unwrap()
+        }
+        fn scalar(s:&mut Session,id:PipeId,op:u32,args:&[u32])->u32{
+            u32::from_le_bytes(cmd(s,id,op,args).try_into().unwrap())
+        }
+        fn open(s:&mut Session)->(PipeId,u32,u32){
+            let(owner,_,puid)=baseline(s);let id=s.open_pipe(owner).unwrap();
+            s.feed(id,RENDER).unwrap();s.feed(id,&set(puid)).unwrap();
+            let c=scalar(s,id,10008,&[0,0,2]);let f=scalar(s,id,10010,&[0,3,2]);
+            assert!(c!=0 && f!=0);assert_eq!(scalar(s,id,10017,&[c,f,f]),1);(id,c,f)
+        }
+        let mut s=Session::with_host_context().unwrap();let(a,c,f)=open(&mut s);let(b,_,_)=open(&mut s);
+        assert_eq!(scalar(&mut s,a,2108,&[]),0);
+        // Mesa itself raises INVALID_ENUM; a second of the same enum coalesces.
+        for _ in 0..2{assert!(cmd(&mut s,a,2090,&[u32::MAX]).is_empty());}
+        assert_eq!(scalar(&mut s,b,2108,&[]),0,"separate actual contexts");
+        assert!(cmd(&mut s,a,2090,&[0x0c11]).is_empty());
+        assert_eq!(scalar(&mut s,a,2111,&[0x0c11,4]),1);
+        assert_eq!(cmd(&mut s,a,2111,&[0x0ba2,16]),[0i32,0,3,2].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>());
+        assert_eq!(cmd(&mut s,a,2111,&[0x0d3a,8]),[64i32,64].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>());
+        let fp=cmd(&mut s,a,2117,&[0x8b31,0x8df2,8,4]);assert_eq!(fp.len(),12);
+        let fp:Vec<_>=fp.chunks_exact(4).map(|t|i32::from_le_bytes(t.try_into().unwrap())).collect();
+        assert!(fp[0]>=62 && fp[1]>=62 && fp[2]>=16,"actual highp vertex float: {fp:?}");
+        assert_eq!(scalar(&mut s,a,10017,&[0,0,0]),1);
+        assert_eq!(scalar(&mut s,a,10017,&[c,f,f]),1);
+        assert_eq!(scalar(&mut s,a,2108,&[]),0x500,"preserved from real Mesa GLenum validation");
+        assert_eq!(scalar(&mut s,a,2108,&[]),0);
+        let d=s.host_egl_diagnostics(a).unwrap();
+        assert_eq!((d.gl_error_replies,d.gl_nonzero_errors,d.last_gl_error),(3,1,0));
+        assert_eq!((d.gl_integer_replies,d.last_gl_integer_name,d.last_gl_integer_size),(3,0x0d3a,8));
+        assert!(cmd(&mut s,a,2090,&[u32::MAX]).is_empty());
+        assert_eq!(scalar(&mut s,a,10017,&[0,0,0]),1);assert!(cmd(&mut s,a,10009,&[c]).is_empty());
+        let c2=scalar(&mut s,a,10008,&[0,0,2]);assert_ne!(c,c2);
+        assert_eq!(scalar(&mut s,a,10017,&[c2,f,f]),1);
+        assert_eq!(scalar(&mut s,a,2108,&[]),0,"new context cannot inherit stale host flags");
+        assert_eq!(scalar(&mut s,a,10017,&[0,0,0]),1);
+        assert!(s.feed(a,&packet(2108,&[])).is_err(),"no current context is not GL_NO_ERROR");
+        assert!(s.feed(b,&packet(2111,&[0x0d3a,4])).is_err(),"reject undersized output before driver call");
     }
 
     #[test]

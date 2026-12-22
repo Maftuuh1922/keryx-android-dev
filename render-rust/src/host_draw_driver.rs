@@ -32,6 +32,9 @@ macro_rules! call{
 struct Resources{
     api:u32,ctx:u32,surf:u32,buf:u32,w:u32,h:u32,bw:u32,bh:u32,attached:bool,current:bool,
     next:u32,dirty:bool,flushed:Option<Vec<u8>>,shaders:BTreeMap<u32,u32>,programs:BTreeSet<u32>,
+    // Error flags sampled from this guest context's real GLES driver. Multiple
+    // occurrences of the same enum coalesce until consumed, as in GLES.
+    pending_guest_errors:BTreeSet<u32>,
     program:u32,vbo:u32,enabled:bool,vertices:bool, progress:Progress,
 }
 impl Resources {fn id(&mut self)->R<u32>{
@@ -145,7 +148,7 @@ impl Driver{
             }
             10009 if !r.current && r.ctx!=0 && a(0)==r.ctx=>{
                 if unsafe{(d.del_context)(d.display,d.context)}==0{return Err(fail("eglDestroyContext failed"));}
-                d.context=z;r.ctx=0;r.program=0;r.vbo=0;r.vertices=false;r.enabled=false;r.shaders.clear();r.programs.clear();return Ok(out);
+                d.context=z;r.ctx=0;r.pending_guest_errors.clear();r.program=0;r.vbo=0;r.vertices=false;r.enabled=false;r.shaders.clear();r.programs.clear();return Ok(out);
             }
             10011 if !r.current && r.surf!=0 && a(0)==r.surf=>{
                 if unsafe{(d.del_surface)(d.display,d.surface)}==0{return Err(fail("eglDestroySurface failed"));}
@@ -180,12 +183,38 @@ impl Driver{
                 r.progress.driver_readback_bytes+=rgba.len() as u32;
                 r.flushed=Some(rgba);r.dirty=false;r.progress.flushes+=1;out=scalar(0);
             }
-            2111 if p.len()==8 && a(1)==4 && matches!(a(0),0x8869|0x8b4d|0x0d33|0x851c|0x84e8)=>{
+            2108 if p.is_empty()=>{
+                // The current worker owns exactly this guest context. Do not
+                // run the adapter's trailing error check a second time.
+                let e=call!(gl,"glGetError",fn()->u32;);
+                if e!=0{r.pending_guest_errors.insert(e);}
+                return Ok(scalar(r.pending_guest_errors.pop_first().unwrap_or(e)));
+            }
+            2111 if p.len()==8 && a(1)==4 && matches!(a(0),0x8869|0x8b4d|0x0d33|0x851c|0x84e8|0x8dfd|0x8872)=>{
                 let mut value=0;
                 call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),&mut value);
                 // One position attribute in the permitted wire grammar and no
                 // texture/cube/renderbuffer dispatch in this bounded profile.
                 out=scalar(value.clamp(0,if a(0)==0x8869 {1}else{0}) as u32);
+            }
+            2111 if p.len()==8=>{
+                // Query only names with known return arity; never let a driver
+                // write guest-selected data length or a vector into a scalar.
+                let count=match a(0){
+                    0x0d3a=>2, // maximum viewport dimensions
+                    0x0ba2|0x0c10=>4, // viewport / scissor box
+                    0x0c11|0x0be2|0x0d05|0x0cf5=>1, // enabled state and pixel alignments
+                    _=>return Err(fail("unsupported integer state pname")),
+                };
+                if a(1)!=count*4{return Err(fail("wrong integer state output span"));}
+                let mut values=[0i32;4];call!(gl,"glGetIntegerv",fn(u32,*mut i32)->();a(0),values.as_mut_ptr());
+                for &v in &values[..count as usize]{let n=if a(0)==0x0d3a{v.clamp(0,64)}else{v};out.extend(n.to_le_bytes());}
+            }
+            2117 if p.len()==16 && matches!(a(0),0x8b30|0x8b31) && (0x8df0..=0x8df5).contains(&a(1)) && a(2)==8 && a(3)==4=>{
+                // Fixed QPR2 spans: two GLint range entries then one precision.
+                let mut range=[0i32;2];let mut precision=0i32;
+                call!(gl,"glGetShaderPrecisionFormat",fn(u32,u32,*mut i32,*mut i32)->();a(0),a(1),range.as_mut_ptr(),&mut precision);
+                for n in [range[0],range[1],precision]{out.extend(n.to_le_bytes());}
             }
             10003 if p.len()==12 && a(1)==a(2) && a(1)<=65536=>{
                 let cap=a(1) as usize; let name=a(0);
@@ -207,7 +236,10 @@ impl Driver{
             2063 if a(0)==0x4000=>{
                 call!(gl,"glClear",fn(u32)->();0x4000);r.dirty=true;r.progress.clears+=1;r.progress.driver_clears+=1;
             }
-            2086|2090 if a(0)==0x0c11=>{
+            2086|2090=>{
+                // Scalar GLES2 entry points are safe for all GLenum inputs:
+                // the current actual driver decides validity and sets its flag.
+                // No capability or extension is implied merely by parsing it.
                 if op==2090{call!(gl,"glEnable",fn(u32)->();a(0));}else{call!(gl,"glDisable",fn(u32)->();a(0));}
             }
             2144|2189 if a(2)<=64 && a(3)<=64 && (-128..=128).contains(&(a(0) as i32)) && (-128..=128).contains(&(a(1) as i32))=>{
@@ -283,7 +315,16 @@ impl Driver{
             _=>return Err(fail("unsupported guest driver command or invalid resource binding")),
         }
         let err=if r.api==1{let f=legacy_symbol!(egl,"glGetError",fn()->u32);unsafe{f()}}else{call!(gl,"glGetError",fn()->u32;)};
-        if err!=0{return Err(fail(&format!("GLES operation {op} failed with {err:#x}")));}
+        if err!=0{
+            // Internal adapter actions (e.g. color-buffer copy, temporary VBO,
+            // shader status cross-check) must fail rather than leaking a stale
+            // success to the guest. Ordinary guest GLES flags survive subsequent
+            // good calls and are returned by 2108 on this context only.
+            if r.api!=2 || op>=10000 || matches!(op,2249|2068|2137){
+                return Err(fail(&format!("GLES adapter operation {op} failed with {err:#x}")));
+            }
+            r.pending_guest_errors.insert(err);
+        }
         Ok(out)
     }
 }

@@ -561,3 +561,30 @@ independent Rust VMM. It does not prove a displayed Android frame,
 SurfaceFlinger readiness, Launcher, app launch, or physical GPU speed.
 The same run observed refused wire opcode 2108, the next graphics
 integration checkpoint.
+
+### Current-context GLES wire progression
+
+Stock Android's first refusal after verified current EGL binding was
+opcode 2108 (`glGetError`). The pinned [QPR2 generated GLES encoder
+contract](https://android.googlesource.com/platform/hardware/google/gfxstream/+/refs/heads/android17-qpr2-release/guest/GLESv2_enc/gl2_enc.cpp)
+uses a header-only eight-byte request and a four-byte GLenum reply.
+The Rust bridge now preserves actual driver context errors across
+valid operations and forwards the current context's error state
+exactly once; it does not return a fabricated success. Independent
+Mesa tests induce GL_INVALID_ENUM, verify the nonzero result then
+the cleared state, and check that separate contexts do not leak
+one another's errors.
+
+The new stock gate `aosp-host-gles-probe` requires historical real
+stock context/pbuffer/current receipts and subsequently a fully
+consumed driver glGetError reply and a correctly sized allowlisted
+glGetIntegerv result on that same verified process/pipe binding.
+Partial DMA and lease-revocation negative cases must not pass.
+A short observation window records capped integer/string replies and
+any subsequent unsupported wire operation. The guest cannot supply
+native driver pointers. The system driver dialect has a bounded set
+of scalar/vector queries and fixed graphics state operations; GLSL
+precision replies use the actual Mesa query. Guest caps are limited
+to implemented wire functionality, not a claim of GLES API
+conformance. The raw driver's ES3 string is not advertised as guest
+capability. This gate is not a frame or Android Home proof.

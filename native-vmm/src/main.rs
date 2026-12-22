@@ -51,6 +51,7 @@ Android Agent native VMM (Linux x86-64)
           Verify an exact successful /data mount logged by stock vold over output-only HVC1.
   aosp-gpu-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
           Verify stock AOSP HVC1 /data and actual GPU control I/O; observe bounded graphics diagnostics.
+  aosp-host-gles-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-context-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-egl-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-visual-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA
@@ -159,7 +160,8 @@ fn visual_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_ou
 fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,mode:&str)->Result<(),String> {
     linux_kvm::arm_deadline(194);
     let [k,i,d,m,u,c]=[k,i,d,m,u,c].map(Path::new);
-    if mode=="host-context" {linux_kvm::boot_aosp_host_context_probe(k,i,d,m,u,c)}
+    if mode=="host-gles" {linux_kvm::boot_aosp_host_gles_probe(k,i,d,m,u,c)}
+    else if mode=="host-context" {linux_kvm::boot_aosp_host_context_probe(k,i,d,m,u,c)}
     else if mode=="host-egl" {linux_kvm::boot_aosp_host_egl_probe(k,i,d,m,u,c)}
     else if mode=="egl-bootstrap" {linux_kvm::boot_aosp_egl_bootstrap_probe(k,i,d,m,u,c)}
     else if mode=="render-bootstrap" {linux_kvm::boot_aosp_render_bootstrap_probe(k,i,d,m,u,c)}
@@ -475,6 +477,7 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     if userdata_flag != "--userdata" || cache_flag != "--cache" { return Err(err()); }
     let (k,i,d,m) = dual_args(fixed).map_err(|_|err())?;
     let worker=match mode {
+        "host-gles"=>"--internal-aosp-host-gles-probe-worker",
         "host-context"=>"--internal-aosp-host-context-probe-worker",
         "host-egl"=>"--internal-aosp-host-egl-probe-worker",
         "egl-bootstrap"=>"--internal-aosp-egl-bootstrap-probe-worker",
@@ -491,7 +494,11 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     println!("AOSP_SECOND_STAGE_INIT=SEEN");
     println!("AOSP_PCI_USERDATA_IO=SEEN");
     println!("AOSP_DATA_MOUNT=SEEN");
-    if mode=="host-context" {
+    if mode=="host-gles" {
+        println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
+        println!("AOSP_GPU_CONTROL_QUEUE=PASS");
+        println!("AOSP_HOST_GLES_ERROR_READ=PASS");
+    } else if mode=="host-context" {
         println!("AOSP_DATA_HVC1_EVIDENCE=SEEN");
         println!("AOSP_GPU_CONTROL_QUEUE=PASS");
         println!("AOSP_HOST_EGL_CONTEXT_READ=PASS");
@@ -591,6 +598,7 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-hvc-data-probe" => data_bounded(tail,"hvc"),
         [p,tail @ ..] if p=="aosp-visual-probe" => visual_bounded(tail),
         [p,k,i,d,m,u,c,out] if p=="--internal-aosp-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out),
+        [p,tail @ ..] if p=="aosp-host-gles-probe" => data_bounded(tail,"host-gles"),
         [p,tail @ ..] if p=="aosp-host-context-probe" => data_bounded(tail,"host-context"),
         [p,tail @ ..] if p=="aosp-host-egl-probe" => data_bounded(tail,"host-egl"),
         [p,tail @ ..] if p=="aosp-egl-bootstrap-probe" => data_bounded(tail,"egl-bootstrap"),
@@ -599,6 +607,7 @@ fn main() -> process::ExitCode {
         [p,tail @ ..] if p=="aosp-gpu-probe" => data_bounded(tail,"gpu"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-data-probe-worker" =>data_worker(k,i,d,m,u,c,"serial"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-hvc-data-probe-worker" =>data_worker(k,i,d,m,u,c,"hvc"),
+        [p,k,i,d,m,u,c] if p=="--internal-aosp-host-gles-probe-worker" =>data_worker(k,i,d,m,u,c,"host-gles"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-host-context-probe-worker" =>data_worker(k,i,d,m,u,c,"host-context"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-host-egl-probe-worker" =>data_worker(k,i,d,m,u,c,"host-egl"),
         [p,k,i,d,m,u,c] if p=="--internal-aosp-egl-bootstrap-probe-worker" =>data_worker(k,i,d,m,u,c,"egl-bootstrap"),

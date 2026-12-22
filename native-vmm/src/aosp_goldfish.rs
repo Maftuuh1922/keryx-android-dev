@@ -76,6 +76,12 @@ impl StockRequests {
         eprintln!("AOSP host EGL evidence: real surfaceless driver initialized and pbuffer readback verified");
         Ok(Self {bootstrap:Some(bootstrap),..Self::default()})
     }
+    pub fn host_gles() -> io::Result<Self> {
+        let mut result=Self::host_context()?;
+        result.bootstrap.as_mut().expect("live context").gles_mode=true;
+        Ok(result)
+    }
+    pub fn host_gles_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_gles_read)}
     pub fn host_context_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_current_read)}
     pub fn host_config_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.host_table_read)}
     pub fn egl_diagnostic_read(&self)->bool {self.bootstrap.as_ref().is_some_and(|b|b.egl_read)}
@@ -89,6 +95,7 @@ impl StockRequests {
                 eprintln!("AOSP stock EGL context diagnostic: choose-read={}, context-read={}, pbuffer-read={}, current-read={}",b.host_choose_read,b.host_context_read,b.host_surface_read,b.host_current_read);
                 eprintln!("AOSP stock EGL chooser counts: requests={} matched={} zero={} rejected={} output_matches={}",b.choose_requests,b.choose_matches,b.choose_zero,b.choose_errors,b.choose_output_matches);
             }
+            if b.gles_mode {eprintln!("AOSP stock GLES diagnostics: error-receipts={}, integer-receipts={}, same-context-proof={}",b.gles_error_receipts,b.gles_integer_receipts,b.host_gles_read);}
         }
     }
     pub fn opengles_seen(&self)->bool { self.opengles }
@@ -166,8 +173,12 @@ struct Live {
     host_surface_end: Option<(u32,u64)>,
     host_current_end: Option<u64>,
     host_string_pending:VecDeque<(u64,u32,u32,i32)>,
+    gles_pending:VecDeque<(u64,GlesReceipt)>,
+    gles_error_read:bool,
 
 }
+#[derive(Clone,Copy,Debug)]
+enum GlesReceipt {Error(u32), Integer(u32,u32), String(u32,u32,i32)}
 struct Bootstrap {
     session: Session,
     owner: OwnerId,
@@ -185,6 +196,11 @@ struct Bootstrap {
     host_count_read:bool,
     host_table_read:bool,
     context_mode:bool,
+    gles_mode:bool,
+    host_gles_read:bool,
+    gles_error_receipts:u32,
+    gles_integer_receipts:u32,
+    gles_string_receipts:u32,
     host_string_receipts:u32,
     choose_requests:u32,
     choose_matches:u32,
@@ -208,7 +224,7 @@ impl Bootstrap {
     }
     fn with_session(mut session:Session,host:bool)->Self {
         let owner=session.create_owner().expect("new isolated VM bootstrap owner");
-        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
+        Self {session,owner,channels:BTreeMap::new(),extension_read:false,process_read:false,render_seen:false,process_seen:false,extension_seen:false,version_read:false,binding_seen:false,egl_read:false,host,host_version_read:false,host_count_read:false,host_table_read:false,context_mode:false,gles_mode:false,host_gles_read:false,gles_error_receipts:0,gles_integer_receipts:0,gles_string_receipts:0,host_string_receipts:0,choose_requests:0,choose_matches:0,choose_zero:0,choose_errors:0,choose_output_matches:0,host_choose_read:false,host_context_read:false,host_surface_read:false,host_current_read:false,host_table_puids:BTreeSet::new(),refused:0}
     }
     fn receive(&mut self,device:&mut Device,negotiated:bool)->io::Result<()> {
         let active:Vec<_>=device.channels().collect();
@@ -237,7 +253,7 @@ impl Bootstrap {
                 };
                 self.channels.insert(key.guest_id(),Live {
                     key,pipe,selector:Selector::default(),kind:SelectorStatus::More,
-                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),
+                    queued:0,extension_end:None,process_end:None,process_id:None,version_end:None,verified_binding:None,egl_end:None,host_version_end:None,host_count_end:None,host_dimensions:None,host_table_end:None,host_choose_end:None,host_context_end:None,host_surface_end:None,host_current_end:None,host_string_pending:VecDeque::new(),gles_pending:VecDeque::new(),gles_error_read:false,
                 });
             }
             let c=self.channels.get_mut(&key.guest_id()).expect("live channel");
@@ -325,6 +341,38 @@ impl Bootstrap {
                         if ctx && surf && current && !self.host_current_read {
                             self.host_current_read=true;
                             eprintln!("AOSP stock EGL current reply: guest read successful driver binding");
+                        }
+                        // A completed GLES reply is evidence only on this
+                        // same verified context/pbuffer binding and process lease.
+                        // Actual GPU results are queued with no guest pointers.
+                        if self.gles_mode && ctx && surf && current {
+                            while c.gles_pending.front().is_some_and(|(end,_)|progress.bytes_read>=*end) {
+                                let (_,receipt)=c.gles_pending.pop_front().unwrap();
+                                match receipt {
+                                    GlesReceipt::Error(code)=>{
+                                        c.gles_error_read=true;
+                                        self.gles_error_receipts=self.gles_error_receipts.saturating_add(1);
+                                        if self.gles_error_receipts<=16 {
+                                            eprintln!("AOSP stock GLES error reply: guest read driver glGetError code={code}");
+                                        }
+                                    }
+                                    GlesReceipt::Integer(name,bytes)=>{
+                                        self.gles_integer_receipts=self.gles_integer_receipts.saturating_add(1);
+                                        if self.gles_integer_receipts<=16 {
+                                            eprintln!("AOSP stock GLES integer reply: name={name} bytes={bytes}");
+                                        }
+                                        if c.gles_error_read && matches!(name,0x8869|0x8b4d|0x0d33|0x851c|0x84e8|0x8872|0x8dfb|0x8dfc|0x8dfd|0x0d3a) {
+                                            self.host_gles_read=true;
+                                        }
+                                    }
+                                    GlesReceipt::String(name,capacity,status)=>{
+                                        self.gles_string_receipts=self.gles_string_receipts.saturating_add(1);
+                                        if self.gles_string_receipts<=16 {
+                                            eprintln!("AOSP stock GLES string reply: name={name} capacity={capacity} status={status}");
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -433,17 +481,44 @@ impl Bootstrap {
                                 c.host_version_end=Some(c.queued);
                             }
                             if self.context_mode && c.verified_binding.is_some_and(|id|self.host_table_puids.contains(&id)) {
+                                if new.current_context==0 && old.current_context!=0 {
+                                    c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;
+                                }
+                                let same_current=self.gles_mode &&
+                                    c.host_current_end.is_some_and(|end|progress.bytes_read>=end) &&
+                                    c.host_context_end.is_some_and(|(id,end)|id==new.current_context && progress.bytes_read>=end) &&
+                                    c.host_surface_end.is_some_and(|(id,end)|id==new.current_draw && id==new.current_read && progress.bytes_read>=end);
+                                if same_current && c.gles_pending.len()<32 {
+                                    if new.gl_error_replies>old.gl_error_replies && reply.len()==4 &&
+                                        reply==new.last_gl_error.to_le_bytes() &&
+                                        matches!(new.last_gl_error,0|0x0500..=0x0507) {
+                                        c.gles_pending.push_back((c.queued,GlesReceipt::Error(new.last_gl_error)));
+                                    }
+                                    if new.gl_integer_replies>old.gl_integer_replies &&
+                                        matches!((new.last_gl_integer_name,new.last_gl_integer_size),
+                                            (0x8869|0x8b4d|0x0d33|0x851c|0x84e8|0x8872|0x8dfb|0x8dfc|0x8dfd|0x0c11|0x0be2|0x0d05|0x0cf5,4)|(0x0d3a,8)|(0x0ba2|0x0c10,16)) &&
+                                        reply.len()==new.last_gl_integer_size as usize {
+                                        c.gles_pending.push_back((c.queued,GlesReceipt::Integer(new.last_gl_integer_name,new.last_gl_integer_size)));
+                                    }
+                                    if new.gl_string_replies>old.gl_string_replies &&
+                                        matches!(new.last_gl_string_name,0x1f00|0x1f01|0x1f02|0x1f03|0x8b8c) &&
+                                        new.last_gl_string_capacity<=65536 &&
+                                        reply.len()==new.last_gl_string_capacity as usize+4 &&
+                                        reply[reply.len()-4..]==new.last_gl_string_status.to_le_bytes() {
+                                        c.gles_pending.push_back((c.queued,GlesReceipt::String(new.last_gl_string_name,new.last_gl_string_capacity,new.last_gl_string_status)));
+                                    }
+                                }
                                 if new.config_matches>old.config_matches && reply.len()>=8
                                     && u32::from_le_bytes(reply[reply.len()-4..].try_into().unwrap())>0 {
                                     c.host_choose_end.get_or_insert(c.queued);
                                 }
                                 if reply.len()==4 && reply!=[0;4] {
                                     if new.context_creates>old.context_creates {
-                                        c.host_current_end=None;
+                                        c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;
                                         c.host_context_end=Some((u32::from_le_bytes(reply[..4].try_into().unwrap()),c.queued));
                                     }
                                     if new.surface_creates>old.surface_creates {
-                                        c.host_current_end=None;
+                                        c.host_current_end=None;c.gles_pending.clear();c.gles_error_read=false;
                                         c.host_surface_end=Some((u32::from_le_bytes(reply[..4].try_into().unwrap()),c.queued));
                                     }
                                     if new.make_currents>old.make_currents && reply==1u32.to_le_bytes()
@@ -679,10 +754,20 @@ mod tests {
     #[test]
     #[ignore = "requires real system EGL and GLES libraries"]
     fn host_context_gate_requires_complete_dma_receipt_for_exact_driver_binding() {
+        exercise_driver_dma_gate(false);
+    }
+
+    #[test]
+    #[ignore = "requires real system EGL and GLES libraries"]
+    fn stock_gles_error_requires_completed_dma_on_live_current_driver() {
+        exercise_driver_dma_gate(true);
+    }
+
+    fn exercise_driver_dma_gate(gles:bool) {
         for revoke in [false,true] {
         let mut d=Device::default();
         let mut r=Ram(vec![0;0x9000]);
-        let mut stock=StockRequests::host_context().expect("real driver");
+        let mut stock=if gles{StockRequests::host_gles()}else{StockRequests::host_context()}.expect("real driver");
         fn cmd(d:&mut Device,r:&mut Ram,id:u32,code:u32)->i32 {
             let at=0x2000+id as usize*0x1000;
             for (off,value) in [(0,code),(4,id),(8,u32::MAX)] {
@@ -766,7 +851,7 @@ mod tests {
         write(&mut d,&mut r,&mut stock,1,&words(&[10010,20,0,8,6]));
         let surface=word(&read(&mut d,&mut r,&mut stock,1,4));
         assert_ne!(surface,0);assert!(stock.bootstrap.as_ref().unwrap().host_surface_read);
-        if revoke {
+        if revoke && !gles {
             // Close the real registration transport; outstanding old context
             // receipts must not be reusable for a subsequent process lease.
             assert_eq!(cmd(&mut d,&mut r,0,2),0);
@@ -782,6 +867,38 @@ mod tests {
         assert!(!stock.host_context_read());
         assert_eq!(read(&mut d,&mut r,&mut stock,1,1),[0]);
         assert!(stock.host_context_read());
+        if gles {
+            // Ask Mesa to enable an invalid enum: the wire's actual OpenGL
+            // error must survive until the guest consumes it, and clear once.
+            write(&mut d,&mut r,&mut stock,1,&words(&[2090,12,0xdead]));
+            write(&mut d,&mut r,&mut stock,1,&words(&[2108,8]));
+            assert_eq!(stock.bootstrap.as_ref().unwrap().gles_error_receipts,0);
+            assert_eq!(read(&mut d,&mut r,&mut stock,1,3),[0,5,0]);
+            assert_eq!(stock.bootstrap.as_ref().unwrap().gles_error_receipts,0);
+            assert!(!stock.host_gles_read());
+            if revoke {
+                assert_eq!(cmd(&mut d,&mut r,0,2),0);
+                stock.receive(&mut d,true).unwrap();
+                assert!(!stock.host_gles_read());
+                assert_eq!(stock.bootstrap.as_ref().unwrap().gles_error_receipts,0);
+                assert!(!stock.bootstrap.as_ref().unwrap().channels.contains_key(&1));
+                continue;
+            }
+            assert_eq!(read(&mut d,&mut r,&mut stock,1,1),[0]);
+            assert_eq!(stock.bootstrap.as_ref().unwrap().gles_error_receipts,1);
+            write(&mut d,&mut r,&mut stock,1,&words(&[2108,8]));
+            assert_eq!(read(&mut d,&mut r,&mut stock,1,4),[0;4]);
+            assert_eq!(stock.bootstrap.as_ref().unwrap().gles_error_receipts,2);
+            // Same live context, actual driver integer query. Guest needs
+            // the full result, not a partial read or preflight query.
+            write(&mut d,&mut r,&mut stock,1,&words(&[2111,16,0x8869,4]));
+            assert!(!stock.host_gles_read());
+            assert_eq!(read(&mut d,&mut r,&mut stock,1,3),[1,0,0]);
+            assert!(!stock.host_gles_read());
+            assert_eq!(read(&mut d,&mut r,&mut stock,1,1),[0]);
+            assert!(stock.host_gles_read());
+            assert_eq!(stock.bootstrap.as_ref().unwrap().gles_integer_receipts,1);
+        }
         }
     }
 
