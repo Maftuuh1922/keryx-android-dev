@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   verify-aosp-host-context:
-    name: Stock context / ${{ matrix.provider }}
+    name: ${{ matrix.provider == 'ubuntu' && 'Ubuntu GLES1 capability control (not display)' || 'Debian stock EGL context (positive required)' }}
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +52,7 @@ jobs:
           umask 077
           mkdir -m 700 evidence-aosp-host-context
           python3 -IB tests/native-vmm-aosp-host-context-tests.py
+          python3 -IB tests/native-vmm-aosp-visual-controls-tests.py
           # Mesa implements the host EGL/GLES API; it is not an Android emulator.
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri libgles1 libgles2 libegl-dev libgles-dev
@@ -214,21 +215,12 @@ jobs:
           python3 -IB "$GITHUB_WORKSPACE/tests/native-vmm-aosp-host-context-evidence.py" --log "$log" --status "$status" \
             --before "$before" --after "$after" --output "$evidence/verified-guest-checkpoints.json" || verify=$?
           cat "$evidence/verified-guest-checkpoints.json"
-          if [[ "$provider" == debian-es1 ]]; then
-            # This additional provider gate cannot substitute for stock proof below.
-            python3 -I - "$evidence/verified-guest-checkpoints.json" <<'PY'
-          import json, pathlib, sys
-          report = json.loads(pathlib.Path(sys.argv[1]).read_text())
-          if report.get("selection_diagnostics_not_pass_criteria", {}).get("host_es1_pbuffer_verified") is not True:
-              sys.exit("Debian provider did not verify an actual ES1 pbuffer clear/readback; stock status is separate.")
-          print("Independent host preflight: Debian Mesa ES1 pbuffer clear/readback verified.")
-          PY
-          fi
-          if (( verify != 0 )); then
-            echo 'Stock Android did not verify a real EGL context, pbuffer and successful binding. Read the bounded chooser, host ES1, string-reply and graphics-category diagnostics in the artifact. No display has been verified.' >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          echo 'Stock Android consumed real driver-backed context, pbuffer and make-current replies. This gate does not verify a pixel, Android Home, or app launch.' >> "$GITHUB_STEP_SUMMARY"
+          result=$(python3 -IB "$GITHUB_WORKSPACE/tests/native-vmm-aosp-host-context-provider.py" "$provider" "$evidence/verified-guest-checkpoints.json")
+          case "$result:$verify" in
+            verified_positive_context:0) echo 'Real stock driver context, pbuffer and binding verified; no display proof.' >> "$GITHUB_STEP_SUMMARY" ;;
+            verified_negative_es1_unavailable_no_context:1) echo 'Ubuntu negative control only: real driver ES1 pbuffer unavailable, guest fallback returned zero configs. No context or display verified.' >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo 'Unexpected verifier outcome; this is not an expected negative.' >&2; exit 1 ;;
+          esac
       - name: Save only typed context proof or bounded failure checkpoints
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

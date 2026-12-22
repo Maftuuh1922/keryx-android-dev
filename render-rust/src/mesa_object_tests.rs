@@ -73,3 +73,6 @@ fn rejects_corrupt_transfer_shapes_before_ffi(){
     assert!(obj::decode(2153,&packet(2153,&[TEX,0,RGBA,u32::MAX,4,0,RGBA,BYTE,0],&[])[8..]).is_err());
     assert!(obj::size(2158,obj::MAX_PACKET+4).is_none());
 }
+
+#[cfg(target_os="linux")]
+mod compiler { use super::*; include!("mesa_compiler_tests.rs"); }

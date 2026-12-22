@@ -26,13 +26,18 @@ REQUIRED = tuple(line for line in C["REQUIRED"] if line != C["PASS"]) + (OBS, PA
 FORBIDDEN = (C["PASS"], C["CONFIG"]["PASS"], C["CONFIG"]["BOOT"]["PASS"],
              C["CONFIG"]["BOOT"]["EGL_READ"], "AOSP_GPU_PROBE=PASS", "AOSP_VISUAL_PROBE=PASS")
 
-def inspect(lines, status, before, after):
+def inspect(lines, status, before, after, *, visual=False):
+    # Same real prerequisite stream and actual terminal from the current goal.
+    # Never append a fake context or GLES terminal to a visual observation.
+    terminal = "AOSP_VISUAL_PROBE=PASS" if visual else PASS
+    required = REQUIRED[:-1] + (terminal,)
+    forbidden = tuple(m for m in FORBIDDEN if m != terminal) + ((PASS,) if visual else ())
     rows = list(lines)
     seen, duplicates, ids, codes = {}, set(), [], []
     bad_receipt = False
     integers = []; integer_ids = []; strings = []
     refused = []
-    known = set(REQUIRED) | {C["CHOOSE"]}
+    known = set(required) | {C["CHOOSE"]}
     for i, row in enumerate(rows):
         if row in known:
             if row in seen: duplicates.add(row)
@@ -67,7 +72,7 @@ def inspect(lines, status, before, after):
     def order(*items):
         return all(item in seen for item in items) and all(seen[a] < seen[b] for a,b in zip(items,items[1:]))
     def labels(*names): return tuple(C[name] for name in names)
-    window = rows[:seen[PASS]+1] if PASS in seen else rows
+    window = rows[:seen[terminal]+1] if terminal in seen else rows
     _, detail = GPU["inspect"](window, status)
     inherited = {key: bool(detail[key]) for key in ("first_init","second_init","userdata_read","stock_vold_hvc1_mount","gpu_control_queue")}
     diags = C["selection_diagnostics"](rows)
@@ -75,20 +80,20 @@ def inspect(lines, status, before, after):
     # old context prerequisites are read directly from this same unmodified log.
     current_order = (order(*labels("DRIVER","OPENGL","EXTENSION","EXTENSION_READ","VERSION_READ","BIND","VERSION","COUNT","TABLE"))
                      and order(*labels("DRIVER","PUID_READ","BIND")) and order(*labels("HOST","VERSION"))
-                     and order(*labels("TABLE","CONTEXT","CURRENT","OBS"),OBS,PASS)
+                     and order(*labels("TABLE","CONTEXT","CURRENT","OBS"),OBS,terminal)
                      and order(*labels("TABLE","SURFACE","CURRENT"))
-                     and all(order(m,PASS) for m in C["SUMMARY"])
-                     and (C["CHOOSE"] not in seen or order(*labels("TABLE","CHOOSE"),PASS)))
-    receipts_ordered = bool(ids and C["CURRENT"] in seen and OBS in seen and PASS in seen
+                     and all(order(m,terminal) for m in C["SUMMARY"])
+                     and (C["CHOOSE"] not in seen or order(*labels("TABLE","CHOOSE"),terminal)))
+    receipts_ordered = bool(ids and C["CURRENT"] in seen and OBS in seen and terminal in seen
                             and seen[C["CURRENT"]] < ids[0] < seen[OBS]
-                            and ids[-1] < seen[PASS])
+                            and ids[-1] < seen[terminal])
     integer_after_error = bool(receipts_ordered and integer_ids
                                and seen[C["CURRENT"]] < integer_ids[0]
                                and any(ids[0] < i < seen[OBS] for i in integer_ids)
-                               and integer_ids[-1] < seen[PASS])
-    missing = [m for m in REQUIRED if m not in seen]
+                               and integer_ids[-1] < seen[terminal])
+    missing = [m for m in required if m not in seen]
     ok_disk = before == after == C["STOCK_SHA"]
-    conflict = any(m in rows for m in FORBIDDEN)
+    conflict = any(m in rows for m in forbidden)
     verified = (status == 0 and ok_disk and all(inherited.values()) and not duplicates and not missing
                 and not conflict and not bad_receipt and current_order and receipts_ordered and integer_after_error
                 and diags["host_es1_pbuffer_verified"] is True)
@@ -103,7 +108,7 @@ def inspect(lines, status, before, after):
         error_receipts_in_order=receipts_ordered,
         integer_reply_after_error=integer_after_error, integer_reply_count=len(integer_ids),
         integer_replies_first_16=integers, stock_error_reply_count=len(ids), stock_error_codes_first_16=codes, invalid_error_receipt=bad_receipt,
-        refused_wire_opcodes_first_16=refused, stock_gles_observation=OBS in seen, terminal_seen=PASS in seen,
+        refused_wire_opcodes_first_16=refused, stock_gles_observation=OBS in seen, terminal_seen=terminal in seen,
         selection_diagnostics=diags, stock_gles_string_replies_first_16=strings,
         native_gles_time_budget=("post_data_gpu_grace_expired" if GRACE_END in rows else None))
 

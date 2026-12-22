@@ -1,4 +1,4 @@
-name: Native Rust VMM stock Android 17 visible scanout capture
+name: Native Rust VMM actual stock Android scanout (positive pixels required)
 
 on:
   workflow_dispatch:
@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/native-vmm-aosp-visual.yml"
       - "tests/native-vmm-aosp-visual*.py"
+      - "tests/native-vmm-aosp-host-*-evidence.py"
       - "tests/native-vmm-aosp-egl-bootstrap-evidence.py"
       - "tests/native-vmm-aosp-gpu-evidence.py"
       - "tests/verify-aosp-data-evidence.py"
@@ -28,6 +29,7 @@ permissions:
 
 jobs:
   capture-stock-android:
+    name: Debian Mesa real driver + actual guest frame
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -43,6 +45,7 @@ jobs:
           umask 077
           mkdir -m 700 evidence-aosp-visual
           python3 -IB tests/native-vmm-aosp-visual-tests.py
+          python3 -IB tests/native-vmm-aosp-visual-controls-tests.py
           test -c /dev/kvm
           cargo test --locked --offline --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target
           cargo build --locked --offline --release --manifest-path native-vmm/Cargo.toml --target-dir native-vmm/target --bin android-agent-native-vmm
@@ -113,6 +116,23 @@ jobs:
           assert len(payload) - len(text) in range(1, 5)
           print("Stock CPIO unchanged; exact Android boot devices, stock AVB parameters and graphics-only log filter.")
           PY
+      - name: Prepare isolated Debian Mesa provider (signed Debian packages only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Official Docker Hub library/debian:sid-slim, linux/amd64 manifest.
+          # Verify a minimum fixed Mesa revision, do not infer working GLES1 from a package name.
+          docker build --pull --platform linux/amd64 --tag keryx-es1-runtime:ci - <<'DOCKER'
+          FROM docker.io/library/debian@sha256:5124e7538945680a622435f680e0d201be910d101e90fe1b0ce777efb262affb
+          RUN set -eu; apt-get -o Acquire::AllowInsecureRepositories=false update; \
+              apt-get -y -o APT::Get::AllowUnauthenticated=false install --no-install-recommends \
+                libegl1 libegl-mesa0 libgl1-mesa-dri libgles1 libgles2; \
+              for package in libegl-mesa0 libgl1-mesa-dri; do \
+                version="$(dpkg-query -W -f='${Version}' "$package")"; \
+                dpkg --compare-versions "$version" ge 26.3.2-2; \
+                printf 'Signed Debian %s=%s\n' "$package" "$version"; \
+              done
+          DOCKER
       - name: Boot unmodified guest system, capture actual primary scanout if presented
         shell: bash
         run: |
@@ -136,20 +156,37 @@ jobs:
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
           # No prior files, named pipe, artifact, network service, or imported reference screenshot.
-          raw="$isolated/new-primary.rgba"
+          mkdir -m 700 "$isolated/output"
+          raw="$isolated/output/new-primary.rgba"
           log="$isolated/serial.private.log"
           [[ ! -e "$raw" && ! -L "$raw" ]]
           status=0
-          env -i PATH=/nonexistent HOME="$isolated" LC_ALL=C /usr/bin/timeout --kill-after=5s 210s \
-            "$binary" aosp-visual-probe --kernel "$fixture/aosp-bzImage" \
-            --initramfs "$fixture/aosp-stock-initramfs-bootconfig.cpio" --disk "$stock" \
-            --metadata "${disks[0]}" --userdata "${disks[1]}" --cache "${disks[2]}" --output "$raw" \
-            >"$log" 2>&1 || status=$?
+          c="keryx-stock-visual-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup_container() { docker rm -f "$c" >/dev/null 2>&1 || :; }
+          trap cleanup_container EXIT
+          /usr/bin/timeout --kill-after=5s 235s docker run --rm --name "$c" --network none \
+            --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /dev/kvm)" --device /dev/kvm:/dev/kvm:rw \
+            --read-only --cap-drop=ALL --security-opt no-new-privileges=true --pids-limit 192 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 --workdir /tmp \
+            -e HOME=/tmp -e LC_ALL=C -e EGL_PLATFORM=surfaceless -e LIBGL_ALWAYS_SOFTWARE=1 -e MESA_SHADER_CACHE_DISABLE=true \
+            --mount "type=bind,src=$binary,dst=/probe,readonly" \
+            --mount "type=bind,src=$fixture/aosp-bzImage,dst=/kernel,readonly" \
+            --mount "type=bind,src=$fixture/aosp-stock-initramfs-bootconfig.cpio,dst=/initramfs,readonly" \
+            --mount "type=bind,src=$stock,dst=/system.img,readonly" \
+            --mount "type=bind,src=${disks[0]},dst=/metadata.img" \
+            --mount "type=bind,src=${disks[1]},dst=/userdata.img" \
+            --mount "type=bind,src=${disks[2]},dst=/cache.img" \
+            --mount "type=bind,src=$isolated/output,dst=/output" \
+            keryx-es1-runtime:ci /usr/bin/timeout --kill-after=5s 210s \
+            /probe aosp-host-visual-probe --kernel /kernel --initramfs /initramfs --disk /system.img \
+            --metadata /metadata.img --userdata /userdata.img --cache /cache.img --output /output/new-primary.rgba > "$log" 2>&1 || status=$?
+          cleanup_container
+          trap - EXIT
           after=$(sha256sum "$stock" | cut -d' ' -f1)
           [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%a:%h' "$stock")" == 444:1 ]] || after=invalid
           verify=0
           python3 -IB "$GITHUB_WORKSPACE/tests/native-vmm-aosp-visual-evidence.py" \
-            --log "$log" --status "$status" --before "$before" --after "$after" \
+            --mode host-positive --log "$log" --status "$status" --before "$before" --after "$after" \
             --raw "$raw" --png "$isolated/scanout.png" --output "$evidence/stock-capture.json" || verify=$?
           cat "$evidence/stock-capture.json"
           if (( verify != 0 )); then
@@ -158,7 +195,7 @@ jobs:
           fi
           cp -- "$raw" "$evidence/stock-android-scanout.rgba"
           cp -- "$isolated/scanout.png" "$evidence/stock-android-scanout.png"
-          echo 'Captured real nonuniform pixels from the stock guest. This is not evidence that a launcher, Home, or app has completed boot.' >>"$GITHUB_STEP_SUMMARY"
+          echo 'Captured actual nonuniform guest scanout after real system-driver GLES receipts. This is not evidence that a launcher, Home, or app has completed boot.' >>"$GITHUB_STEP_SUMMARY"
       - name: Publish verified stock pixels only on success
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

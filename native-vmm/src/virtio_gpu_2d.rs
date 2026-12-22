@@ -229,6 +229,12 @@ impl Gpu2d {
         });
         (*varied).then_some(frame)
     }
+    /// Evidence epoch only: do not alter the guest's frame, resource or
+    /// generation. Require fresh complete DMA+flush after the caller's
+    /// stock EGL/GLES milestone, not a retained early-boot frame.
+    pub fn begin_capture_epoch(&mut self){
+        if let Some(s)=self.scanout.as_mut(){s.capture.reset();}
+    }
     pub fn transfers(&self)->u64 {self.successful_transfers}
     pub fn flushes_to_scanout(&self)->u64 {self.presented_flushes}
     pub fn resource_dimensions(&self,id:u32)->Option<(u32,u32)> {
@@ -649,6 +655,14 @@ mod tests {
         // guest mapping: RAM writes by themselves must not change the receipt.
         m.bytes[0x3000]=99;
         assert_eq!(g.guest_scanout_frame().unwrap().rgba[0],10);
+        g.begin_capture_epoch();
+        assert_eq!(g.frame().unwrap().rgba[0],10,"evidence reset never changes displayed pixels");
+        assert!(g.guest_scanout_frame().is_none(),"prior frame cannot satisfy a new driver epoch");
+        assert_ok(&mut g,&m,RESOURCE_FLUSH,&flush);
+        assert!(g.guest_scanout_frame().is_none(),"flush without a fresh DMA transfer fails");
+        assert_ok(&mut g,&m,TRANSFER_TO_HOST_2D,&transfer(1,0,0,dim,dim,0));
+        assert_ok(&mut g,&m,RESOURCE_FLUSH,&flush);
+        assert_eq!(g.guest_scanout_frame().unwrap().rgba[0],99);
         assert_ok(&mut g,&m,SET_SCANOUT,&scan);
         assert!(g.guest_scanout_frame().is_none());
     }

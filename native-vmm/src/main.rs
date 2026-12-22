@@ -54,6 +54,7 @@ Android Agent native VMM (Linux x86-64)
   aosp-host-gles-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-context-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-host-egl-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
+  aosp-host-visual-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA
   aosp-visual-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA
   aosp-egl-bootstrap-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
   aosp-render-bootstrap-probe --kernel BZIMAGE --initramfs BOOTCONFIG_NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH
@@ -148,13 +149,13 @@ fn dual_worker(_kernel: &OsStr, _initramfs: &OsStr, _disk: &OsStr, _scratch: &Os
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn visual_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,out:&OsStr)->Result<(),String> {
+fn visual_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,out:&OsStr,host:bool)->Result<(),String> {
     linux_kvm::arm_deadline(194);
     let [k,i,d,m,u,c,out]=[k,i,d,m,u,c,out].map(Path::new);
-    linux_kvm::boot_aosp_visual_probe(k,i,d,m,u,c,out).map_err(|e|e.to_string())
+    if host {linux_kvm::boot_aosp_host_visual_probe(k,i,d,m,u,c,out)}else{linux_kvm::boot_aosp_visual_probe(k,i,d,m,u,c,out)}.map_err(|e|e.to_string())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn visual_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_out:&OsStr)->Result<(),String> {doctor()}
+fn visual_worker(_k:&OsStr,_i:&OsStr,_d:&OsStr,_m:&OsStr,_u:&OsStr,_c:&OsStr,_out:&OsStr,_host:bool)->Result<(),String> {doctor()}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn data_worker(k:&OsStr,i:&OsStr,d:&OsStr,m:&OsStr,u:&OsStr,c:&OsStr,mode:&str)->Result<(),String> {
@@ -533,12 +534,13 @@ fn data_bounded(values: &[OsString],mode:&str) -> Result<(), String> {
     Ok(())
 }
 
-fn visual_bounded(values:&[OsString])->Result<(),String> {
+fn visual_bounded(values:&[OsString],host:bool)->Result<(),String> {
     let err=||"expected --kernel BZIMAGE --initramfs NEWC --disk RAW --metadata SCRATCH --userdata SCRATCH --cache SCRATCH --output NEW_RGBA".to_owned();
     let [fixed @ .., userdata_flag,userdata,cache_flag,cache,out_flag,output]=values else {return Err(err());};
     if userdata_flag!="--userdata" || cache_flag!="--cache" || out_flag!="--output" {return Err(err());}
     let (k,i,d,m)=dual_args(fixed).map_err(|_|err())?;
-    bounded("--internal-aosp-visual-probe-worker",&[k,i,d,m,userdata,cache,output],196)?;
+    let worker=if host {"--internal-aosp-host-visual-probe-worker"}else{"--internal-aosp-visual-probe-worker"};
+    bounded(worker,&[k,i,d,m,userdata,cache,output],196)?;
     println!("AOSP_FIRST_STAGE_INIT=SEEN");
     println!("AOSP_PCI_SYSTEM_GPT_READ=PASS");
     println!("AOSP_PCI_METADATA_IO=SEEN");
@@ -596,8 +598,10 @@ fn main() -> process::ExitCode {
         [p,k,i,d,s] if p=="--internal-aosp-second-stage-probe-worker" => dual_worker(k,i,d,s,"second"),
         [p,tail @ ..] if p=="aosp-data-probe" => data_bounded(tail,"serial"),
         [p,tail @ ..] if p=="aosp-hvc-data-probe" => data_bounded(tail,"hvc"),
-        [p,tail @ ..] if p=="aosp-visual-probe" => visual_bounded(tail),
-        [p,k,i,d,m,u,c,out] if p=="--internal-aosp-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out),
+        [p,tail @ ..] if p=="aosp-visual-probe" => visual_bounded(tail,false),
+        [p,tail @ ..] if p=="aosp-host-visual-probe" => visual_bounded(tail,true),
+        [p,k,i,d,m,u,c,out] if p=="--internal-aosp-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out,false),
+        [p,k,i,d,m,u,c,out] if p=="--internal-aosp-host-visual-probe-worker" => visual_worker(k,i,d,m,u,c,out,true),
         [p,tail @ ..] if p=="aosp-host-gles-probe" => data_bounded(tail,"host-gles"),
         [p,tail @ ..] if p=="aosp-host-context-probe" => data_bounded(tail,"host-context"),
         [p,tail @ ..] if p=="aosp-host-egl-probe" => data_bounded(tail,"host-egl"),

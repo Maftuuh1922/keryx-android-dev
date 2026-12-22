@@ -19,6 +19,9 @@ CAPTURE = re.compile(r"AOSP visual frame evidence: complete guest transfer and f
                      r"width=([1-9][0-9]{0,3}) height=([1-9][0-9]{0,3}) bytes=([1-9][0-9]{0,7})")
 PASS = "AOSP_VISUAL_PROBE=PASS"
 NO_FRAME = "AOSP visual diagnostic: no guest-rendered scanout after bounded observation"
+HOST_NO_FRAME = "AOSP host visual diagnostic: no guest-rendered scanout after bounded observation"
+FRAME_OBS = "AOSP visual observation: real nonuniform stock guest scanout, Home unverified"
+GLES = runpy.run_path(str(Path(__file__).with_name("native-vmm-aosp-host-gles-evidence.py")))
 MAX_LOG = 4 << 20
 MAX_W, MAX_H = 1920, 1080
 
@@ -114,6 +117,45 @@ def gate(args):
         lines = [line.removesuffix(b"\r").decode("utf-8","replace")
                  for line in data[:data.rfind(b"\n")+1].split(b"\n")]
         report, shape, reason = markers(lines,args.status,args.before,args.after)
+        mode = getattr(args,"mode","scanout")
+        if mode=="legacy-negative":
+            _, egl=EGL["inspect"](lines,args.status)
+            endmsg="android-agent-native-vmm: stock visual capture did not observe a real guest scanout"
+            unavailable="AOSP visual diagnostic: stock EGL unavailable reply read"
+            checkpoints=(EGL["EGL_READ"],unavailable,NO_FRAME,endmsg)
+            ordered=(all(lines.count(m)==1 for m in checkpoints) and
+                     all(lines.index(a)<lines.index(b) for a,b in zip(checkpoints,checkpoints[1:])))
+            correct=(ordered and args.status==1 and all(report[k] for k in ("stock_disk_unchanged","first_stage_init",
+                     "second_stage_init","userdata_disk_read","encrypted_userdata_mount_hvc_vold","gpu_get_display_info"))
+                     and egl["egl_unavailable_bytes_consumed"]==12 and not report["guest_scanout_marker_seen"]
+                     and not any(m in lines for m in (PASS,FRAME_OBS,HOST_NO_FRAME,GLES["C"]["HOST"],GLES["OBS"]))
+                     and not os.path.lexists(args.raw) and not os.path.lexists(args.png))
+            report.update(verified=False,negative_control_verified=bool(correct),status=(
+                "legacy_egl_unavailable_negative_verified_no_display" if correct else "unexpected_legacy_control_result"))
+            with args.output.open("x",encoding="utf8") as fp:json.dump(report,fp,indent=2,sort_keys=True);fp.write("\n")
+            return 0 if correct else 1
+        if mode=="host-positive":
+            live,detail=GLES["inspect"](lines,args.status,args.before,args.after,visual=True)
+            report["driver_path"]="real_system_mesa"
+            report["actual_guest_error_replies"]=detail["stock_error_reply_count"]
+            report["actual_guest_integer_replies"]=detail["integer_reply_count"]
+            report["guest_gl_string_receipts"]=detail["stock_gles_string_replies_first_16"]
+            report["make_current_read"]=detail["stock_driver_make_current_read"]
+            report["guest_gles_observation"]=detail["stock_gles_observation"]
+            report["host_es1_pbuffer_verified"]=detail["selection_diagnostics"]["host_es1_pbuffer_verified"]
+            report["refused_wire_opcodes_first_16"]=detail["refused_wire_opcodes_first_16"]
+            report["observed_stock_graphics_categories"]=detail["selection_diagnostics"]["observed_stock_graphics_categories"]
+            report["host_driver_bounded_no_frame"]=HOST_NO_FRAME in lines
+            report["stock_graphics_hard_failure_observed"] |= "AOSP host visual diagnostic: stock graphics hard failure observed" in lines
+            caps=[i for i,line in enumerate(lines) if CAPTURE.fullmatch(line)]
+            if report["stock_egl_unavailable_consumed"] or NO_FRAME in lines:
+                raise Invalid("legacy_unavailable_evidence_in_real_driver_lane")
+            if args.before==args.after==STOCK_SHA and report["host_driver_bounded_no_frame"]:
+                raise Invalid("real_driver_no_guest_scanout_observed")
+            if reason:raise Invalid(reason)
+            if not live:raise Invalid("real_driver_gles_receipts_not_verified")
+            if not (len(caps)==1 and lines.count(FRAME_OBS)==1 and lines.index(GLES["OBS"])<caps[0]<lines.index(FRAME_OBS)<lines.index(PASS)):
+                raise Invalid("real_scanout_observation_missing_or_out_of_order")
         if reason:
             raise Invalid(reason)
         w,h,n = shape
@@ -142,6 +184,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for opt in ("log","raw","png","output"):
         p.add_argument("--"+opt,required=True,type=Path)
+    p.add_argument("--mode",required=True,choices=("legacy-negative","host-positive"))
     p.add_argument("--status",required=True,type=int)
     p.add_argument("--before",required=True)
     p.add_argument("--after",required=True)

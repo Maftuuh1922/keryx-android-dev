@@ -80,6 +80,7 @@ pub struct Transport{
 impl Transport {
     pub fn asserted(&self)->bool{self.irq}
     pub fn core(&self)->&Gpu2d{&self.core}
+    pub fn begin_capture_epoch(&mut self){self.core.begin_capture_epoch();}
     pub fn completed_display_info(&self)->Option<DisplayInfoReceipt>{self.display_info}
     pub fn cursor(&self)->Cursor{
         if self.core.resource_dimensions(self.cursor.resource).is_some(){self.cursor}

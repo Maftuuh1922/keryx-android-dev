@@ -645,3 +645,60 @@ selects minigbm/DrmClient instead, the separate actual VirtIO scanout
 gate remains needed. Native sync/fences may only be advertised
 when their real semantics are implemented; synchronized fallback
 must be verified, not fabricated.
+
+### CI failure classification and actual-driver capture lane
+
+At commit 9c2c3c96 the [texture/FBO host CI](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50970965549)
+verified both 4×3 pixel patterns, 8 uploaded bytes and 96 combined clear/
+subimage readback bytes per scene, the one-byte holdout, and all seven
+negative controls. [Stock GLES regression](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50970965486)
+also passed. Two jobs were red for distinct reasons:
+
+* [Ubuntu context comparison](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50970965564/job/157355989092):
+  actual ES1 creation failed with EGL_BAD_ALLOC, all 39 stock
+  config choices returned zero matches, and no binding was created.
+  Debian's real context job passed. Ubuntu is now a named capability
+  control; it accepts only the complete verified negative signature
+  or a future real positive result. Unexpected failures still fail.
+* [Old visual capture](https://github.com/Maftuuh1922/keryx-android-dev/actions/runs/50970965518)
+  deliberately used EGL-unavailable negotiation and did not capture
+  a screen. Its strict negative-control workflow remains available.
+  The positive visual workflow now boots stock AOSP with the verified
+  Debian system Mesa configuration, not the unavailable path.
+
+The new `aosp-host-visual-probe` requires real stock driver binding
+and GLES replies, then resets **only capture evidence** so stale
+pre-context pixels cannot pass. All visible pixels must subsequently
+arrive through actual guest DMA and in-bounds flush, with a nonuniform
+visible frame. No image is exported until these conditions are
+observed, and no appearance is called Android Home without separate
+launcher/boot evidence. This is a VirtIO scanout proof; the alternate
+ranchu Goldfish posted shared-colorbuffer route remains unimplemented.
+
+The experimental ES2 transport version and GLSL ES 1.00 ceiling are
+returned only after validating the current Mesa context's native
+version and an actual scratch ES 1.00 shader compile/link. This is
+an explicit transport ceiling following the QPR2 host design, not
+an assertion of complete GLES2 conformance. The expanded bounded
+compiler accepts checked straight-line sources, returns real link/
+compile/reflection results and active symbols, and drives actual
+uniforms and a texture sampler at the verified unit. Unsupported
+operations and extension/capability claims remain bounded.
+
+An isolated Goldfish address-space register model (PCI ID 607d:f153)
+also tests checked allocation/free and handle/ping-page registration
+against the pinned kernel ABI. It is deliberately not exposed to stock
+PCI until BAR backing, mapping, reuse zeroing and the actual supported
+gralloc services are implemented and verified; no successful ping
+service or colorbuffer presentation is manufactured by this model.
+
+A read-only extraction of the official SDK r8 vendor member confirmed
+the actual `/lib/modules/goldfish_address_space.ko` (34,552 bytes,
+SHA256 `da4e5db14b776689bbfca4e980b5b5853ce2bcc64494bbf8debd3eef85495d7a`,
+alias `pci:v0000607Dd0000F153sv*sd*bc*sc*i*`, no module dependency).
+The stock vendor ext4 image hash was
+`b0726f6c991c9f0c34b9936bc8d4569a3b0586b18d433edd5e5378a60d0addd3`.
+Reverify this module from the full authenticated archive in the
+future device CI gate. BAR0 is 32-bit control memory; BAR1/2 are a
+64-bit non-prefetchable shared aperture. This confirms the guest
+module ABI, not that the new model is attached to the running VM.

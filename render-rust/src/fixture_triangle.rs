@@ -125,7 +125,6 @@ fn compile_texture(stage:u32,mut t:Tokens<'_>)->Option<IR> {
     }else{None}
 }
 
-pub(super) fn driver_source_allowed(stage:u32,src:&[u8])->bool {src.len()<=MAX_SOURCE && compile(stage,src,false).is_some()}
 fn compile(stage:u32,src:&[u8],textures:bool)->Option<IR> {
     if textures{return compile_texture(stage,Tokens(src.strip_suffix(&[0])?));}
     let mut t=Tokens(src.strip_suffix(&[0])?);

@@ -19,6 +19,11 @@ mod goldfish_acpi;
 mod goldfish_pipe;
 #[path = "goldfish_smoke.rs"]
 mod goldfish_smoke;
+// Isolated register model only; PCI enumeration and a real BAR1 KVM
+// mapping/zeroing are not wired into stock boot yet.
+#[cfg(test)]
+#[path = "goldfish_address_space.rs"]
+mod goldfish_address_space;
 #[path = "virtio_touch.rs"]
 mod virtio_touch;
 #[path = "gpu_frame_proof.rs"]
@@ -78,6 +83,7 @@ enum Goal {
     AospRenderBootstrap,
     AospEglBootstrap,
     AospVisual,
+    AospHostVisual,
     AospHostEgl,
     AospHostContext,
     AospHostGles,
@@ -97,7 +103,7 @@ impl Goal {
         match self {
             Self::LinuxPid1 => BOOT_ARGS,
             Self::GoldfishPipe { .. } | Self::GoldfishRender { .. } | Self::GoldfishTriangle { .. } | Self::GoldfishTexture { .. } | Self::GoldfishConfig { .. } | Self::GoldfishFbo { .. } | Self::GoldfishHostDraw { .. } => GOLDFISH_BOOT_ARGS,
-            Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles => AOSP_GOLDFISH_BOOT_ARGS,
+            Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles => AOSP_GOLDFISH_BOOT_ARGS,
             Self::AospFirstStage => AOSP_BOOT_ARGS,
             Self::VirtioStorage => STORAGE_BOOT_ARGS,
             Self::PciStorage => PCI_STORAGE_BOOT_ARGS,
@@ -107,12 +113,12 @@ impl Goal {
         }
     }
     fn aosp_mount_lane(self) -> bool {
-        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu | Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles)
+        matches!(self, Self::AospMount | Self::AospSecondStage | Self::AospData | Self::AospHvcData | Self::AospGpu | Self::AospGoldfish | Self::AospRenderBootstrap | Self::AospEglBootstrap | Self::AospVisual | Self::AospHostVisual | Self::AospHostEgl | Self::AospHostContext | Self::AospHostGles)
     }
-    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles) }
-    fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
-    fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
-    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::GoldfishConfig { .. }|Self::GoldfishFbo { .. }|Self::GoldfishHostDraw { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn data_lane(self) -> bool { matches!(self,Self::AospData|Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles) }
+    fn hvc_data_lane(self)->bool {matches!(self,Self::AospHvcData|Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn graphics_lane(self)->bool {matches!(self,Self::AospGpu|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
+    fn goldfish_lane(self)->bool {matches!(self,Self::GoldfishPipe { .. }|Self::GoldfishRender { .. }|Self::GoldfishTriangle { .. }|Self::GoldfishTexture { .. }|Self::GoldfishConfig { .. }|Self::GoldfishFbo { .. }|Self::GoldfishHostDraw { .. }|Self::AospGoldfish|Self::AospRenderBootstrap|Self::AospEglBootstrap|Self::AospVisual|Self::AospHostVisual|Self::AospHostEgl|Self::AospHostContext|Self::AospHostGles)}
     fn ram_size(self) -> usize { if self.data_lane() { DATA_RAM } else { RAM } }
     fn description(self) -> &'static str {
         match self {
@@ -138,6 +144,7 @@ impl Goal {
             Self::AospRenderBootstrap => "stock AOSP HVC1 /data, VirtIO GPU control and Rust extension reply read",
             Self::AospEglBootstrap => "stock AOSP HVC1 /data, VirtIO GPU control and Rust EGL-unavailable diagnostic read",
             Self::AospVisual => "stock AOSP visual capture from actual complete guest scanout",
+            Self::AospHostVisual => "stock AOSP system driver and actual complete guest scanout",
             Self::AospHostEgl => "stock AOSP real system EGL driver version and offscreen configuration read",
             Self::AospHostContext => "stock AOSP driver-backed EGL context, pbuffer, and binding read",
             Self::AospHostGles => "stock AOSP current-driver GLES error and integer receipts",
@@ -257,7 +264,7 @@ impl Layout {
         }
         if goal.aosp_mount_lane() {
             let text=check_bootconfig(initrd)?;
-            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_goldfish_bootconfig(text) {
+            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_goldfish_bootconfig(text) {
                 return Err(invalid("AOSP Goldfish probe requires the exact stock fixture bootconfig fields"));
             }
             if goal==Goal::AospGpu && !aosp_graphics_log::fixed_property_present(text) {
@@ -1409,6 +1416,13 @@ pub fn boot_aosp_visual_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path
     boot_aosp_data_fixture_with_output(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,Goal::AospVisual,Some(output))
 }
 
+pub fn boot_aosp_host_visual_probe(image_path:&Path,initrd_path:&Path,disk_path:&Path,
+    metadata_path:&Path,userdata_path:&Path,cache_path:&Path,output:&Path)->Result<()>
+{
+    if output.exists() {return Err(invalid("stock system-driver visual output must be a fresh path"));}
+    boot_aosp_data_fixture_with_output(image_path,initrd_path,disk_path,metadata_path,userdata_path,cache_path,Goal::AospHostVisual,Some(output))
+}
+
 fn boot_aosp_data_fixture(image_path:&Path,initrd_path:&Path,disk_path:&Path,
     metadata_path:&Path,userdata_path:&Path,cache_path:&Path,goal:Goal)->Result<()>
 {
@@ -1506,7 +1520,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
         Goal::AospEglBootstrap|Goal::AospVisual=>Some(goldfish_smoke::Run::egl_bootstrap()),
         Goal::AospHostEgl=>Some(goldfish_smoke::Run::host_egl()?),
         Goal::AospHostContext=>Some(goldfish_smoke::Run::host_context()?),
-        Goal::AospHostGles=>Some(goldfish_smoke::Run::host_gles()?),
+        Goal::AospHostGles|Goal::AospHostVisual=>Some(goldfish_smoke::Run::host_gles()?),
         _=>None,
     };
     let mut touch = match goal {
@@ -1527,7 +1541,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
     let mut saw_hvc_traffic = false;
     let mut pci = match goal {
         Goal::PciStorage => Some(virtio_pci::Pci::linux()),
-        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
+        Goal::AospPciGpt | Goal::AospMount | Goal::AospSecondStage | Goal::AospData | Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles | Goal::PciDualStorage => Some(virtio_pci::Pci::aosp_system()),
         _ => None,
     };
     let mut userdata_reported = false;
@@ -1551,7 +1565,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                 KVM_EXIT_INTR=>{},
                 reason=>return Err(invalid(format!("guest exited before {}: {reason}", goal.description()))),
             }
-            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && vm_started.elapsed()>=Duration::from_secs(180) {
+            if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && vm_started.elapsed()>=Duration::from_secs(180) {
                 return Err(invalid("stock ACPI/Goldfish observation reached its time budget without all real proofs"));
             }
             if let Some(goldfish)=&mut goldfish {
@@ -1612,7 +1626,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                 if let Some(log)=&mut hvc_mount {
                     let bytes=console.device.take_diagnostic();
                     log.receive(&bytes);
-                    if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_hvc_reported {
+                    if matches!(goal,Goal::AospGoldfish|Goal::AospRenderBootstrap|Goal::AospEglBootstrap|Goal::AospVisual|Goal::AospHostVisual|Goal::AospHostEgl|Goal::AospHostContext|Goal::AospHostGles) && !stock_hvc_reported {
                         if let Some(line)=log.exact_line() {
                             eprintln!("AOSP guest HVC1 /data mount evidence: {line}");
                             stock_hvc_reported=true;
@@ -1723,7 +1737,7 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                     }
                     let stage_proof = match goal {
                         Goal::AospData => log.second_stage && userdata_reported && log.data_mounted,
-                        Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles => log.second_stage && userdata_reported &&
+                        Goal::AospHvcData | Goal::AospGpu | Goal::AospGoldfish | Goal::AospRenderBootstrap | Goal::AospEglBootstrap | Goal::AospVisual | Goal::AospHostVisual | Goal::AospHostEgl | Goal::AospHostContext | Goal::AospHostGles => log.second_stage && userdata_reported &&
                             hvc_mount.as_ref().and_then(|h|h.exact_line()).is_some(),
                         Goal::AospSecondStage => log.second_stage,
                         _ => log.mounted == ALL_MOUNTS,
@@ -1769,6 +1783,44 @@ fn run_linux_fixture_with_output(image_path:&Path, initrd_path:&Path, goal: Goal
                                 let start=gpu_grace_started.get_or_insert_with(Instant::now);
                                 if start.elapsed()>=Duration::from_secs(40) {
                                     return Err(invalid("stock /data and GPU control passed, but no complete host-driver EGL config table was read"));
+                                }
+                            }
+                        } else if goal==Goal::AospHostVisual {
+                            if gpu_control_reported {
+                                if goldfish.as_ref().is_some_and(|f|f.host_context_read()) && !gles_context_reported {
+                                    gles_context_reported=true;
+                                    eprintln!("AOSP stock EGL context observation: guest consumed real driver-backed context, pbuffer and make-current replies; Android UI unverified");
+                                }
+                                if gles_context_reported && goldfish.as_ref().is_some_and(|f|f.host_gles_read()) && !visual_egl_reported {
+                                    // Start a fresh observation epoch; a framebuffer
+                                    // from before the real GLES binding cannot pass.
+                                    if let Some(g)=gpu.as_mut(){g.device.begin_capture_epoch();}
+                                    visual_egl_reported=true;
+                                    eprintln!("AOSP stock GLES observation: guest consumed glGetError on its current driver context; Android UI unverified");
+                                }
+                                // A real frame must have arrived after guest-controlled
+                                // transfers+flush; EGL success alone cannot produce a PNG.
+                                // This gate requires the stock system-driver context
+                                // and GLES receipts and only captures actual VirtIO scanout.
+                                if visual_egl_reported {
+                                    if let Some(frame)=gpu.as_ref().and_then(|g|g.device.core().guest_scanout_frame()) {
+                                        let path=output.ok_or_else(||invalid("missing stock system-driver visual output path"))?;
+                                        write_fresh_frame(path,frame.rgba)?;
+                                        eprintln!("AOSP visual frame evidence: complete guest transfer and flush; width={} height={} bytes={}",frame.width,frame.height,frame.rgba.len());
+                                        eprintln!("AOSP visual observation: real nonuniform stock guest scanout, Home unverified");
+                                        return Ok(());
+                                    }
+                                }
+                                let start=gpu_grace_started.get_or_insert_with(Instant::now);
+                                // A different HWC publication route may eventually post
+                                // a real shared colorbuffer; until that is instrumented
+                                // a missing scanout is a true negative, never a frame.
+                                if start.elapsed()>=Duration::from_secs(100) || vm_started.elapsed()>=Duration::from_secs(170) || log.panic {
+                                    if log.graphics.as_ref().is_some_and(|g|g.hard_failure_seen()) {
+                                        eprintln!("AOSP host visual diagnostic: stock graphics hard failure observed");
+                                    }
+                                    eprintln!("AOSP host visual diagnostic: no guest-rendered scanout after bounded observation");
+                                    return Err(invalid("stock system-driver visual capture did not observe a real guest scanout"));
                                 }
                             }
                         } else if goal==Goal::AospVisual {
@@ -2134,6 +2186,10 @@ mod tests {
         assert!(hg.graphics_lane() && hg.hvc_data_lane() && hg.goldfish_lane());
         assert_eq!(hg.cmdline(),g.cmdline());
         assert!(Layout::parse(&synthetic(),&wrap(&text),hg).is_ok());
+        let hv=Goal::AospHostVisual;
+        assert!(hv.graphics_lane() && hv.hvc_data_lane() && hv.goldfish_lane());
+        assert_eq!(hv.cmdline(),g.cmdline());
+        assert!(Layout::parse(&synthetic(),&wrap(&text),hv).is_ok());
         assert!(!Goal::AospGpu.goldfish_lane());
         let args=std::str::from_utf8(g.cmdline()).unwrap();
         assert!(!args.contains("acpi=off") && args.contains("pci=conf1,nomsi,noacpi"));

@@ -60,7 +60,7 @@ fn live_size(op:u32,n:usize)->Option<usize>{
         10008|10010|10012|10017=>Some(20),10015=>Some(16),10023=>Some(40),
         10009|10011|10014|10016|2063|2086|2090=>Some(12),
         2064|2144|2117=>Some(24),2108=>Some(8),2111=>Some(16),
-        _=>crate::gl_objects::size(op,n).or_else(||crate::fixture_triangle::packet_size(op,n,false)),
+        _=>crate::shader_wire::size(op,n).or_else(||crate::gl_objects::size(op,n)).or_else(||crate::fixture_triangle::packet_size(op,n,false)),
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

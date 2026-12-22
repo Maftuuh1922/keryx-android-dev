@@ -772,7 +772,9 @@ mod tests {
             if api==2 {
                 assert_eq!(scalar(&mut s,id,2111,&[0x8869,4]),1);
                 assert_eq!(scalar(&mut s,id,2111,&[0x0d33,4]),64);
-                for name in [0x8b4d,0x851c,0x84e8]{assert_eq!(scalar(&mut s,id,2111,&[name,4]),0);}
+                for name in [0x8b4d,0x8872]{assert_eq!(scalar(&mut s,id,2111,&[name,4]),1);}
+                for name in [0x8dfb,0x8dfd]{assert_eq!(scalar(&mut s,id,2111,&[name,4]),4);}
+                for name in [0x851c,0x84e8]{assert_eq!(scalar(&mut s,id,2111,&[name,4]),0);}
                 assert_eq!(scalar(&mut s,id,10003,&[0x1f03,0,0]),u32::MAX);
             }
             assert_eq!(scalar(&mut s,id,10017,&[0,0,0]),1);
