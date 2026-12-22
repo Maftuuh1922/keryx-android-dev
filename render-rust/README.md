@@ -36,3 +36,26 @@ publicly documented early RenderControl requests in fragmented streams.
 It is passive: no graphics request is executed by that parser and it returns
 no guest replies. No pipe, EGL capabilities, GLES or Android rendering is
 claimed. It is not installed in the VM by default.
+
+## Internal process round trip
+
+`keryx-render-session` is a local binary stdin/stdout test endpoint for the
+actual Rust Device. It exposes no files, network socket, shell or guest
+transport. The fixed frame is `KRS1`, opcode, status, and two-byte
+little-endian payload length. Requests use status zero; replies use
+0 (success), 1 (invalid operation), or 2 (unknown opcode). Framing failures
+close the stream. The request is limited to 64 bytes, the process to 128
+operations, each surface to 512×512 and each read to 16,383 RGBA8 pixels.
+
+| Op | Request (little-endian) | Success response |
+|---|---|---|
+| 1 | width, height (u16 each) | surface ID (u32) |
+| 2 | empty | context ID (u32) |
+| 3 | context ID, surface ID (u32 each) | empty |
+| 4 | RGBA8, depth (u16) | empty |
+| 5 | three vertices, each x/y (i16), depth (u16), RGBA8 | covered, written (u32 each) |
+| 6 | x, y, width, height (u16 each) | packed row-major RGBA8 |
+| 7, 8 | context ID or surface ID (u32), respectively | empty |
+
+This protocol intentionally is **not** the stock Android EGL/GLES protocol.
+It exercises a bounded real renderer component before guest integration.

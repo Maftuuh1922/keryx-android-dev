@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod session;
+pub mod service;
 pub mod wire;
 
 use std::io::{Error, ErrorKind, Result};

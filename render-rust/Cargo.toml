@@ -9,3 +9,7 @@ description = "Bounded first-party Rust software graphics foundation"
 [[bin]]
 name = "keryx-raster-smoke"
 path = "src/main.rs"
+
+[[bin]]
+name = "keryx-render-session"
+path = "src/session_main.rs"

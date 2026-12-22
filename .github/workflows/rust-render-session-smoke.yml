@@ -1,0 +1,66 @@
+name: Native Rust renderer process protocol evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-vmm]
+    paths:
+      - ".github/workflows/rust-render-session-smoke.yml"
+      - "tests/rust-render-session-smoke.py"
+      - "render-rust/**"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-native-render-session:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build native Rust and verify the real stdin-stdout renderer session
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$PWD/evidence-render-session"
+          mkdir "$evidence"
+          fixture=$(mktemp -d "$RUNNER_TEMP/native-render-session.XXXXXXXX")
+          target="$fixture/target"
+          manifest="$PWD/render-rust/Cargo.toml"
+          cargo test --locked --offline --manifest-path "$manifest" --target-dir "$target"
+          cargo build --locked --offline --manifest-path "$manifest" --target-dir "$target" --release --bin keryx-render-session
+          status=0
+          timeout --kill-after=5s 55s python3 -I tests/rust-render-session-smoke.py \
+            --binary "$target/release/keryx-render-session" > "$evidence/protocol-evidence.json" \
+            2> "$evidence/protocol-errors.txt" || status=$?
+          if (( status != 0 )); then
+            tail -n 40 "$evidence/protocol-errors.txt" | sed 's/^/protocol smoke | /' >&2
+            exit "$status"
+          fi
+          cat "$evidence/protocol-evidence.json"
+          {
+            echo '### Native Rust internal rendering session verified'
+            echo 'A real client process exercised exact binary replies, two clear colors, an independently checked triangle and depth, full and partial readback, and no framebuffer mutation after recoverable errors.'
+            echo 'Malformed streams failed cleanly; the exact request cap was checked. This is not Android, EGL, GLES or GPU acceleration.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save the verified process protocol receipt
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rust-render-session-evidence
+          path: evidence-render-session/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save text-only process diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rust-render-session-failure
+          path: evidence-render-session/
+          if-no-files-found: ignore
+          retention-days: 7
